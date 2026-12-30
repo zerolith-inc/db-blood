@@ -182,6 +182,7 @@ priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails
         .Select { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessShare),
         .Create { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .AddReference { table, schema, .. } => (schema.clone(), table.clone(), .TableShareRowExclusive),
+        .AlterColumn { table, schema, action: .Validate, .. } => (schema.clone(), table.clone(), .TableShareUpdateExclusive),
         .Add { table, schema, .. } | .AlterColumn { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .Index { table, schema, .. } => (schema.clone(), table.clone(), .TableShare),
         .Merge(schema,table,_) | .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
@@ -301,6 +302,9 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         return .Some(result)
     }
     if stmt is .Catalog(query) {
+        if phase == .Parse && (try query.get("fromClause")) is .Err(_) {
+            try { infer_query_parameters(query, .{}, mut params)? } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+        }
         let resumed = parser.has_modifying_cte(query) && e.resume_write(tx)?
         let .Some(sources) = if resumed { Option<Vec<HeapSource>>.Some(write_sources(mut e,s,query)?) }
             else { read_sources(mut e, s, query, phase, mut binding)? } else { return .None }
@@ -308,8 +312,11 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
         }
         let changes = modifying_ctes(mut e,s,now,query,phase,mut params,mut refs,mut command_started)?
-        let (result, bound_indexes) = catalog_bound_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
-            phase is .Bind(_) && s.target is .Live(_))?
+        let (result, bound_indexes) = if projects_notify(query) {
+            notify_projection(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
+                phase is .Bind(_) && s.target is .Live(_))?
+        } else { catalog_bound_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
+            phase is .Bind(_) && s.target is .Live(_))? }
         if binding is .Reads(bound) {
             let names = bound.clone()
             for idx in move bound_indexes { if !names.contains(idx) { names.push(move idx) } }
@@ -677,6 +684,13 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         }
         joined = .Some(move source)
     } else { check_qualifiers(schema, stmt, at, temporary)? }
+    params.subqueries.clear()
+    if stmt is .Insert { rows, .. } {
+        for row in rows { for value in row { write_subquery(mut e,s,value,analyzing(phase),mut params)? } }
+    } else if stmt is .Update { value, extra, .. } {
+        write_subquery(mut e,s,value,analyzing(phase),mut params)?
+        for (_,cell,_,_) in extra { write_subquery(mut e,s,cell,analyzing(phase),mut params)? }
+    }
     let selected: Option<Vec<Vec<parser.Literal>>> = .None
     if stmt is .Insert { source: .Some(query), targets, .. } {
         if temporary { fail Diagnostic { code: "0A000" } }

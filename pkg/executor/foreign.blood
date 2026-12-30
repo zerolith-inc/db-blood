@@ -49,7 +49,7 @@ priv fn foreign_values(value: [keys.Value]) -> str {
 // A foreign key check can run with elevated visibility. Do not expose key
 // values to restricted roles without column access and row policy checks.
 priv fn visible_detail(s: Session, code: str, detail: str) -> str {
-    if (code == "23503" || code == "23001") && current_user(s) != "postgres" { return "" }
+    if (code == "23503" || code == "23001" || code == "23505") && current_user(s) != "postgres" { return "" }
     detail.clone()
 }
 
@@ -207,6 +207,18 @@ priv fn require_parent(mut e: transactions.Engine, tx: u64, child: str, fk: cata
     }
 }
 
+// A successful parent lookup holds KeyShare until transaction end.
+// Repeated child keys therefore need only one probe per validation.
+priv fn validate_reference(mut e: transactions.Engine, tx: u64, child: catalog.Table, fk: catalog.ForeignKey)
+    needs { std.sys.Clock, commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let seen: Set<Vec<keys.Value>> = Set.new()
+    for row in records(mut e, tx, child, .All, .Heap)? {
+        check_time(e.deadline())?
+        let key = key_values(row.values, fk.column, fk.tail)
+        if seen.insert(key.clone()) { require_parent(mut e, tx, child.name, fk, key)? }
+    }
+}
+
 priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut child: catalog.Table,
     rule: parser.Reference, existing: bool)
     needs { std.sys.Clock, commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
@@ -242,14 +254,10 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
         }
     }
     if not_null_names(child).contains(name) { fail Diagnostic { code: "42710" } }
-    let fk = catalog.ForeignKey { oid, name, column: pos, tail, targets, full: rule.full,
+    let fk = catalog.ForeignKey { validated: rule.valid, oid, name, column: pos, tail, targets, full: rule.full,
         parent: owner, target: parent.columns[target].name.clone(), deferrable: rule.deferrable, deferred: rule.deferred,
         update: rule.update.clone(), delete: rule.delete.clone() }
-    if existing {
-        for row in records(mut e, tx, child, .All, .Heap)? {
-            require_parent(mut e, tx, child.name, fk, key_values(row.values, pos, fk.tail))?
-        }
-    }
+    if existing && rule.valid { validate_reference(mut e, tx, child, fk)? }
     put(mut e, tx, catalog.referenced(fk.parent)?, .Some([]))?
     child.reference = .Some(move fk)
 }
@@ -515,13 +523,17 @@ priv fn check_unique(mut e: transactions.Engine, tx: u64, owner: str, index: cat
     let group = catalog.heap_group(owner)?
     let bound = StoredExpressions {}
     let seen: Set<Vec<u8>> = Set.new()
-    let item = WriteIndex { oid: 0, primary: false, index: index.clone() }
+    let item = WriteIndex { oid: 0, primary: table.columns[index.column].primary && index.constraint_oid == 0, index: index.clone() }
     for entry in e.reference_rows(tx,group.lower,group.upper)? {
         let .Some(bytes) = entry.value else { continue }
         let row = Record { id: catalog.locator(entry.key)?, values: catalog.decode_row(table,bytes)? }
         if uniqueness_key(table,item,row, mut bound)? is .Some(key) && !seen.insert(key) {
             let (schema, name) = relation_parts(owner)
-            fail Diagnostic { code: "23505", schema, table: name, constraint: local_name(index.name) }
+            let names: Vec<str> = [table.columns[index.column].name.clone()]
+            for pos in index.tail { names.push(table.columns[pos].name.clone()) }
+            let values = key_values(row.values,index.column,index.tail)
+            let detail = "Key (${std.text.join(names, ", ")})=(${foreign_values(values)}) already exists."
+            fail Diagnostic { code: "23505", schema, table: name, constraint: local_name(index.name), detail }
         }
     }
 }

@@ -6,13 +6,19 @@ priv struct NotifyEffect { channel: str, payload: str }
 priv fn bind_notify_function(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
     -> Scalar fails { NotFound, Diagnostic } {
     if name == "pg_notification_queue_usage" {
-        let _ = catalog_arguments(call, name, 0)?
+        parser.value_fields(call, ["funcname","funcformat","location"])?
         return .{ field: .{ name: name.clone(), oid: 701 }, op: .Call(name.clone()), position: parser.value_location(call) }
     }
     let nodes = catalog_arguments(call, name, 2)?
     let ch = catalog_coerce(catalog_expr(data, columns, nodes.at(0)?)?, 25, data.time_zone)?
     let msg = catalog_coerce(catalog_expr(data, columns, nodes.at(1)?)?, 25, data.time_zone)?
-    .{ field: .{ name: name.clone(), oid: 2278 }, op: .Call(name.clone()), position: parser.value_location(call), args: [move ch, move msg] }
+    .{ field: .{ name: name.clone(), oid: 2278 }, op: .Call(name.clone()), position: parser.value_location(call), args: [notify_text(move ch), notify_text(move msg)] }
+}
+
+// pg_notify is non-strict. NULL channel is invalid, and NULL payload
+// denotes the empty string. Normalize before strict function dispatch.
+priv fn notify_text(move arg: Scalar) -> Scalar {
+    .{ field: .{ name: "", oid: 25 }, op: .Choose("coalesce"), args: [move arg, scalar("",25,.Some(""))] }
 }
 
 priv fn eval_notify_function(mut changes: ScalarEffects, data: CatalogData, name: str, inputs: [Option<str>])
@@ -39,7 +45,68 @@ priv fn eval_notify_function(mut changes: ScalarEffects, data: CatalogData, name
 
 priv fn populate_runtime_catalogs(mut data: CatalogData, mut e: transactions.Engine, s: Session, need: CatalogNeeds)
     fails { transactions.Error } {
-    if need.locks && data.pid == std.u32.MAX {
-        let _ = e.blocking_pids(s.tx)?
+    if e.has_listeners() {
+        let capacity = 8192u64 * 64
+        let bytes = std.num.min(capacity, e.queue_bytes(s.tx, s.database)?)
+        if bytes != 0 { data.notify_queue_usage = float_output(bytes.to_f64() / capacity.to_f64(),701) ?? fail transactions.Error.Invalid }
     }
+    if !need.locks { return }
+    let database = match data.database {
+        "postgres" => "5", "template0" => "4", "template1" => "1", _ => "4294967295",
+    }
+    for (pid,tag,granted) in e.advisory_rows(s.tx)? {
+        let classid = (tag.key >> 32).to_u32()
+        let objid = tag.key.to_u32()
+        let mode = if tag.shared { "ShareLock" } else { "ExclusiveLock" }
+        data.lock_rows.push([.Some("advisory"), .Some(database.clone()), .None, .None, .None, .None, .None,
+            .Some("$classid"), .Some("$objid"), .Some(if tag.two_keys { "2" } else { "1" }),
+            .None, .Some("$pid"), .Some(mode), .Some(pg_bool(granted)), .Some("f"), .None])
+    }
+}
+
+priv fn apply_change(mut s: Session, mut e: transactions.Engine, change: SettingChange) fails { transactions.Error, Diagnostic } {
+    if change.notify {
+        if s.credential.is_some() && (s.rights & branches.WRITE) == 0 { fail Diagnostic { code: "42501" } }
+        e.stage_async(s.tx, .Send(change.name.clone(), change.value.clone() ?? ""))?
+    } else { write_setting(mut s, change.name, change.value, change.local) }
+}
+
+pub fn Session.take_notifications(s: Session, mut e: transactions.Engine) -> Vec<Notification> {
+    let notes: Vec<Notification> = []
+    if s.owner != .Some(e.instance_id()) || s.state != .Idle || s.tx != 0 || s.connection == 0 || s.pending.is_some() { return notes }
+    for n in move e.take_notices(s.connection) {
+        notes.push(.{ pid: n.pid, channel: move n.channel, payload: move n.payload })
+    }
+    notes
+}
+
+priv fn projects_notify(query: std.json.Value) -> bool {
+    let .Ok(list) = try query.get("targetList") else { return false }
+    for i in 0..list.len() {
+        if (try { catalog_name(list.at(i)?.get("ResTarget")?.get("val")?.get("FuncCall")?.get("funcname")?)? }) == .Ok("pg_notify") { return true }
+    }
+    false
+}
+
+// Void is a real wire type. Preserve its empty non-NULL output and
+// deliver effects with the same portal page that evaluated each row.
+priv fn notify_projection(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
+    describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows>, forced_heap: bool,
+    bind_indexes: bool) -> (Output, Vec<str>)
+    needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
+    let (data,output) = query_result(mut e,s,query,sources,describe,mut params,fetch.defer_errors,changes,forced_heap,bind_indexes)?
+    let indexes = std.mem.replace(mut data.bound_indexes, [])
+    let fields: Vec<Field> = []
+    for col in output.columns { fetch.sources.push(fields.len()); fields.push(col.field.clone()) }
+    if describe { return (.Rows { tag: "", fields, rows: [], path: .Heap }, move indexes) }
+    fetch.late_error = move output.late_error
+    for row in move output.rows {
+        let cells: Vec<keys.Value> = []
+        for cell in move row { cells.push(match move cell { .Some(text) => .Text(move text), .None => .Null }) }
+        fetch.data.push(.{ id: 0, values: move cells })
+    }
+    fetch.lead_settings = move output.lead_settings
+    fetch.row_settings = move output.row_settings
+    fetch.tail_settings = move output.tail_settings
+    (take_rows(mut fetch, fields)?, move indexes)
 }

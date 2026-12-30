@@ -47,6 +47,7 @@ pub struct RowPrefix { fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, typed: V
 @derive(Eq, Show)
 pub struct Reply {
     notifications: Vec<Notification> = [],
+    warnings: Vec<Diagnostic> = [],
     // Rows sent before the final ErrorResponse never carry a completion tag.
     prefix: Option<RowPrefix> = .None,
     results: Vec<Output>, state: State, waiting: bool = false, suspended: bool = false,
@@ -159,6 +160,7 @@ pub struct Session {
     priv cursors: Map<str, SqlCursor> = Map.new(),
     priv portals: Map<str, Portal> = Map.new(),
     priv completed: Vec<Output> = [],
+    priv warnings: Vec<Diagnostic> = [],
     priv committed: transactions.LogicalCost = .{},
     priv startup_settings: Map<str, str> = Map.new(),
     priv committed_settings: Map<str, str> = Map.new(),
@@ -344,6 +346,7 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
     let _ = e.advisory_unlock(s.connection, .None)
+    e.unlisten_all(s.connection)
     s.cursors.clear()
     e.backend(s.connection, 0)
     s.connection = 0
@@ -475,8 +478,14 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, input_co
         let no_args = inputs.count == 0 && !batch.statements.is_empty()
         // Only a full transaction exit can clean up a retired target.
         if !no_args || !ends_block(batch.statements[0].statement) { recheck_cached(mut s, mut e)? }
-        if inputs.fault == .Header || (codes > 1 && codes != inputs.count) || inputs.count != batch.params.types.len() {
+        if inputs.fault == .Header || (codes > 1 && codes != inputs.count) {
             return s.protocol_error(mut e, "08P01")?
+        }
+        if inputs.count != batch.params.types.len() {
+            let failure = s.protocol_error(mut e, "08P01")?
+            if inputs.count != inputs.values.len() { return failure }
+            failure.results = [.Failure(.{ code: "08P01", message: "bind message supplies ${inputs.count} parameters, but prepared statement \"$statement\" requires ${batch.params.types.len()}" })]
+            return failure
         }
         if s.state == .InError && (!no_args || !allows_recovery(batch.statements[0])) {
             return s.protocol_error(mut e, "25P02")?
@@ -599,30 +608,33 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
     fetch.limit = limit
     fetch.until = s.until
     fetch.time_zone = session_zone(s)
-    let output = try { format_page(s, take_rows(mut fetch, fields.to_vec())?, fetch.formats)? } catch {
+    let output = try {
+        let page = format_page(s, take_rows(mut fetch, fields.to_vec())?, fetch.formats)?
+        apply_output_settings(mut s, mut e, move page)?
+    } catch {
         Diagnostic { code, .. } => {
             fail_portal(mut s, name)
             let failed = s.protocol_error(mut e, code)?
             attach_prefix(mut failed, mut fetch, true)
             return failed
         },
-        _ => { reject(mut s, mut e, true)?; fail branches.Error.Corrupt },
+        catalog.Error.Invalid | catalog.Error.Corrupt => { reject(mut s, mut e, true)?; fail branches.Error.Corrupt },
+        _ => ?,
     }
-    output = apply_output_settings(mut s, move output)?
     let page = reply(s, [output])
     finish_fetch(mut s, name, mut page, mut fetch)?
     page
 }
 
-priv fn apply_output_settings(mut s: Session, move output: Output) -> Output fails { transactions.Error } {
+priv fn apply_output_settings(mut s: Session, mut e: transactions.Engine, move output: Output) -> Output fails { transactions.Error, Diagnostic } {
     if output is .Rows { settings, .. } && !settings.is_empty() {
         let .Rows { tag, fields, rows, path, settings: changes } = move output else { fail transactions.Error.Invalid }
-        for change in changes { write_setting(mut s, change.name, change.value, change.local) }
+        for change in changes { apply_change(mut s, mut e, change)? }
         return .Rows { tag, fields, rows, path }
     }
     if output is .TypedRows { settings, .. } && !settings.is_empty() {
         let .TypedRows { tag, fields, rows, path, settings: changes } = move output else { fail transactions.Error.Invalid }
-        for change in changes { write_setting(mut s, change.name, change.value, change.local) }
+        for change in changes { apply_change(mut s, mut e, change)? }
         return .TypedRows { tag, fields, rows, path }
     }
     output
@@ -756,8 +768,14 @@ pub fn Session.sync_reply(mut s: Session, mut e: transactions.Engine) -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let _ = s.sync_live(mut e)?
+    completed_sync(mut s, mut e)
+}
+
+priv fn completed_sync(mut s: Session, mut e: transactions.Engine) -> Reply {
     let results = s.take_completed()
-    reply(s, move results)
+    let synced = reply(s, move results)
+    synced.notifications = s.take_notifications(mut e)
+    synced
 }
 
 // Prefix results are delivered only once. Resume the exact statement
@@ -791,8 +809,7 @@ priv fn resume_at(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>
     if !e.lock_blocked(s.tx) { batch.lock_at = 0 }
     if batch.syncing {
         let _ = finish_sync(mut s, mut e, fixed, mut batch)?
-        let results = s.take_completed()
-        return reply(s, move results)
+        return completed_sync(mut s, mut e)
     }
     observe_dispatch(mut s, mut e, seconds(fixed), batch.phase != .Simple)?
     run(mut s, mut e, fixed, mut batch)?
@@ -838,6 +855,7 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
     s.state = .Idle
     if tx == 0 { return .ReadOnly }
     s.saved_settings = []
+    let actions = e.take_async(tx)?
     let settings = std.mem.replace(mut s.settings, .{}).session
     let cost = e.logical_cost(tx)?
     e.swap_temporary(tx, mut s.temporary)?
@@ -854,6 +872,7 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
         s.committed.write_bytes = std.u64.saturating_add(s.committed.write_bytes, cost.write_bytes)
     }
     if !(outcome is .RolledBack) {
+        if !actions.is_empty() && s.target is .Live(branch) { e.publish_async(branch, s.database, s.connection, actions) }
         s.temporary.install(move updates)
         for key in settings.keys() {
             if settings.get_cloned(key) is .Some(.Some(value)) {
@@ -918,7 +937,14 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
         if analyzing(batch.phase) && s.pending.is_none() && !(results[0] is .Failure(_)) {
             if batch.phase == .Parse {
                 if !batch.statements.is_empty() && (batch.params.types.contains(0) || !batch.params.sparse.is_empty()) {
-                    return s.protocol_error(mut e, "42P18")?
+                    let failure = s.protocol_error(mut e, "42P18")?
+                    for i in 0..batch.params.types.len() {
+                        if batch.params.types[i] != 0 { continue }
+                        let n = i + 1
+                        failure.results = [.Failure(.{ code: "42P18", message: "could not determine data type of parameter $$$n" })]
+                        break
+                    }
+                    return failure
                 }
                 if s.prepared.contains(batch.statement) { return s.protocol_error(mut e, "42P05")? }
                 let saved = batch.clone()
@@ -982,6 +1008,8 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
         reject(mut s, mut e, batch.phase != .Simple)?
     }
     let response = reply(s, move results)
+    response.warnings = std.mem.replace(mut s.warnings, [])
+    if batch.phase == .Simple { response.notifications = s.take_notifications(mut e) }
     attach_prefix(mut response, mut batch.fetch, batch.phase != .Simple)
     // The first Execute can finish in resume_at after a write lock wait.
     if batch.phase == .Execute {
@@ -1003,7 +1031,10 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
 
 priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: parser.Savepoint) -> Output
     fails { transactions.Error, branches.Error } {
-    if s.state is .Idle { return .Failure(.{ code: "25P01" }) }
+    if s.state is .Idle {
+        let cmd = match command { .Create(_) => "SAVEPOINT", .Release(_) => "RELEASE SAVEPOINT", .RollbackTo(_) => "ROLLBACK TO SAVEPOINT" }
+        return .Failure(.{ code: "25P01", message: "$cmd can only be used in transaction blocks" })
+    }
     match command {
         .Create(name) => {
             e.savepoint(s.tx, name)?
@@ -1210,10 +1241,25 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 !(stmt is .Set { .. } || stmt is .SetTransaction(_,_) || stmt is .Show(_) || stmt is .LockTable(_,_,_)) {
                 e.safe_snapshot(s.tx, now)?
             }
-            if stmt is .LockTable(targets, mode, nowait) {
+            if stmt is .Listen(channel) {
+                e.stage_async(s.tx, .Listen(channel.clone()))?
+                .Some(.Command("LISTEN"))
+            } else if stmt is .Unlisten(channel) {
+                e.stage_async(s.tx, .Unlisten(channel.clone()))?
+                .Some(.Command("UNLISTEN"))
+            } else if stmt is .Notify(channel,payload) {
+                if payload.len() >= 8000 { fail Diagnostic { code: "22023", message: "payload string too long" } }
+                e.stage_async(s.tx, .Send(channel.clone(),payload.clone()))?
+                .Some(.Command("NOTIFY"))
+            } else if stmt is .LockTable(targets, mode, nowait) {
+                let prior = s.state
+                if prior == .Idle && (s.executed || batch.statements.len() > 1) { s.state = .InTrans }
+                defer { s.state = prior }
                 lock_table(mut e, s, targets, mode, nowait, fixed.is_none(), mut batch.deadlock_at)?
             } else if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
+            } else if stmt is .Catalog(query) && (try sequence_series(query)) is .Ok((name,label,series)) {
+                .Some(draw_series(mut e,mut s,now,name,label,series,analyzing(batch.phase),mut batch.fetch)?)
             } else if stmt is .SequenceCall(op, name, label, value, called) {
                 let fields: Vec<Field> = [.{ name: label.clone(), oid: 20 }]
                 if analyzing(batch.phase) { .Some(.Rows { fields, tag: "", rows: [], path: .Heap }) }
@@ -1221,6 +1267,13 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                     let n = sequence_value(mut e,mut s,now,op,name,value,called)?
                     .Some(.Rows { fields, tag: "SELECT 1", rows: [[.Some("$n")]], path: .Heap })
                 }
+            } else if stmt is .Reindex { schema, table, concurrently } {
+                if concurrently && (s.state != .Idle || batch.statements.len() != 1 || s.executed) {
+                    fail Diagnostic { code: "25001", message: "REINDEX CONCURRENTLY cannot run inside a transaction block" }
+                }
+                let cmd = parser.Maintenance { vacuum: false, targets: [.{ schema: schema.clone(), table: table.clone() }] }
+                let _ = maintain(mut e, s, now, cmd, false)?
+                .Some(.Command("REINDEX"))
             } else if stmt is .Maintenance(cmd) {
                 .Some(maintain(mut e, s, now, cmd, batch.statements.len() != 1 || s.executed)?)
             } else if stmt is .SequenceDdl(tag,schema,name,node) {
@@ -1241,12 +1294,13 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 e.swap_temporary(s.tx, mut s.temporary)?
                 s.temporary = transactions.Temporary.new()
                 let _ = e.advisory_unlock(s.connection, .None)
+                e.unlisten_all(s.connection)
                 s.cursors.clear()
                 s.prepared.clear()
                 s.current_values.clear()
                 .Some(.Command("DISCARD ALL"))
             } else if stmt is .AdvisoryCalls(calls) {
-                .Some(advisory_select(mut e, s, now, calls, analyzing(batch.phase), mut batch.params, mut batch.advisory, batch.fetch.formats)?)
+                .Some(advisory_select(mut e, mut s, now, calls, analyzing(batch.phase), mut batch.params, mut batch.advisory, batch.fetch.formats)?)
             } else if stmt is .Deallocate(name) {
                 if name is .Some(id) {
                     if s.prepared.remove(id).is_none() { fail Diagnostic { code: "26000" } }
@@ -1269,7 +1323,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Some(.Rows { tag: if analyzing(batch.phase) { "" } else { "SHOW" },
                     fields: [.{ name: label, oid: 25 }], rows, path: .Heap })
             } else if stmt is .Set { name, value, local, reset } {
-                if local && s.state is .Idle && batch.statements.len() == 1 && message_level(s) != "error" {
+                if local && s.state is .Idle && !s.executed && batch.statements.len() == 1 && message_level(s) != "error" {
                     results.push(.Warning(.LocalOutside))
                 }
                 if name == "role" || name == "session_authorization" {
@@ -1461,7 +1515,10 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Err(error) => { results.push(.Failure(error)); break },
             }
         }
-        output = apply_output_settings(mut s, move output)?
+        output = try { apply_output_settings(mut s, mut e, move output)? } catch {
+            Diagnostic { code, .. } => { results.push(.Failure(.{ code })); break },
+            _ => ?,
+        }
         if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         if batch.phase == .Execute {
             s.executed = true

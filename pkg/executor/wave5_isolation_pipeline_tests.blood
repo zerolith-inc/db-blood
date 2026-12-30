@@ -1,0 +1,108 @@
+namespace executor
+
+@tag("native")
+test "foreign key validation checks old rows while NOT VALID still checks new writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE TABLE p(k int primary key); CREATE TABLE c(k int); INSERT INTO c VALUES(1); ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY(k) REFERENCES p(k) NOT VALID"
+        assert s.query(mut e,1,setup)?.results == [.Command("CREATE TABLE"),.Command("CREATE TABLE"),.Command("INSERT 0 1"),.Command("ALTER TABLE")]
+        assert s.query(mut e,2,"INSERT INTO c VALUES(2)")?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert s.query(mut e,3,"ALTER TABLE c VALIDATE CONSTRAINT fk")?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert s.query(mut e,4,"INSERT INTO p VALUES(1); ALTER TABLE c VALIDATE CONSTRAINT fk")?.results == [.Command("INSERT 0 1"), .Command("ALTER TABLE")]
+    }
+}
+
+@tag("native")
+test "LISTEN and UNLISTEN roll back and busy listeners drain only at transaction end" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e,1,"LISTEN a; BEGIN; SAVEPOINT s; UNLISTEN *; LISTEN b; ROLLBACK TO s; COMMIT; BEGIN")?.state == .InTrans
+        assert b.query(mut e,2,"BEGIN; NOTIFY a; ROLLBACK")?.state == .Idle
+        assert b.query(mut e,3,"NOTIFY a, 'yes'; NOTIFY b; SELECT pg_notify('a', 'yes')")?.state == .Idle
+        assert a.query(mut e,4,"SELECT 1")?.notifications.is_empty()
+        let result = a.query(mut e,5,"ROLLBACK")?
+        assert result.notifications == [.{ pid: b.connection.to_u32(), channel: "a", payload: "yes" }]
+        assert a.query(mut e,6,"UNLISTEN *; NOTIFY a")?.notifications.is_empty()
+    }
+}
+
+@tag("native")
+test "deferred duplicate primary key fails at Sync and releases the implicit transaction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query_live(mut e,"CREATE TABLE t(k int primary key deferrable initially deferred)")?.results == [.Command("CREATE TABLE")]
+        assert s.parse_live(mut e,"INSERT INTO t VALUES(2),(2)")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 2")]
+        let err = s.sync_reply(mut e)?
+        assert err.state == .Idle && err.results[0] is .Failure(Diagnostic { code: "23505", detail: "Key (k)=(2) already exists.", .. })
+        assert s.query_live(mut e,"SELECT * FROM t")?.results[0] is .Rows { rows, .. } && rows.is_empty()
+    }
+}
+
+@tag("native")
+test "deferred primary keys expose every matching row before constraint checks" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e,1,"CREATE TABLE d(k int primary key deferrable initially deferred, v int); INSERT INTO d VALUES(3,4),(1,5)")?.results ==
+            [.Command("CREATE TABLE"),.Command("INSERT 0 2")]
+        assert s.query(mut e,2,"SELECT k FROM d ORDER BY k LIMIT 1")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]]
+        assert s.query(mut e,3,"UPDATE d SET v=7 WHERE k=3")?.results == [.Command("UPDATE 1")]
+        assert s.query(mut e,4,"BEGIN; INSERT INTO d VALUES(3,6)")?.state == .InTrans
+        assert s.query(mut e,5,"SELECT v FROM d WHERE k=3 ORDER BY v")?.results[0] is .Rows { rows, .. } && rows == [[.Some("6")],[.Some("7")]]
+        assert s.query(mut e,6,"ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "moving rows out of a partial index fails the serializable pivot on its next predicate read" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let setup = "CREATE TABLE x(i int, v int); CREATE INDEX x_i ON x(i) WHERE v=1; INSERT INTO x (SELECT generate_series(1,2),1)"
+        assert a.query(mut e,1,setup)?.results == [.Command("CREATE TABLE"),.Command("CREATE INDEX"),.Command("INSERT 0 2")]
+        let start = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        assert a.query(mut e,2,start)?.state == .InTrans
+        assert b.query(mut e,3,start)?.state == .InTrans
+        let predicate = "SELECT * FROM x WHERE v=1"
+        assert a.query(mut e,4,predicate)?.results[0] is .Rows { rows, .. } && rows.len() == 2
+        assert a.query(mut e,5,"UPDATE x SET v=2 WHERE v=1 AND i=1")?.results == [.Command("UPDATE 1")]
+        assert b.query(mut e,6,"UPDATE x SET v=2 WHERE v=1 AND i=2")?.results == [.Command("UPDATE 1")]
+        assert a.query(mut e,7,"COMMIT")?.state == .Idle
+        assert b.query(mut e,8,predicate)?.results[0] is .Failure(Diagnostic { code: "40001", .. })
+        assert b.query(mut e,9,"ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "scalar write subqueries see prior writes and enforce cardinality" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE TABLE src(i int); CREATE TABLE dst(i int); INSERT INTO dst VALUES((SELECT i FROM src))"
+        assert s.query(mut e,1,setup)?.results == [.Command("CREATE TABLE"),.Command("CREATE TABLE"),.Command("INSERT 0 1")]
+        assert s.query(mut e,2,"SELECT * FROM dst")?.results[0] is .Rows { rows, .. } && rows == [[.None]]
+        assert s.query(mut e,3,"INSERT INTO src VALUES(9); UPDATE dst SET i=(SELECT i FROM src)")?.results == [.Command("INSERT 0 1"),.Command("UPDATE 1")]
+        assert s.query(mut e,4,"SELECT * FROM dst")?.results[0] is .Rows { rows, .. } && rows == [[.Some("9")]]
+        assert s.query(mut e,5,"INSERT INTO src VALUES(10)")?.results == [.Command("INSERT 0 1")]
+        assert s.query(mut e,6,"INSERT INTO dst VALUES((SELECT i FROM src))")?.results[0] is .Failure(Diagnostic { code: "21000", .. })
+    }
+}
