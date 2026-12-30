@@ -10,8 +10,8 @@ priv struct SqlClient {
 priv struct ServerProbeState {
     listening_sent: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
     wal_syncs: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
-    fail_after_published: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
-    fail_on_written: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    arm_fail_stage: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    active_fail_stage: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
     gate_arm: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
     cancel_armed: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
     cancel_pid: std.sync.Atomic<u32> = std.sync.Atomic.new(0),
@@ -41,6 +41,52 @@ priv fn read_backend_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<(u
     let body = buf.view_of()[5..1 + size].to_vec()
     buf.consume(1 + size)
     .Some((tag, move body))
+}
+
+priv fn send_extended_uncommitted(mut c: SqlClient, sql: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let pkt: Vec<u8> = []
+    // Parse unnamed statement: 'P' + len + ""\0 + sql\0 + int16(0)
+    let p_at = pkt.len()
+    pkt.push('P')
+    pkt.push_u32_be(0)
+    pkt.push(0)
+    pkt.push_str(sql)
+    pkt.push(0)
+    pkt.push_u16_be(0)
+    pkt.put_u32_be(p_at + 1, (pkt.len() - p_at - 1).to_u32())
+    // Bind unnamed portal to unnamed statement: 'B' + len + ""\0 + ""\0 + int16(0) + int16(0) + int16(0)
+    let b_at = pkt.len()
+    pkt.push('B')
+    pkt.push_u32_be(0)
+    pkt.push(0)
+    pkt.push(0)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(0)
+    pkt.put_u32_be(b_at + 1, (pkt.len() - b_at - 1).to_u32())
+    // Execute unnamed portal: 'E' + len + ""\0 + int32(0)
+    let e_at = pkt.len()
+    pkt.push('E')
+    pkt.push_u32_be(0)
+    pkt.push(0)
+    pkt.push_u32_be(0)
+    pkt.put_u32_be(e_at + 1, (pkt.len() - e_at - 1).to_u32())
+    // Flush without Sync: 'H' + int32(4)
+    pkt.push('H')
+    pkt.push_u32_be(4)
+    std.sys.Net.send(c.fd, pkt)?
+    // Drain ParseComplete ('1'), BindComplete ('2'), and CommandComplete ('C').
+    let expected_tags: [u8; 3] = ['1', '2', 'C']
+    for expected in expected_tags {
+        let .Some((tag, _)) = read_backend_frame(c.fd, mut c.buf)? else {
+            fail std.sys.io(.UnexpectedEof, "missing extended pre-sync frame")
+        }
+        if tag != expected { fail std.sys.io(.Invalid, "unexpected extended pre-sync tag") }
+    }
+}
+
+priv fn send_sync_frame(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, ['S', 0, 0, 0, 4])?
 }
 
 priv fn send_query_frame(fd: std.os.Fd, sql: str) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -167,6 +213,14 @@ priv fn connect_sql(port: u16, password: str, salt_b64: str, iterations: u32) ->
     .{ fd, pid, key, buf }
 }
 
+priv fn stage_code(stage: str) -> u64 {
+    if stage == "before" { return 1 }
+    if stage == "written" { return 2 }
+    if stage == "wal_synced" { return 3 }
+    if stage == "published" { return 4 }
+    0
+}
+
 priv layer GroupProbe(
     port: u16,
     entered_ch: std.sync.Channel<()>,
@@ -175,10 +229,12 @@ priv layer GroupProbe(
 ): commit.Events needs { std.sys.Net } {
     defer release_probe(move probe)
     fn reached(stage: str) fails { std.sys.IoError } {
+        let code = stage_code(stage)
+        if code != 0 && (probe.with { s => s.active_fail_stage.load(.Acquire) }) == code {
+            probe.with { s => s.active_fail_stage.store(0, .Release) }
+            fail std.sys.io(.Invalid, "injected WAL group flush failure")
+        }
         if stage == "before" {
-            if (probe.with { s => s.fail_on_written.load(.Acquire) }) {
-                fail std.sys.io(.Invalid, "injected WAL group flush failure")
-            }
             if (probe.with { s => s.gate_arm.swap(false, .AcqRel) }) {
                 let _ = entered_ch.send(())
                 let _ = try release_ch.recv()
@@ -199,8 +255,11 @@ priv layer GroupProbe(
         if stage == "wal_synced" {
             probe.with { s => let _ = s.wal_syncs.fetch_add(1, .AcqRel) }
         }
-        if stage == "published" && (probe.with { s => s.fail_after_published.swap(false, .AcqRel) }) {
-            probe.with { s => s.fail_on_written.store(true, .Release) }
+        if stage == "published" {
+            let next_fail = probe.with { s => s.arm_fail_stage.swap(0, .AcqRel) }
+            if next_fail != 0 {
+                probe.with { s => s.active_fail_stage.store(next_fail, .Release) }
+            }
         }
     }
 }
@@ -242,7 +301,7 @@ priv fn stage_concurrent_pair(
         probe.with { s => s.cancel_armed.store(true, .Release) }
     }
     if fail_next_write {
-        probe.with { s => s.fail_after_published.store(true, .Release) }
+        probe.with { s => s.arm_fail_stage.store(1, .Release) }
     }
     let _ = release_ch.send(())
     let _ = read_until_ready(mut ctl)?
@@ -270,11 +329,46 @@ priv fn run_test_clients(
     let d = connect_sql(port, password, salt_b64, iterations)?
     defer std.sys.Net.close_quiet(move d.fd)
 
-    send_query_frame(a.fd, "CREATE TABLE ctl_gate(id bigint PRIMARY KEY, v bigint); INSERT INTO ctl_gate VALUES (1, 0); CREATE TABLE items(id bigint PRIMARY KEY, tag text); CREATE INDEX items_tag_idx ON items(tag)")?
+    send_query_frame(a.fd, "CREATE TABLE ctl_gate(id bigint PRIMARY KEY, v bigint); INSERT INTO ctl_gate VALUES (1, 0); CREATE TABLE items(id bigint PRIMARY KEY, tag text); CREATE INDEX items_tag_idx ON items(tag); CREATE TABLE serial_items(id SERIAL PRIMARY KEY, tag text); CREATE INDEX serial_items_tag_idx ON serial_items(tag)")?
     let .Ok(created_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "create tags") }
-    assert created_tags == ["CREATE TABLE", "INSERT 0 1", "CREATE TABLE", "CREATE INDEX"]
+    assert created_tags == ["CREATE TABLE", "INSERT 0 1", "CREATE TABLE", "CREATE INDEX", "CREATE TABLE", "CREATE INDEX"]
 
-    // 1. Four concurrent SQL client writes share a single WAL durability sync.
+    // 1. Four concurrent multi-row SERIAL inserts coalesce both shared sequence advances
+    // and row+index commits under a single WAL durability sync.
+    let before_serial = probe.with { s => s.wal_syncs.load(.Acquire) }
+    probe.with { s => s.gate_arm.store(true, .Release) }
+    send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
+    let _ = try entered_ch.recv()
+    send_query_frame(a.fd, "INSERT INTO serial_items(tag) VALUES ('sa'), ('sa')")?
+    send_query_frame(b.fd, "INSERT INTO serial_items(tag) VALUES ('sb'), ('sb')")?
+    send_query_frame(c.fd, "INSERT INTO serial_items(tag) VALUES ('sc'), ('sc')")?
+    send_query_frame(d.fd, "INSERT INTO serial_items(tag) VALUES ('sd'), ('sd')")?
+    let _ = release_ch.send(())
+    let _ = read_until_ready(mut ctl)?
+    for s_ins in [read_until_ready(mut a)?, read_until_ready(mut b)?, read_until_ready(mut c)?, read_until_ready(mut d)?] {
+        let .Ok(tags) = try command_tags(s_ins) else { fail std.sys.io(.Invalid, "serial tags") }
+        assert tags == ["INSERT 0 2"]
+    }
+    // ctl_gate (1 sync) + shared 4-client SERIAL counters & commits (1 sync) = +2 syncs (vs +9 ungrouped).
+    assert (probe.with { s => s.wal_syncs.load(.Acquire) }) == before_serial + 2
+
+    // 2. Two extended-protocol clients with completed writes and standalone Sync buffered
+    // coalesce their commits under one WAL durability sync.
+    send_extended_uncommitted(mut c, "INSERT INTO items VALUES (20, 'ext_c')")?
+    send_extended_uncommitted(mut d, "INSERT INTO items VALUES (21, 'ext_d')")?
+    let before_ext = probe.with { s => s.wal_syncs.load(.Acquire) }
+    probe.with { s => s.gate_arm.store(true, .Release) }
+    send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
+    let _ = try entered_ch.recv()
+    send_sync_frame(c.fd)?
+    send_sync_frame(d.fd)?
+    let _ = release_ch.send(())
+    let _ = read_until_ready(mut ctl)?
+    assert read_until_ready(mut c)?.len() == 1
+    assert read_until_ready(mut d)?.len() == 1
+    assert (probe.with { s => s.wal_syncs.load(.Acquire) }) == before_ext + 2
+
+    // 3. Four concurrent SQL client writes share a single WAL durability sync.
     let before_group = probe.with { s => s.wal_syncs.load(.Acquire) }
     probe.with { s => s.gate_arm.store(true, .Release) }
     send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
@@ -438,7 +532,17 @@ test "server batches concurrent SQL commits under one sync, withholds acks on fl
                 [.Some("5"), .Some("gamma_2")],
                 [.Some("6"), .Some("delta")],
                 [.Some("10"), .Some("winner")],
+                [.Some("20"), .Some("ext_c")],
+                [.Some("21"), .Some("ext_d")],
             ]
+
+            let serial_heap = s.query(mut recovered.engine, now, "SELECT count(*), min(id), max(id) FROM serial_items")?
+            let .Rows { rows: serial_summary, .. } = serial_heap.results[0] else { assert false; return }
+            assert serial_summary == [[.Some("8"), .Some("1"), .Some("8")]]
+
+            let serial_idx = s.query(mut recovered.engine, now, "SELECT count(*) FROM serial_items WHERE tag = 'sc'")?
+            let .Rows { rows: serial_idx_rows, .. } = serial_idx.results[0] else { assert false; return }
+            assert serial_idx_rows == [[.Some("2")]]
 
             let idx = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'alpha_2'")?
             let .Rows { rows: idx_rows, .. } = idx.results[0] else { assert false; return }
@@ -460,6 +564,133 @@ test "server batches concurrent SQL commits under one sync, withholds acks on fl
             let .Rows { rows: cancelled_rows, .. } = idx_cancelled.results[0] else { assert false; return }
             assert cancelled_rows.is_empty()
             s.disconnect(mut recovered.engine)?
+        }
+    }
+}
+
+priv fn run_boundary_cut_clients(
+    port: u16,
+    password: str,
+    salt_b64: str,
+    iterations: u32,
+    cut_code: u64,
+    listening_ch: std.sync.Channel<()>,
+    entered_ch: std.sync.Channel<()>,
+    release_ch: std.sync.Channel<()>,
+    probe: std.sync.Shared<ServerProbeState>
+) needs { std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError } {
+    let _ = try listening_ch.recv()
+    let ctl = connect_sql(port, password, salt_b64, iterations)?
+    defer std.sys.Net.close_quiet(move ctl.fd)
+    let a = connect_sql(port, password, salt_b64, iterations)?
+    defer std.sys.Net.close_quiet(move a.fd)
+    let b = connect_sql(port, password, salt_b64, iterations)?
+    defer std.sys.Net.close_quiet(move b.fd)
+
+    send_query_frame(a.fd, "CREATE TABLE ctl_gate(id bigint PRIMARY KEY, v bigint); INSERT INTO ctl_gate VALUES (1, 0); CREATE TABLE items(id bigint PRIMARY KEY, label text); CREATE INDEX items_label_idx ON items(label)")?
+    let .Ok(setup_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "setup") }
+    assert setup_tags == ["CREATE TABLE", "INSERT 0 1", "CREATE TABLE", "CREATE INDEX"]
+
+    probe.with { s => s.gate_arm.store(true, .Release) }
+    send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
+    let _ = try entered_ch.recv()
+    send_query_frame(a.fd, "INSERT INTO items VALUES (1, 'a'), (2, 'a')")?
+    send_query_frame(b.fd, "INSERT INTO items VALUES (3, 'b'), (4, 'b')")?
+    probe.with { s => s.arm_fail_stage.store(cut_code, .Release) }
+    let _ = release_ch.send(())
+    let _ = read_until_ready(mut ctl)?
+    // No client acknowledgment is ever sent when the grouped flush aborts at any cut.
+    assert read_backend_frame(a.fd, mut a.buf)?.is_none()
+    assert read_backend_frame(b.fd, mut b.buf)?.is_none()
+}
+
+@tag("live")
+test "grouped two-row indexed SQL commits recover ordered whole prefixes across commit, sync and publication cuts" {
+    provide {
+        runtime.Live,
+        httpwire.Http, tls.OpenSsl,
+        parser.PgQuery, executor.Pglz, runtime.ArchiveWorker
+    } {
+        // 1: before write, 2: written (complete records), 3: wal_synced, 4: published (lost reply).
+        for cut_code in [1u64, 2, 3, 4] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.join("db")?
+            std.sys.Fs.create_dir_mode(root, 0o700)?
+            let (password, verifier_line) = pgwire.mint()?
+            let verifier = pgwire.Verifier.parse(verifier_line)?
+            let v_parts = std.text.split(std.text.trim_end(verifier_line), "$$")
+            let v_params = std.text.split(v_parts[1], ":")
+            let iterations = std.num.parse_u32(v_params[0]) ?? 4096
+            let salt_b64 = v_params[1].clone()
+
+            let port = free_loopback_port()?
+            let probe = std.sync.Shared.new(ServerProbeState {})
+            defer release_probe(move probe)
+            let listening_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move listening_ch)
+            let entered_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move entered_ch)
+            let release_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move release_ch)
+
+            let network = Network { host: std.sys.IpAddr.parse("127.0.0.1")?, port }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals) ?? ()
+            let work: std.sync.Channel<ArchiveWork> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move work)
+            let replies: std.sync.Channel<ArchiveReply> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move replies)
+            let progress = ArchiveProgress {}
+            defer close_progress(move progress)
+
+            provide {
+                GroupProbe(port, entered_ch, release_ch, move probe.share()),
+                ListeningFs(listening_ch, move probe.share())
+            } {
+                let local = provide { commit.Silent } { host.Local.open_profile(root, .Local)? }
+                defer host.Local.close(move local)
+                let operator = command.Context { database: std.enc.hex_str(local.database.bytes), principal: "postgres" }
+                scope {
+                    let clients_task = fork {
+                        let client_probe = probe.share()
+                        defer release_probe(move client_probe)
+                        run_boundary_cut_clients(port, password, salt_b64, iterations, cut_code, listening_ch, entered_ch, release_ch, client_probe)?
+                    }
+                    let server_outcome: Option<()> = try serve_sql(mut local.engine, false, network, .None, signals, verifier, operator, .None, work, replies, mut progress, false)
+                    std.tasks.Task.join(move clients_task)?
+                    assert server_outcome.is_none()
+                }
+            }
+
+            // Verify both rows and both secondary index entries across two consecutive restarts.
+            for _ in 0..2 {
+                provide { commit.Silent } {
+                    let recovered = host.Local.open_profile(root, .Local)?
+                    defer host.Local.close(move recovered)
+                    let now = wall_seconds()
+                    let s = executor.Session.new(0)
+                    let heap = s.query(mut recovered.engine, now, "SELECT id, label FROM items ORDER BY id")?
+                    let .Rows { rows: heap_rows, .. } = heap.results[0] else { assert false; return }
+                    let idx_a = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE label = 'a' ORDER BY id")?
+                    let .Rows { rows: a_rows, .. } = idx_a.results[0] else { assert false; return }
+                    let idx_b = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE label = 'b' ORDER BY id")?
+                    let .Rows { rows: b_rows, .. } = idx_b.results[0] else { assert false; return }
+                    if cut_code == 1 {
+                        assert heap_rows.is_empty() && a_rows.is_empty() && b_rows.is_empty()
+                    } else {
+                        assert heap_rows == [
+                            [.Some("1"), .Some("a")],
+                            [.Some("2"), .Some("a")],
+                            [.Some("3"), .Some("b")],
+                            [.Some("4"), .Some("b")],
+                        ]
+                        assert a_rows == [[.Some("1")], [.Some("2")]]
+                        assert b_rows == [[.Some("3")], [.Some("4")]]
+                    }
+                    s.disconnect(mut recovered.engine)?
+                }
+            }
         }
     }
 }

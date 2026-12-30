@@ -365,6 +365,11 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
 
 pub fn Session.in_transaction(s: Session) -> bool { !(s.state is .Idle) || s.tx != 0 }
 
+pub fn Session.has_sync_commit(s: Session, e: transactions.Engine) -> bool {
+    if !(s.state is .Idle) || s.tx == 0 || s.discard || s.pending.is_some() { return false }
+    (try e.can_batch_commit(s.tx)) == .Ok(true)
+}
+
 pub fn Session.set_defer_commit(mut s: Session, enabled: bool) { s.defer_commit = enabled }
 
 pub fn Session.has_deferred_commit(s: Session) -> bool { s.deferred.is_some() }
@@ -790,8 +795,14 @@ priv fn validate_commit(mut s: Session, mut e: transactions.Engine, now: u64, ba
     false
 }
 
-priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u64, is_sync: bool,
-    move pending_warning: Option<Output>, move pending_output: Option<Output>)
+priv struct DetachedFinish {
+    tx: u64,
+    cost: transactions.LogicalCost,
+    settings: Map<str, Option<str>>,
+    updates: Vec<types.Change>,
+}
+
+priv fn detach_finishing_tx(mut s: Session, mut e: transactions.Engine, now: u64) -> Option<DetachedFinish>
     needs { std.sys.Fs, commit.Events }
     fails { transactions.Error, branches.Error } {
     s.portals.clear()
@@ -799,13 +810,23 @@ priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u
     let tx = std.mem.replace(mut s.tx, 0)
     s.executed = false
     s.state = .Idle
+    if tx == 0 { return .None }
     s.saved_settings = []
     let settings = std.mem.replace(mut s.settings, .{}).session
     let cost = e.logical_cost(tx)?
     e.swap_temporary(tx, mut s.temporary)?
     let updates = e.temporary_updates(tx)?
+    .Some(.{ tx, cost, settings, updates })
+}
+
+priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u64, is_sync: bool,
+    move pending_warning: Option<Output>, move pending_output: Option<Output>)
+    needs { std.sys.Fs, commit.Events }
+    fails { transactions.Error, branches.Error } {
+    let .Some(detached) = detach_finishing_tx(mut s, mut e, now)? else { return }
     s.deferred = .Some(.{
-        tx, now, cost, settings, updates,
+        tx: detached.tx, now, cost: detached.cost,
+        settings: move detached.settings, updates: move detached.updates,
         pending_warning: move pending_warning,
         pending_output: move pending_output,
         is_sync,
@@ -868,23 +889,13 @@ pub fn Session.abandon_deferred_commit(mut s: Session) {
 priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read: bool) -> transactions.Resolution
     needs { std.sys.Fs, commit.Events }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    s.portals.clear()
-    if s.tx != 0 && e.temporary_changed(s.tx)? { temporary_commit(mut e, s.tx, now)? }
-    let tx = std.mem.replace(mut s.tx, 0)
-    s.executed = false
-    s.state = .Idle
-    if tx == 0 { return .ReadOnly }
-    s.saved_settings = []
-    let settings = std.mem.replace(mut s.settings, .{}).session
-    let cost = e.logical_cost(tx)?
-    e.swap_temporary(tx, mut s.temporary)?
-    let updates = e.temporary_updates(tx)?
+    let .Some(detached) = detach_finishing_tx(mut s, mut e, now)? else { return .ReadOnly }
     // A read without private writes can finish on its pinned view.
     let outcome = if pinned_read {
-        e.abort(tx)?
+        e.abort(detached.tx)?
         transactions.Resolution.ReadOnly
-    } else { e.commit_tx(tx, now, s.actor)? }
-    finalize_commit_state(mut s, outcome, cost, move settings, move updates)
+    } else { e.commit_tx(detached.tx, now, s.actor)? }
+    finalize_commit_state(mut s, outcome, detached.cost, move detached.settings, move detached.updates)
     outcome
 }
 
@@ -895,7 +906,15 @@ priv fn output_fields(output: Output) -> Option<[Field]> {
     }
 }
 
-// Source relation identities are metadata, not part of the fixed row type.
+// Limit retained syntax per idle connection, especially after a large
+// literal or IN list. All catalog lookups and permissions run again.
+priv fn cache_statement_syntax(mut s: Session, mut batch: Pending, waiting: bool) {
+    if !batch.nested && !waiting && (batch.phase == .Simple || batch.phase == .Execute) && batch.sql.len() <= 4096 &&
+        batch.statements.len() == 1 && (batch.statements[0].statement is .Select { .. } || batch.statements[0].statement is .Catalog(_)) {
+        let source: Option<str> = if batch.phase == .Execute { .Some(batch.statement.clone()) } else { .None }
+        s.syntax = .Some(.{ source, sql: std.mem.replace(mut batch.sql, ""), statements: std.mem.replace(mut batch.statements, []) })
+    }
+}
 priv fn same_result(previous: Output, current: Output) -> bool {
     if previous is .WideReturning(_) { return previous == current }
     let .Some(old) = output_fields(previous) else { return current is .Empty }
@@ -1001,11 +1020,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     if s.deferred is .Some(_) {
         let holder = reply(s, [])
         attach_prefix(mut holder, mut batch.fetch, batch.phase != .Simple)
-        if !batch.nested && (batch.phase == .Simple || batch.phase == .Execute) && batch.sql.len() <= 4096 &&
-            batch.statements.len() == 1 && (batch.statements[0].statement is .Select { .. } || batch.statements[0].statement is .Catalog(_)) {
-            let source: Option<str> = if batch.phase == .Execute { .Some(batch.statement.clone()) } else { .None }
-            s.syntax = .Some(.{ source, sql: std.mem.replace(mut batch.sql, ""), statements: std.mem.replace(mut batch.statements, []) })
-        }
+        cache_statement_syntax(mut s, mut batch, false)
         if std.mem.replace(mut s.deferred, .None) is .Some(d) {
             d.results = move results
             d.prefix = std.mem.replace(mut holder.prefix, .None)
@@ -1022,13 +1037,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     attach_prefix(mut response, mut batch.fetch, batch.phase != .Simple)
     // The first Execute can finish in resume_at after a write lock wait.
     if batch.phase == .Execute { finish_fetch(mut s, batch.portal, mut response, mut batch.fetch)? }
-    // Limit retained syntax per idle connection, especially after a large
-    // literal or IN list. All catalog lookups and permissions run again.
-    if !batch.nested && !response.waiting && (batch.phase == .Simple || batch.phase == .Execute) && batch.sql.len() <= 4096 &&
-        batch.statements.len() == 1 && (batch.statements[0].statement is .Select { .. } || batch.statements[0].statement is .Catalog(_)) {
-        let source: Option<str> = if batch.phase == .Execute { .Some(batch.statement.clone()) } else { .None }
-        s.syntax = .Some(.{ source, sql: std.mem.replace(mut batch.sql, ""), statements: std.mem.replace(mut batch.statements, []) })
-    }
+    cache_statement_syntax(mut s, mut batch, response.waiting)
     response
 }
 

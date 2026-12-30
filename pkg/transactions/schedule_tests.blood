@@ -26,6 +26,7 @@ test "schedule revision skips only contiguous data publications" {
 priv struct BatchSyncState {
     syncs: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
     fail_before: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    block_cap: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
 }
 
 priv fn release_batch_state(move state: std.sync.Shared<BatchSyncState>) {
@@ -36,6 +37,10 @@ priv layer BatchSyncProbe(
     move state: std.sync.Shared<BatchSyncState>
 ): commit.Events {
     defer release_batch_state(move state)
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> {
+        let cap = state.with { s => s.block_cap.load(.Acquire) }
+        if cap == 0 { .None } else { .Some((cap, 65536, 4096)) }
+    }
     fn reached(stage: str) fails { std.sys.IoError } {
         if stage == "before" && (state.with { s => s.fail_before.load(.Acquire) }) {
             fail std.sys.io(.Invalid, "injected group write failure")
@@ -113,6 +118,51 @@ test "commit_batch withholds visibility until one durable WAL sync and recovers 
         for k in 5u64..7 {
             assert e.get(tx, [k.to_u8()])?.is_none()
         }
+        e.abort(tx)?
+    }
+}
+
+@tag("native")
+test "commit_batch preserves lower locator advance when higher reverse-order commit hits capacity" {
+    let state = std.sync.Shared.new(BatchSyncState {})
+    defer std.sync.Shared.release(move state)
+    provide { std.sim.SimDisk, std.sys.SimFs, BatchSyncProbe(move state.share()) } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let tx_low = e.begin_at(0, .ReadCommitted, false, 10)?
+            e.start_at(tx_low, 10)?
+            assert e.reserve_range(tx_low, [99], 1)? == .Some(0)
+            put(mut e, tx_low, 1, 11)?
+            e.end_statement(tx_low)?
+
+            let tx_high = e.begin_at(0, .ReadCommitted, false, 10)?
+            e.start_at(tx_high, 10)?
+            assert e.reserve_range(tx_high, [99], 1)? == .Some(1)
+            let .Locked(_) = e.lock(tx_high, [2], .Wait)? else { assert false; return }
+            e.stage(tx_high, .{ key: [2], value: .Some(Vec.filled(131072, 7u8)) })?
+            e.end_statement(tx_high)?
+
+            // Allow a small single-row commit (~2063 4 KiB blocks) while refusing the 128 KiB payload (+96 blocks).
+            state.with { s => s.block_cap.store(2070, .Release) }
+            let outcomes = e.commit_batch(10, [.{ id: tx_high }, .{ id: tx_low }])?
+            assert outcomes == [.Err(.Branch(.Capacity)), .Ok(.Published(1))]
+            state.with { s => s.block_cap.store(0, .Release) }
+
+            let tx_next = e.begin_at(0, .ReadCommitted, false, 11)?
+            e.start_at(tx_next, 11)?
+            assert e.reserve_range(tx_next, [99], 1)? == .Some(1)
+            e.abort(tx_next)?
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        let tx = e.begin_at(0, .ReadCommitted, false, 12)?
+        e.start_at(tx, 12)?
+        assert e.get(tx, [1])? == .Some([11])
+        assert e.get(tx, [2])?.is_none()
+        assert e.reserve_range(tx, [99], 1)? == .Some(1)
         e.abort(tx)?
     }
 }

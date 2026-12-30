@@ -59,7 +59,10 @@ pub linear struct Engine {
     priv active: Vec<Transaction>,
     priv slots: Map<u64, u64> = Map.new(),
     priv batching: bool = false,
+    priv counter_staging: bool = false,
     priv pending: PendingCounters = .{},
+    priv staged_counters: Vec<StagedCounters> = [],
+    priv staged_counter_ends: Map<(u64, Vec<u8>), u64> = Map.new(),
     priv accounts: Vec<Account> = [],
     priv advisory: Vec<Advisory> = [],
     priv manager: locks.Manager,
@@ -82,11 +85,13 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     branches.Database.close(move db)
 }
 
+pub fn Engine.observed_time(e: Engine) -> u64 { e.db.observed_time() }
+
 // Branch lifecycle and GC share the publication order. Only commit_tx
 // may publish transactional data while the engine owns the database.
 pub fn Engine.manage(mut e: Engine, now: u64, command: branches.Command) -> u64
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error, Error } {
-    flush_counters(mut e)?
+    flush_all_counters(mut e)?
     if command is .Write { .. } { fail Error.Invalid }
     e.db.apply(now, command)?
 }
@@ -107,7 +112,7 @@ pub fn Engine.begin_at(mut e: Engine, branch: u64, level: Isolation, read_only: 
 
 pub fn Engine.history(mut e: Engine, now: u64, view: branches.View) -> (branches.Access, u64)
     needs { std.sys.Fs, commit.Events } fails { branches.Error } {
-    observe_counters(mut e)?
+    observe_all_counters(mut e)?
     e.db.history(now, view)?
 }
 
@@ -307,7 +312,7 @@ pub fn Engine.has_writes(e: Engine, id: u64) -> bool fails { Error } {
 
 pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches.Actor> = .None) -> Resolution
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
-    try { flush_counters(mut e)? } catch {
+    try { flush_all_counters(mut e)? } catch {
         err => { e.abort(id)?; fail err },
     }
     let i = index(e, id)?
@@ -361,11 +366,10 @@ pub struct CommitItem { id: u64, actor: Option<branches.Actor> = .None }
 @derive(Copy, Eq, Show)
 pub enum CommitError { Tx(Error), Branch(branches.Error) }
 
-priv struct PreparedBatchWrite {
+priv struct PendingBatchTx {
     pos: u64,
-    charged: Option<u64>,
-    cost: LogicalCost,
-    write: branches.BatchWrite,
+    id: u64,
+    actor: Option<branches.Actor>,
 }
 
 pub fn Engine.can_batch_commit(e: Engine, id: u64) -> bool fails { Error } {
@@ -376,61 +380,165 @@ pub fn Engine.can_batch_commit(e: Engine, id: u64) -> bool fails { Error } {
     !tx.edits.entries.is_empty() || has_durable_ranges(tx)
 }
 
-priv fn try_write_batch(mut e: Engine, now: u64, writes: [branches.BatchWrite], entries: [PreparedBatchWrite], from: u64)
-    -> Result<Vec<u64>, branches.Error>
+priv fn run_single_commit(mut e: Engine, id: u64, now: u64, actor: Option<branches.Actor>)
+    -> Result<Resolution, CommitError>
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
-    try { .Ok(e.db.write_batch(now, writes)?) } catch {
+    try { .Ok(e.commit_tx(id, now, actor)?) } catch {
+        Error.Invalid => .Err(.Tx(.Invalid)),
+        Error.Failed => .Err(.Tx(.Failed)),
+        Error.Serialization => .Err(.Tx(.Serialization)),
+        Error.BudgetExceeded => .Err(.Tx(.BudgetExceeded)),
+        Error.ReadOnly => .Err(.Tx(.ReadOnly)),
+        Error.LockUnavailable => .Err(.Tx(.LockUnavailable)),
+        Error.Waiting => .Err(.Tx(.Waiting)),
+        Error.Deadlock => .Err(.Tx(.Deadlock)),
+        Error.MissingSavepoint => .Err(.Tx(.MissingSavepoint)),
+        branches.Error.Capacity => .Err(.Branch(.Capacity)),
+        branches.Error.Invalid => .Err(.Branch(.Invalid)),
+        branches.Error.Unavailable => .Err(.Branch(.Unavailable)),
+        branches.Error.Conflict => .Err(.Branch(.Conflict)),
+        branches.Error.Corrupt => .Err(.Branch(.Corrupt)),
+        _ => ?,
+    }
+}
+
+priv fn remove_batch_tx(mut e: Engine, i: u64) -> Option<branches.Error> {
+    match try remove_transaction(mut e, i) {
+        .Ok(()) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatchTx>,
+    mut outcomes: Vec<Result<Resolution, CommitError>>)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    if chunk.is_empty() && e.staged_counters.is_empty() { return }
+    let entries = std.mem.replace(mut chunk, [])
+    let counters = std.mem.replace(mut e.staged_counters, [])
+    e.staged_counter_ends.clear()
+    let at_now = std.num.max(now, e.db.observed_time())
+    for sc in counters { if sc.now > at_now { at_now = sc.now } }
+
+    // Keep live transactions intact in e.active until write_batch succeeds so a
+    // Capacity fallback can recompute each survivor's counter advances cleanly.
+    let writes: Vec<branches.BatchWrite> = Vec.with_capacity(counters.len() + entries.len())
+    for sc in counters {
+        writes.push(counter_batch_write(e, sc.account, sc.cost, sc.branch, sc.changes))
+    }
+    let active_entries: Vec<PendingBatchTx> = Vec.with_capacity(entries.len())
+    let batch_high_water: Map<(u64, Vec<u8>), u64> = Map.new()
+    for entry in entries {
+        let .Ok(i) = try index(e, entry.id) else {
+            outcomes[entry.pos] = .Err(.Tx(.Invalid))
+            continue
+        }
+        match try e.db.readmit(e.active[i].access, at_now, .Some(e.active[i].reader)) {
+            .Ok(access) => e.active[i].access = access,
+            .Err(berr) => {
+                outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id) ?? .Branch(berr))
+                continue
+            },
+        }
+        let changes = e.active[i].edits.entries.clone()
+        if (try publish_ranges_batch(e.db, mut batch_high_water, e.active[i], mut changes)) is .Err(berr) {
+            outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id) ?? .Branch(berr))
+            continue
+        }
+        if changes.is_empty() {
+            outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id) is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
+            continue
+        }
+        let account = e.active[i].account
+        let cost = e.active[i].cost
+        let charge: Option<branches.WorkCharge> = if account is .Some(slot) && (cost.rows != 0 || cost.write_bytes != 0) {
+            .Some(.{ principal: e.accounts[slot].principal.clone(), rows: cost.rows, write_bytes: cost.write_bytes })
+        } else { .None }
+        writes.push(.{ branch: e.active[i].branch, changes: move changes, charge, actor: entry.actor.clone() })
+        active_entries.push(entry.clone())
+    }
+    if writes.is_empty() { return }
+
+    let batch_outcome: Result<Vec<u64>, branches.Error> = try { .Ok(e.db.write_batch(at_now, writes)?) } catch {
         branches.Error.Capacity => .Err(.Capacity),
         branches.Error.Invalid => .Err(.Invalid),
         branches.Error.Unavailable => .Err(.Unavailable),
         branches.Error.Conflict => .Err(.Conflict),
         branches.Error.Corrupt => .Err(.Corrupt),
-        commit.Error.Unknown => fail commit.Error.Unknown,
-        err => {
-            for rest in from..entries.len() {
-                if entries[rest].charged is .Some(slot) { refund(mut e.accounts[slot].usage, entries[rest].cost) }
+        commit.Error.Unknown => {
+            for entry in active_entries {
+                if (try index(e, entry.id)) is .Ok(i) { let _ = remove_batch_tx(mut e, i) }
             }
+            fail commit.Error.Unknown
+        },
+        err => {
+            refund_staged_counters(mut e, counters, 0)
+            for entry in active_entries { let _ = abort_batch_tx(mut e, entry.id) }
             fail err
         },
     }
-}
 
-priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PreparedBatchWrite>,
-    mut outcomes: Vec<Result<Resolution, CommitError>>)
-    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
-    if chunk.is_empty() { return }
-    let entries = std.mem.replace(mut chunk, [])
-    let writes: Vec<branches.BatchWrite> = Vec.with_capacity(entries.len())
-    for entry in entries { writes.push(entry.write.clone()) }
-    match try_write_batch(mut e, now, writes, entries, 0)? {
+    match batch_outcome {
         .Ok(versions) => {
-            for m in 0..entries.len() {
-                let v = versions[m]
+            for c in 0..counters.len() {
+                settle_staged_counter(mut e, counters[c], versions[c])
+            }
+            for m in 0..active_entries.len() {
+                let v = versions[counters.len() + m]
                 if v > 0 && v - 1 == e.schedule_head { e.schedule_head = v }
-                if entries[m].charged is .Some(slot) { settle(mut e.accounts[slot].usage, entries[m].cost) }
-                outcomes[entries[m].pos] = .Ok(.Published(v))
+                let entry = active_entries[m]
+                if (try index(e, entry.id)) is .Ok(i) {
+                    let account = e.active[i].account
+                    let cost = e.active[i].cost
+                    if (try remove_transaction(mut e, i)) is .Err(berr) {
+                        if account is .Some(slot) { refund(mut e.accounts[slot].usage, cost) }
+                        outcomes[entry.pos] = .Err(.Branch(berr))
+                        continue
+                    }
+                    if account is .Some(slot) && (cost.rows != 0 || cost.write_bytes != 0) {
+                        settle(mut e.accounts[slot].usage, cost)
+                    }
+                }
+                outcomes[entry.pos] = .Ok(.Published(v))
             }
         },
         .Err(.Capacity) => {
-            for m in 0..entries.len() {
-                match try_write_batch(mut e, now, [writes[m].clone()], entries, m)? {
-                    .Ok(single) => {
-                        let v = single[0]
-                        if v > 0 && v - 1 == e.schedule_head { e.schedule_head = v }
-                        if entries[m].charged is .Some(slot) { settle(mut e.accounts[slot].usage, entries[m].cost) }
-                        outcomes[entries[m].pos] = .Ok(.Published(v))
+            for c in 0..counters.len() {
+                let single_write = counter_batch_write(e, counters[c].account, counters[c].cost, counters[c].branch, counters[c].changes)
+                let single_res: Result<Vec<u64>, branches.Error> = try { .Ok(e.db.write_batch(at_now, [single_write])?) } catch {
+                    branches.Error.Capacity => .Err(.Capacity),
+                    branches.Error.Invalid => .Err(.Invalid),
+                    branches.Error.Unavailable => .Err(.Unavailable),
+                    branches.Error.Conflict => .Err(.Conflict),
+                    branches.Error.Corrupt => .Err(.Corrupt),
+                    commit.Error.Unknown => fail commit.Error.Unknown,
+                    err => {
+                        refund_staged_counters(mut e, counters, c)
+                        for entry in active_entries { let _ = abort_batch_tx(mut e, entry.id) }
+                        fail err
                     },
-                    .Err(berr) => {
-                        if entries[m].charged is .Some(slot) { refund(mut e.accounts[slot].usage, entries[m].cost) }
-                        outcomes[entries[m].pos] = .Err(.Branch(berr))
+                }
+                match single_res {
+                    .Ok(single_v) => settle_staged_counter(mut e, counters[c], single_v[0]),
+                    .Err(_) => refund_staged_counters(mut e, counters[c..c + 1], 0),
+                }
+            }
+            for m in 0..active_entries.len() {
+                let entry = active_entries[m]
+                outcomes[entry.pos] = try { run_single_commit(mut e, entry.id, at_now, entry.actor)? } catch {
+                    commit.Error.Unknown => fail commit.Error.Unknown,
+                    err => {
+                        for rest in m + 1..active_entries.len() {
+                            let _ = abort_batch_tx(mut e, active_entries[rest].id)
+                        }
+                        fail err
                     },
                 }
             }
         },
         .Err(berr) => {
-            for m in 0..entries.len() {
-                if entries[m].charged is .Some(slot) { refund(mut e.accounts[slot].usage, entries[m].cost) }
-                outcomes[entries[m].pos] = .Err(.Branch(berr))
+            refund_staged_counters(mut e, counters, 0)
+            for entry in active_entries {
+                outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id) ?? .Branch(berr))
             }
         },
     }
@@ -471,7 +579,7 @@ priv fn abort_batch_items(mut e: Engine, items: [CommitItem], fallback: CommitEr
 // WAL sync. No version is published to readers or reported before fdatasync.
 pub fn Engine.commit_batch(mut e: Engine, now: u64, items: [CommitItem]) -> Vec<Result<Resolution, CommitError>>
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
-    if items.is_empty() { return [] }
+    if items.is_empty() && e.staged_counters.is_empty() { return [] }
     if e.pending.owner != 0 {
         try { flush_counters(mut e)? } catch {
             Error.Invalid => return abort_batch_items(mut e, items, .Tx(.Invalid)),
@@ -492,8 +600,7 @@ pub fn Engine.commit_batch(mut e: Engine, now: u64, items: [CommitItem]) -> Vec<
         }
     }
     let outcomes: Vec<Result<Resolution, CommitError>> = Vec.filled(items.len(), .Ok(.ReadOnly))
-    let chunk: Vec<PreparedBatchWrite> = []
-    let batch_high_water: Map<(u64, Vec<u8>), u64> = Map.new()
+    let chunk: Vec<PendingBatchTx> = []
     for pos in 0..items.len() {
         let id = items[pos].id
         let actor = items[pos].actor.clone()
@@ -507,32 +614,8 @@ pub fn Engine.commit_batch(mut e: Engine, now: u64, items: [CommitItem]) -> Vec<
         }
         if e.majority_log() || e.active[i].failed || (e.active[i].level is .Serializable) || e.active[i].tracking.is_some() {
             flush_prepared_chunk(mut e, now, mut chunk, mut outcomes)?
-            batch_high_water.clear()
-            outcomes[pos] = try { .Ok(e.commit_tx(id, now, actor)?) } catch {
-                Error.Invalid => .Err(.Tx(.Invalid)),
-                Error.Failed => .Err(.Tx(.Failed)),
-                Error.Serialization => .Err(.Tx(.Serialization)),
-                Error.BudgetExceeded => .Err(.Tx(.BudgetExceeded)),
-                Error.ReadOnly => .Err(.Tx(.ReadOnly)),
-                Error.LockUnavailable => .Err(.Tx(.LockUnavailable)),
-                Error.Waiting => .Err(.Tx(.Waiting)),
-                Error.Deadlock => .Err(.Tx(.Deadlock)),
-                Error.MissingSavepoint => .Err(.Tx(.MissingSavepoint)),
-                branches.Error.Capacity => .Err(.Branch(.Capacity)),
-                branches.Error.Invalid => .Err(.Branch(.Invalid)),
-                branches.Error.Unavailable => .Err(.Branch(.Unavailable)),
-                branches.Error.Conflict => .Err(.Branch(.Conflict)),
-                branches.Error.Corrupt => .Err(.Branch(.Corrupt)),
-                _ => ?,
-            }
+            outcomes[pos] = run_single_commit(mut e, id, std.num.max(now, e.db.observed_time()), actor)?
             continue
-        }
-        match try e.db.readmit(e.active[i].access, now, .Some(e.active[i].reader)) {
-            .Ok(access) => e.active[i].access = access,
-            .Err(berr) => {
-                outcomes[pos] = .Err(abort_batch_tx(mut e, id) ?? .Branch(berr))
-                continue
-            },
         }
         let .Ok(has_w) = try e.has_writes(id) else {
             outcomes[pos] = .Err(.Tx(.Invalid))
@@ -542,34 +625,7 @@ pub fn Engine.commit_batch(mut e: Engine, now: u64, items: [CommitItem]) -> Vec<
             outcomes[pos] = if abort_batch_tx(mut e, id) is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             continue
         }
-        let branch = e.active[i].branch
-        let changes = std.mem.replace(mut e.active[i].edits.entries, [])
-        if (try publish_ranges_batch(e.db, mut batch_high_water, e.active[i], mut changes)) is .Err(berr) {
-            outcomes[pos] = .Err(abort_batch_tx(mut e, id) ?? .Branch(berr))
-            continue
-        }
-        if changes.is_empty() {
-            outcomes[pos] = if abort_batch_tx(mut e, id) is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
-            continue
-        }
-        let account = e.active[i].account
-        let cost = e.active[i].cost
-        if (try remove_transaction(mut e, i)) is .Err(berr) {
-            if account is .Some(slot) { refund(mut e.accounts[slot].usage, cost) }
-            outcomes[pos] = .Err(.Branch(berr))
-            continue
-        }
-        let charged: Option<u64> = if account is .Some(slot) && (cost.rows != 0 || cost.write_bytes != 0) { .Some(slot) } else { .None }
-        let charge: Option<branches.WorkCharge> = match charged {
-            .Some(slot) => .Some(.{ principal: e.accounts[slot].principal.clone(), rows: cost.rows, write_bytes: cost.write_bytes }),
-            .None => .None,
-        }
-        chunk.push(.{
-            pos,
-            charged,
-            cost,
-            write: .{ branch, changes: move changes, charge, actor },
-        })
+        chunk.push(.{ pos, id, actor })
     }
     flush_prepared_chunk(mut e, now, mut chunk, mut outcomes)?
     move outcomes
