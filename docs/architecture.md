@@ -29,6 +29,7 @@ flowchart TD
 
 | Layer | Packages / files | Owns |
 | --- | --- | --- |
+| **Shared identities & KV records** | `pkg/types` | Scoped `DatabaseId`, `BranchId`, `Version` and `Snapshot` identities, plus durable key-value `Change` / mutation records shared across layers. |
 | **Process entry & event loop** | `main.blood`, `server.blood`, `single.blood`, `member.blood`, `transport.blood`, `pkg/tls` | Listener lifecycle, TLS enforcement, non-blocking socket polling, group-commit batching across active sessions, process profiles (`local`, `single_s3`, `ha_s3`). |
 | **PostgreSQL wire protocol** | `pkg/pgwire`, `pkg/pgcodec` | SCRAM-SHA-256 startup, frontend/backend framing, Simple vs Extended Query state machine (`Parse`, `Bind`, `Describe`, `Execute`, `Flush`, `Sync`), text/binary value codecs. |
 | **SQL parsing** | `pkg/parser`, `pkg/pgquery` | libpg_query FFI bindings, statement/expression AST construction and byte offsets for PostgreSQL error positions. |

@@ -144,24 +144,27 @@ def lookup(head, tool, query, *, base=None, revision="head", offset=0):
     return chunk
 
 
-def source_tools(head, base=None):
+def source_tools(head, base=None, max_lookups=MAX_LOOKUPS, allow_head=True):
     calls = 0
 
     def handle(method, params):
         nonlocal calls
         if method != "item/tool/call":
             raise ValueError("Unexpected App Server request")
-        if calls >= MAX_LOOKUPS:
+        if calls >= max_lookups:
             return {"success": False, "errorMessage": "Lookup budget spent. Finalize the review now."}
         calls += 1
         try:
             args = params["arguments"]
+            rev = args.get("revision", "head" if allow_head else "base")
+            if not allow_head and rev != "base":
+                raise ValueError("Head revision lookup disabled")
             text = lookup(
                 head,
                 params["tool"],
                 args["query"],
                 base=base,
-                revision=args.get("revision", "head"),
+                revision=rev,
                 offset=args.get("offset", 0),
             )
         except (KeyError, TypeError, ValueError, subprocess.CalledProcessError):
@@ -213,7 +216,8 @@ def is_safety_block(exc):
             or "cybersecurity_policy_violation" in text)
 
 
-def run_model(model, effort, instructions, head, payload, base=None, *, advisory=False):
+def run_codex_thread(model, effort, developer_instructions, message_name, payload, schema, head,
+                     base=None, *, tools=TOOLS, max_lookups=MAX_LOOKUPS, allow_head=True, timeout="10m"):
     with tempfile.TemporaryDirectory() as home:
         # Use the models' 872k context window so 1 MB payloads plus 24 lookups
         # never trigger App Server auto-compaction (~245k under the 272k default).
@@ -234,23 +238,31 @@ multi_agent = false
 """)
         config = CodexConfig(
             cwd=home, env={"HOME": home, "CODEX_HOME": home, "GH_TOKEN": "", "GITHUB_TOKEN": ""},
-            launch_args_override=("timeout", "-k", "5s", "10m", "codex", "app-server", "--stdio"))
-        with CodexClient(config, approval_handler=source_tools(head, base)) as client:
+            launch_args_override=("timeout", "-k", "5s", timeout, "codex", "app-server", "--stdio"))
+        handler = source_tools(head, base, max_lookups=max_lookups, allow_head=allow_head)
+        with CodexClient(config, approval_handler=handler) as client:
             client.initialize()
             started = client.thread_start({
                 "model": model, "ephemeral": True, "approvalPolicy": "never",
                 "sandbox": "read-only", "environments": [], "allowProviderModelFallback": False,
-                "developerInstructions": RULES + "\n" + instructions,
+                "developerInstructions": developer_instructions,
                 "dynamicTools": [{"type": "function", "name": name, "description": desc,
-                                  "inputSchema": schema}
-                                 for name, (desc, schema) in TOOLS.items()]})
+                                  "inputSchema": tool_schema}
+                                 for name, (desc, tool_schema) in tools.items()]})
             result = Thread(client, started.thread.id).run(
-                ExternalMessage("review_input", payload), effort=effort, output_schema=SCHEMA)
+                ExternalMessage(message_name, payload), effort=effort, output_schema=schema)
             if any(isinstance(item.root, ContextCompactionThreadItem) for item in result.items):
                 raise ValueError("Review context compacted; split the change into smaller PRs.")
             if result.status.value != "completed" or not result.final_response:
                 raise ValueError("Incomplete review")
-            return report(json.loads(result.final_response), advisory=advisory)
+            return json.loads(result.final_response)
+
+
+def run_model(model, effort, instructions, head, payload, base=None, *, advisory=False):
+    parsed = run_codex_thread(
+        model, effort, RULES + "\n" + instructions, "review_input", payload, SCHEMA, head, base
+    )
+    return report(parsed, advisory=advisory)
 
 
 def assess(instructions, inputs, prebuilt_payload=None):

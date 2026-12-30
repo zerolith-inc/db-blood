@@ -173,6 +173,18 @@ class ReviewTest(unittest.TestCase):
             self.assertTrue(handle("item/tool/call", params)["success"])
         self.assertFalse(handle("item/tool/call", params)["success"])
 
+        base_only = review["source_tools"](
+            review["git"]("rev-parse", "HEAD"),
+            review["git"]("rev-parse", "f12c5d0"),
+            max_lookups=2,
+            allow_head=False,
+        )
+        self.assertFalse(
+            base_only("item/tool/call", {"tool": "read_source", "arguments": {"query": "tools/verify", "revision": "head"}})["success"]
+        )
+        self.assertTrue(base_only("item/tool/call", params)["success"])
+        self.assertFalse(base_only("item/tool/call", params)["success"])
+
     def test_result_requires_evidence(self):
         result = review["report"]
         for incomplete in ({}, {"findings": [{}]}, {"findings": [{"severity": "block"}]}):
