@@ -37,6 +37,7 @@ priv struct References {
     cascades: Map<str,Cascade> = Map.new(),
     rows: ReferenceRows = .{},
     deferred_keys: Map<(str, str, bool), Map<Vec<u8>, Set<u64>>> = Map.new(),
+    deferred_groups: Set<(str, str, bool, keys.Value)> = Set.new(),
     unique: Vec<(str, catalog.Index, bool)> = [],
     groups: Map<(str, str, bool), Vec<keys.Value>> = Map.new(),
     queued: Set<(str, str, bool, keys.Value)> = Set.new(),
@@ -581,27 +582,46 @@ priv fn queue_unique(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
             continue
         }
         let .Some(ukey) = uniqueness_key(table, item, row, mut bound)? else {
-            if item.primary && old is .Some(prev) { untrack_deferred_row(table, [item.clone()], prev, temporary, mut refs, mut bound)? }
+            if old is .Some(prev) { untrack_deferred_row(table, [item.clone()], prev, temporary, mut refs, mut bound)? }
             continue
         }
         let cache_key = (table.name.clone(), item.index.name.clone(), temporary)
         if !item.primary {
             let lead = index_value(table, item.index, row)?
-            let group = catalog.index_group(table.name, item.index.name, table.columns[item.index.column].kind, lead)?
-            let entries = e.reference_rows(tx, group.lower, group.upper, true)?
-            let conflicted = if entries.len() < 2 { false } else if item.index.tail.is_empty() { true } else {
-                let matches = 0u64
-                for entry in entries {
-                    let .Some(heap) = entry.value else { continue }
-                    let .Some(bytes) = e.reference_value(tx, heap, true)? else { continue }
-                    let existing = Record { id: catalog.locator(heap)?, values: catalog.decode_row(table, bytes)? }
-                    if uniqueness_key(table, item, existing, mut bound)? == .Some(ukey.clone()) {
-                        matches += 1
-                        if matches > 1 { break }
+            let by_key = refs.deferred_keys.remove(cache_key.clone()) ?? Map.new()
+            if old is .Some(prev) && uniqueness_key(table, item, prev, mut bound)? is .Some(old_k) {
+                if by_key.remove(old_k.clone()) is .Some(old_ids) {
+                    let _ = old_ids.remove(prev.id)
+                    if !old_ids.is_empty() { by_key.insert(old_k, move old_ids) }
+                }
+            }
+            let group_key = (table.name.clone(), item.index.name.clone(), temporary, lead.clone())
+            if refs.deferred_groups.insert(group_key) {
+                let group = catalog.index_group(table.name, item.index.name, table.columns[item.index.column].kind, lead)?
+                if item.index.tail.is_empty() && item.index.predicate.is_empty() {
+                    let ids = by_key.remove(ukey) ?? Set.new()
+                    for entry in e.reference_rows(tx, group.lower, group.upper, true)? {
+                        ids.insert(catalog.locator(entry.key)?)
+                    }
+                    if !ids.is_empty() { by_key.insert(ukey.clone(), move ids) }
+                } else {
+                    for entry in e.reference_rows(tx, group.lower, group.upper, true)? {
+                        let .Some(heap) = entry.value else { continue }
+                        let .Some(bytes) = e.reference_value(tx, heap, true)? else { continue }
+                        let existing = Record { id: catalog.locator(heap)?, values: catalog.decode_row(table, bytes)? }
+                        let .Some(k) = uniqueness_key(table, item, existing, mut bound)? else { continue }
+                        let ids = by_key.remove(k) ?? Set.new()
+                        ids.insert(existing.id)
+                        by_key.insert(move k, move ids)
                     }
                 }
-                matches > 1
+            } else {
+                let cur_ids = by_key.remove(ukey.clone()) ?? Set.new()
+                cur_ids.insert(row.id)
+                by_key.insert(ukey.clone(), move cur_ids)
             }
+            let conflicted = by_key.get_view(ukey) is .Some(ids) && ids.len() > 1
+            refs.deferred_keys.insert(cache_key.clone(), move by_key)
             if !conflicted { continue }
             add_unique_group(mut refs, cache_key, move lead)
         } else {

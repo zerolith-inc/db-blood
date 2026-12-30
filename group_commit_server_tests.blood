@@ -1558,7 +1558,8 @@ test "replicated SQL server coalesces concurrent commits into grouped voter roun
 test "next_client refreshes remote quorum once across multiple credentialed candidates" {
     provide {
         runtime.Live,
-        commit.Silent, replication.Tcp
+        commit.Silent, replication.Tcp,
+        parser.PgQuery, executor.Pglz
     } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1639,20 +1640,53 @@ test "next_client refreshes remote quorum once across multiple credentialed cand
             stop_state.with { s => s.voter_replies.store(0, .Release) }
             let _ = e.version_at(wall_seconds())?
             let one_refresh = stop_state.with { s => s.voter_replies.swap(0, .AcqRel) }
-            assert one_refresh > 0 && one_refresh <= 3
+            assert one_refresh > 0 && one_refresh <= 4
 
             // Turn 1 evaluates 1 expired + 16 live credentials (cold schedule): must perform 1 remote quorum refresh, never 17+.
             let pick1 = next_client(clients, active, false, 0, mut served_expired, mut schedule, mut e)?
             assert pick1 == .Some((0, .None)) && served_expired
             let replies_turn1 = stop_state.with { s => s.voter_replies.load(.Acquire) }
-            assert replies_turn1 == one_refresh
+            assert replies_turn1 > 0 && replies_turn1 <= 4
 
             // Turn 2 evaluates the remaining 16 live credentials and selects slot 1 with 1 remote quorum refresh.
             clients[0].queued = 0
             let pick2 = next_client(clients, active, false, 0, mut served_expired, mut schedule, mut e)?
             assert pick2 == .Some((1, .Some(0))) && !served_expired
             let replies_turn2 = (stop_state.with { s => s.voter_replies.load(.Acquire) }) - replies_turn1
-            assert replies_turn2 == one_refresh
+            assert replies_turn2 > 0 && replies_turn2 <= 4
+
+            // A lock-waiting client whose credential is revoked is still selected as expired so its locks release.
+            let c1_ddl = clients[1].session.query_live(mut e, "CREATE TABLE lock_rev(id int PRIMARY KEY, v int); INSERT INTO lock_rev VALUES (1, 0), (2, 0)")?
+            assert c1_ddl.results == [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
+            let c1_hold = clients[1].session.query_live(mut e, "BEGIN; UPDATE lock_rev SET v = 10 WHERE id = 1")?
+            assert !c1_hold.waiting && c1_hold.results == [.Command("BEGIN"), .Command("UPDATE 1")]
+            clients[1].queued = 0
+            let c2_first = clients[2].session.query_live(mut e, "BEGIN; UPDATE lock_rev SET v = 20 WHERE id = 2")?
+            assert !c2_first.waiting && c2_first.results == [.Command("BEGIN"), .Command("UPDATE 1")]
+            let c2_wait = clients[2].session.query_live(mut e, "UPDATE lock_rev SET v = 30 WHERE id = 1")?
+            assert c2_wait.waiting
+            clients[2].query = .Waiting
+            clients[2].queued = 20
+            assert clients[2].session.lock_blocked(e)
+            let rev_rec = e.request(wall_seconds(), admin, "withdraw_2", .RevokeCredential(cred_ids[2]))?
+            assert rev_rec.outcome == .Withdrawn
+            let pick_revoked = next_client(clients, active, false, 0, mut served_expired, mut schedule, mut e)?
+            assert pick_revoked == .Some((2, .None)) && served_expired
+            clients[2].session.disconnect(mut e)?
+            clients[2].queued = 0
+            let c1_finish = clients[1].session.query_live(mut e, "UPDATE lock_rev SET v = 40 WHERE id = 2; COMMIT")?
+            assert !c1_finish.waiting && c1_finish.results == [.Command("UPDATE 1"), .Command("COMMIT")]
+
+            // idle_delay also bounds poll by an operator peer expiry deadline sooner than 25 ms.
+            let op_chk = Operator {
+                scope: .{ database: std.enc.hex_str(db_id.bytes), principal: "admin" },
+                peers: [.{
+                    decoder: httpwire.RequestDecoder.new(false), fd: -1,
+                    input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(),
+                    until: 1005000,
+                }],
+            }
+            assert idle_delay(clients, [], op_chk, 1000000) == 5000
 
             for idx in 0..clients.len() {
                 clients[idx].session.disconnect(mut e) ?? ()

@@ -710,6 +710,13 @@ priv fn add_tuple(mut heap: Vec<Tuple>, move item: Tuple, bound: u64) {
     }
 }
 
+// A Scan binding pins the relation and the reader. Keep resolved operands
+// with that one portal, never in a prepared statement shared by later Binds.
+priv struct BoundSelect {
+    key: Vec<u8>, raw: Vec<u8>, schema: catalog.Table,
+    projection: Projection, filter: PredicatePlan, oid: u32, needed: Vec<bool>,
+}
+
 // Engine.scan returns a vector at the Bind cut. Retain the decoded
 // records and only the sort permutation, never a second set of row values.
 priv struct Fetch {
@@ -724,6 +731,7 @@ priv struct Fetch {
     formats: Vec<u16> = [],
     // Preserve the Bind projection across write waits until the output is ready.
     bound_returning: Option<Projection> = .None,
+    bound_select: Option<Box<BoundSelect>> = .None,
     bound_scan: bool = false,
     bitmap_only: bool = false,
     lock_initialized: bool = false,
@@ -801,8 +809,19 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let .Select { targets, predicate, conjuncts, excluded, order, descending, page, count, .. } = stmt
         else { fail Diagnostic { code: "XX000" } }
-    let (projection, filter) = analyze_select(table, targets, predicate, conjuncts, order, at, mut params)?
-    let oid = if origins || filter.oid.is_some() { object_id(mut e, tx, table.name)? } else { 0u32 }
+    let mask_at_bind: Option<Vec<bool>> = .None
+    let (projection, filter, oid) = if std.mem.replace(mut fetch.bound_select, .None) is .Some(saved) {
+        let bound = saved.take()
+        // Access is resolved anew at Execute. A role change can add policy
+        // columns that were absent from the original projection.
+        if !access.enabled { mask_at_bind = .Some(move bound.needed) }
+        let id = if origins && bound.oid == 0 { object_id(mut e, tx, table.name)? } else { bound.oid }
+        (move bound.projection, move bound.filter, id)
+    } else {
+        let (positions, plan_filter) = analyze_select(table, targets, predicate, conjuncts, order, at, mut params)?
+        let id = if origins || plan_filter.oid.is_some() { object_id(mut e, tx, table.name)? } else { 0u32 }
+        (move positions, move plan_filter, id)
+    }
     if filter.overflow { fail Diagnostic { code: "22003" } }
     if filter.tuple_attribute { fail Diagnostic { code: "0A000" } }
     let sort = filter.sort
@@ -824,7 +843,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         return lock_select_rows(mut e, tx, table, access, scan, terms, sort, descending, selected, forced_heap,
             policy, at, mut params, slice, move sources, fields, mut fetch)?
     }
-    let needed = select_columns(table, sources, scan, sort, access, count)
+    let needed = mask_at_bind ?? select_columns(table, sources, scan, sort, access, count)
     let mask: Option<[bool]> = if sort is .WholeRow { .None } else { .Some(needed) }
     let stop = if !count && slice.limit != std.u64.MAX { slice.offset + slice.limit } else { std.u64.MAX }
     let (data, total, ordered) = read_select(mut e, tx, table, scan, terms, selected, sort, access, stop, count, descending, forced_heap, mask, fetch.bitmap_only)?

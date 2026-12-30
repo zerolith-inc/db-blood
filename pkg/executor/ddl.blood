@@ -238,13 +238,26 @@ priv fn decode_table_schema(name: str, bytes: Vec<u8>) -> catalog.Table fails { 
 
 priv fn cached_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32,
     mut cache: SchemaCache) -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let (schema, _) = portal_schema(mut e, tx, name, key, position, false, .None, mut cache)?
+    schema
+}
+
+priv fn portal_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32,
+    keep_raw: bool, bound: Option<Box<BoundSelect>>, mut cache: SchemaCache)
+    -> (catalog.Table, Vec<u8>) fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let bytes = load_schema_bytes(mut e, tx, key, position)?
-    if cache.tables.get_view(name) is .Some(entry) && entry.0 == bytes { return entry.1.clone() }
+    if !keep_raw && bound is .Some(plan) && plan.view().key == key && plan.view().raw == bytes {
+        return (plan.view().schema.clone(), [])
+    }
+    if cache.tables.get_view(name) is .Some(entry) && entry.0 == bytes {
+        return (entry.1.clone(), if keep_raw { move bytes } else { [] })
+    }
     let schema = decode_table_schema(name, bytes)?
     if cache.tables.len() >= 8 { cache.tables.clear() }
+    let kept = if keep_raw { bytes.clone() } else { [] }
     cache.tables.insert(name.clone(), (move bytes, schema.clone()))
     cache.owner = ""
-    schema
+    (schema, kept)
 }
 
 priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32)
@@ -320,26 +333,6 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             e.end_statement(tx)?
             return .Some(move result)
         }
-        if params.constants.is_some() || params.projection.is_some() {
-            if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
-            let (fields, cells) = if params.projection is .Some((columns, expressions)) {
-                // Preserve Bind-time conversion and arithmetic errors.
-                let row = if phase == .Describe { [] } else { projection_cells(s, expressions, params.values)? }
-                (columns.clone(), move row)
-            } else {
-                let .Some((columns, row)) = params.constants else { fail catalog.Error.Corrupt }
-                (columns.clone(), if analyzing(phase) { [] } else { row.clone() })
-            }
-            let result: Output = if analyzing(phase) {
-                .Rows { tag: "", fields: move fields, rows: [], path: .Heap }
-            } else {
-                for i in 0..fields.len() { fetch.sources.push(i) }
-                fetch.data.push(.{ id: 0, values: move cells })
-                take_rows(mut fetch, fields)?
-            }
-            if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
-            return .Some(move result)
-        }
         let resumed = parser.has_modifying_cte(query) && e.resume_write(tx)?
         let .Some(sources) = if resumed { Option<Vec<HeapSource>>.Some(write_sources(mut e,s,query)?) }
             else { read_sources(mut e, s, query, phase, mut binding)? } else { return .None }
@@ -387,9 +380,12 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     if at.update_lock.is_some() {
         mode = if phase == .Parse || phase == .Describe { .TableAccessShare } else { .TableRowShare }
     }
-    if space.is_empty() && setting(s, "search_path").is_some() && !(stmt is .Create { temporary: true, .. }) {
-        if phase == .Execute && binding is .Scan { table, .. } { name = table.clone() }
-        else { name = path_relation(mut e, s, name, stmt is .Create { .. }, at.relation)? }
+    if phase == .Execute && binding is .Scan { table, .. } {
+        // RESET search_path must not redirect a portal bound in another schema.
+        name = table.clone()
+        if name.contains(".") { let (schema, _) = relation_parts(name); space = schema }
+    } else if space.is_empty() && setting(s, "search_path").is_some() && !(stmt is .Create { temporary: true, .. }) {
+        name = path_relation(mut e, s, name, stmt is .Create { .. }, at.relation)?
         if name.contains(".") { let (schema, _) = relation_parts(name); space = schema }
     }
     let key = catalog.table_key(name)?
@@ -641,7 +637,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
         return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
-    let schema = cached_schema(mut e, tx, name, key, relation_position(stmt, at), mut params.decoded)?
+    let (schema, schema_raw) = portal_schema(mut e, tx, name, key, relation_position(stmt, at),
+        analyzing(phase), fetch.bound_select, mut params.decoded)?
     if stmt is .CopyFile { input, columns, path: file, .. } {
         if !schema.view.is_empty() { fail Diagnostic { code: "0A000" } }
         return copy_file(mut e,s,now,schema,columns,file,input,mut params,mut fetch,mut refs)?
@@ -673,6 +670,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         _ => ("owner", false, false, false),
     }
     let access = row_access(mut e, s, schema, action, select, unqualified, at.relation, mut params.decoded, update)?
+    let unaliased_schema: Option<catalog.Table> = .None
     if stmt is .Select { .. } && !at.target_columns.is_empty() {
         let label = if at.target_alias.is_empty() { local_name(schema.name) } else { at.target_alias.clone() }
         if at.target_columns.len() > schema.columns.len() {
@@ -681,6 +679,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 message: "table \"$label\" has ${schema.columns.len()} columns available but ${at.target_columns.len()} columns specified",
             }
         }
+        if analyzing(phase) { unaliased_schema = .Some(schema.clone()) }
         schema = schema.clone()
         for j in 0..at.target_columns.len() { schema.columns[j].name = at.target_columns[j].clone() }
     }
@@ -749,10 +748,27 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         }
         if return_list(schema,at)? is .Some(output) { return .Rows { fields: output.fields.clone(), rows: [], tag: "", path: .Heap } }
         if projection.width > std.i16.MAX.to_u64() { return wide_returning(schema, projection) }
-        if stmt is .Select { count: true, .. } { return .Rows { fields: count_fields(at.count_name), rows: [], tag: "", path: .Heap } }
-        if stmt is .Select { .. } || projection.width != 0 {
-            let targets = if stmt is .Select { targets, .. } { targets.clone() } else { [] }
-            return .Rows { fields: row_fields(schema, if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }, projection.sources, targets), rows: [], tag: "", path: .Heap }
+        if stmt is .Select { count, targets, .. } {
+            if count { return .Rows { fields: count_fields(at.count_name), rows: [], tag: "", path: .Heap } }
+            let oid = if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }
+            let fields = row_fields(schema, oid, projection.sources, targets)
+            // Native comparisons only. Custom casts can observe the current
+            // role, clock or output settings, and locking reads may restart.
+            if phase is .Bind(_) && binding is .Scan { .. } && at.update_lock.is_none() &&
+                schema.view.is_empty() && !access.enabled && filter.oid.is_none() &&
+                (for col in schema.columns { if custom_field(col) { break false } } else { true }) {
+                let needed = select_columns(schema, projection.sources, filter.scan, filter.sort, access, false)
+                let saved_schema = unaliased_schema ?? schema.clone()
+                fetch.bound_select = .Some(Box.new(BoundSelect {
+                    key: key.clone(), raw: move schema_raw, schema: move saved_schema,
+                    projection: move projection, filter: move filter, oid, needed,
+                }))
+            }
+            return .Rows { fields: move fields, rows: [], tag: "", path: .Heap }
+        }
+        if projection.width != 0 {
+            let oid = if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }
+            return .Rows { fields: row_fields(schema, oid, projection.sources), rows: [], tag: "", path: .Heap }
         }
         return .Empty
     }

@@ -191,3 +191,44 @@ test "wave5 skewed single key inner join avoids quadratic pair materialization u
         assert bad_part.results[0] is .Failure(perr) && perr.code == "42883" && perr.position == 75
     }
 }
+
+@tag("native")
+test "wave5 right-nested connected inner joins avoid cartesian intermediates and derived subqueries cache once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, """
+            CREATE TABLE rna(k int, av int);
+            CREATE TABLE rnb(k int, bv int);
+            CREATE TABLE rnc(k int, cv int);
+            INSERT INTO rna SELECT n, n * 10 FROM generate_series(1, 321) g(n);
+            INSERT INTO rnb SELECT n, n * 100 FROM generate_series(1, 321) g(n);
+            INSERT INTO rnc SELECT n, n * 1000 FROM generate_series(1, 321) g(n)
+            """)?
+        let right_nested = s.query_live(mut e, "SELECT count(*), min(rna.av + rnb.bv + rnc.cv), max(rna.av + rnb.bv + rnc.cv) FROM rna JOIN (rnb CROSS JOIN rnc) ON rna.k = rnb.k AND rna.k = rnc.k")?
+        assert right_nested.results[0] is .Rows { rows: rn_rows, .. } &&
+            rn_rows == [[.Some("321"), .Some("1110"), .Some("356310")]]
+        let left_cross = s.query_live(mut e, "SELECT count(*) FROM (rnb CROSS JOIN rnc) JOIN rna ON rna.k = rnb.k AND rna.k = rnc.k")?
+        assert left_cross.results[0] is .Rows { rows: lc_rows, .. } && lc_rows == [[.Some("321")]]
+        let bad_scope = s.query_live(mut e, "SELECT count(*) FROM rna JOIN (rnb JOIN rnc ON rna.k = rnb.k) ON rnb.k = rnc.k")?
+        assert bad_scope.results[0] is .Failure(serr) && serr.code == "42P01"
+
+        let derived_sub = s.query_live(mut e, "SELECT count(*), min(sub_max) FROM (SELECT (SELECT max(k) FROM (SELECT k FROM rnb) d) AS sub_max FROM rna) q")?
+        assert derived_sub.results[0] is .Rows { rows: ds_rows, .. } && ds_rows == [[.Some("321"), .Some("321")]]
+        let _ = s.query_live(mut e, "BEGIN")?
+        let probe_doc = std.json.Value.parse(parser.parse("SELECT (SELECT max(k) FROM (SELECT k FROM rnb) d) FROM rna")?) ?? fail NotFound {}
+        let sel = probe_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
+        e.start_at(s.tx, 1)?
+        let sources = write_sources(mut e, s, sel)?
+        let eval_params = Parameters {}
+        let check_data = query_data(mut e, s, sel, sources, false, mut eval_params)?
+        e.end_statement(s.tx)?
+        let probe_effects = ScalarEffects {}
+        let eval_out = catalog_select_with(mut probe_effects, check_data, sel, [], [], true)?
+        assert eval_out.rows.len() == 321 && eval_out.rows[0] == [.Some("321")] && eval_out.rows[320] == [.Some("321")]
+        assert probe_effects.scalar_cache.len() == 1
+        let _ = s.query_live(mut e, "COMMIT")?
+    }
+}
