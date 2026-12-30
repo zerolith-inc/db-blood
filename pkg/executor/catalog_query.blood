@@ -92,6 +92,51 @@ priv fn has_sublink_or_volatile(expr: Scalar) -> bool {
     false
 }
 
+priv fn json_mentions_set_config(node: std.json.Value) -> bool {
+    if node.is_array() {
+        for i in 0..node.len() {
+            if (try node.at(i)) is .Ok(item) && json_mentions_set_config(item) { return true }
+        }
+        return false
+    }
+    if node is .Object { keys, .. } {
+        if (try node.get("FuncCall")) is .Ok(call) && (try call.get("funcname")) is .Ok(names) && names.len() > 0 {
+            if (try { attribute(names.at(names.len() - 1)?.get("String")?, "sval")? }) is .Ok(fname) &&
+                std.text.ascii_lower_str(fname) == "set_config" {
+                return true
+            }
+        }
+        for i in 0..keys.len() {
+            if (try node.get(keys.get(i))) is .Ok(child) && json_mentions_set_config(child) { return true }
+        }
+    }
+    false
+}
+
+priv fn contains_set_config(expr: Scalar) -> bool {
+    match expr.op {
+        .Call(name) if name == "set_config" => return true,
+        .Subquery(sub, _) | .Exists(sub) | .Membership(sub) => {
+            if json_mentions_set_config(sub) { return true }
+        },
+        _ => {},
+    }
+    for arg in expr.args {
+        if contains_set_config(arg) { return true }
+    }
+    false
+}
+
+priv fn pre_sort_slot(slot: u64, sort: [CatalogSort], distinct_slots: [u64]) -> bool {
+    for d in distinct_slots {
+        if d == slot { return true }
+    }
+    for term in sort {
+        if term.slot == slot { return true }
+    }
+    false
+}
+
 priv fn try_heap_eq_pair(data: CatalogData, loc: i32, local_cols: [CatalogColumn], combined: [CatalogColumn],
     outer: [CatalogColumn], row: [Option<str>], side_a: std.json.Value, side_b: std.json.Value,
     mut best: Option<Vec<u64>>) {
@@ -434,6 +479,17 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     let having: Option<Scalar> = .None
     if (try query.get("havingClause")) is .Ok(clause) { having = .Some(catalog_truth(catalog_expr(data, columns, clause)?)?) }
     let aggregate = for expr in values { if contains_aggregate(expr) { break true } } else { false }
+    let whole_distinct = distinct_slots.is_empty() && (try query.get("distinctClause")) is .Ok(_)
+    let has_keyset = for expr in values { if expr.op is .KeySet(_) { break true } } else { false }
+    let defer_post_sort = !sort.is_empty() && !whole_distinct && !has_keyset && page_limit != .Some(0) &&
+        !(aggregate || having.is_some() || (try query.get("groupClause")) is .Ok(_)) &&
+        !(for expr in values { if expr.op is .Window(_) { break true } } else { false }) &&
+        (for idx in 0..output.columns.len() {
+            if !pre_sort_slot(idx, sort, distinct_slots) && contains_set_config(values[idx]) { break true }
+        } else { false })
+    let kept_inputs: Vec<Vec<Option<str>>> = []
+    let input_columns: Vec<CatalogColumn> = if defer_post_sort { input.columns.clone() } else { [] }
+    let prior_settings = effects.settings.len()
     if page_limit == .Some(0) {
         // Bind HAVING, GROUP BY and window descriptors before short-circuiting so
         // static analysis diagnostics remain observable while pulling zero tuples.
@@ -448,7 +504,6 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     } else if for expr in values { if expr.op is .Window(_) { break true } } else { false } {
         window_rows(data, move input, filters, values, mut output)?
     } else {
-        let prior_settings = effects.settings.len()
         for row in input.rows {
             if stream_limit is .Some(bound) && output.rows.len() >= bound { break }
             effects.row += 1
@@ -458,7 +513,12 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             // Parallel set-returning targets pad the shorter result with NULL.
             let generators = false
             let emitted = false
-            for expr in values {
+            for slot in 0..values.len() {
+                if defer_post_sort && !pre_sort_slot(slot, sort, distinct_slots) {
+                    projected.push(.None)
+                    continue
+                }
+                let expr = values[slot]
                 let cell = try { eval_target(mut effects, data, input.columns, row, expr)? } catch {
                     Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
                         if !defer_errors { fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } }
@@ -474,14 +534,17 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 projected.push(move cell)
             }
             if generators && !emitted { continue }
+            if defer_post_sort { kept_inputs.push(row.clone()) }
             output.rows.push(move projected)
         }
-        while effects.settings.len() > prior_settings {
-            let s_idx = prior_settings
-            output.settings.push(effects.settings[s_idx].clone())
-            prior_settings += 1
+        if !defer_post_sort {
+            while effects.settings.len() > prior_settings {
+                let s_idx = prior_settings
+                output.settings.push(effects.settings[s_idx].clone())
+                prior_settings += 1
+            }
+            effects.settings.clear()
         }
-        effects.settings.clear()
     }
     if distinct_slots.is_empty() && (try query.get("distinctClause")) is .Ok(distinct) {
         if distinct.len() != 1 || distinct.at(0)?.len() != 0 { fail NotFound {} }
@@ -500,15 +563,18 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     if !order.is_empty() {
         order.sort_by { a, b => a.key.cmp(b.key) }
         let rows = std.mem.replace(mut output.rows, [])
+        let inputs = std.mem.replace(mut kept_inputs, [])
         for pair in order {
             output.order_keys.push(pair.key.clone())
             output.rows.push(std.mem.replace(mut rows[pair.index], []))
+            if defer_post_sort { kept_inputs.push(std.mem.replace(mut inputs[pair.index], [])) }
         }
     }
     if !distinct_slots.is_empty() || !sort.is_empty() {
         let seen: Set<Vec<u8>> = Set.new()
         let rows = std.mem.replace(mut output.rows, [])
         let order_keys = std.mem.replace(mut output.order_keys, [])
+        let inputs = std.mem.replace(mut kept_inputs, [])
         for i in 0..rows.len() {
             if !distinct_slots.is_empty() {
                 let cells: Vec<Option<str>> = []
@@ -518,7 +584,41 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             if !order_keys.is_empty() { output.order_keys.push(order_keys[i].clone()) }
             rows[i].truncate(output.columns.len())
             output.rows.push(std.mem.replace(mut rows[i], []))
+            if defer_post_sort { kept_inputs.push(std.mem.replace(mut inputs[i], [])) }
         }
+    }
+    if defer_post_sort {
+        let eval_bound = if page_limit is .Some(lim) {
+            let sum = if lim > std.u64.MAX - page_offset { std.u64.MAX } else { page_offset + lim }
+            std.num.min(output.rows.len(), sum)
+        } else { output.rows.len() }
+        if attribute(query, "limitOption")? == "LIMIT_OPTION_WITH_TIES" && !output.order_keys.is_empty() &&
+            page_offset < eval_bound {
+            while eval_bound < output.rows.len() && output.order_keys[eval_bound] == output.order_keys[eval_bound - 1] {
+                eval_bound += 1
+            }
+        }
+        for r_idx in 0..eval_bound {
+            effects.row += 1
+            for slot in 0..output.columns.len() {
+                if pre_sort_slot(slot, sort, distinct_slots) { continue }
+                let cell = try { eval_target(mut effects, data, input_columns, kept_inputs[r_idx], output.bindings[slot])? } catch {
+                    Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
+                        if !defer_errors { fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } }
+                        output.late_error = .Some(.{ code, message, detail, hint, schema, table, column, datatype, constraint, position })
+                        return output
+                    },
+                    _ => ?,
+                }
+                output.rows[r_idx][slot] = move cell
+            }
+        }
+        while effects.settings.len() > prior_settings {
+            let s_idx = prior_settings
+            output.settings.push(effects.settings[s_idx].clone())
+            prior_settings += 1
+        }
+        effects.settings.clear()
     }
     output
 }
