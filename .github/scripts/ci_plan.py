@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Determine which CI verification groups must run for a set of changed paths."""
-import argparse
 import json
+import sys
 import subprocess
 from pathlib import PurePosixPath
 
@@ -126,37 +126,19 @@ def git_changed_files(base):
     return paths
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--event", required=True)
-    parser.add_argument("--base", default="")
-    parser.add_argument("--files", nargs="*")
-    parser.add_argument("--github-output", default="")
-    args = parser.parse_args(argv)
-
-    if args.files is not None:
-        files = args.files
-    elif args.event == "pull_request" and args.base and not set(args.base) <= {"0"}:
-        files = git_changed_files(args.base)
-    else:
-        files = []
-
-    result = plan(args.event, files)
-    if args.github_output:
-        with open(args.github_output, "a", encoding="utf-8") as fh:
-            fh.write(f"full={'true' if result['full'] else 'false'}\n")
-            fh.write(f"mode={result['mode']}\n")
-            # The engine is enqueued immediately. Collection still needs every stage.
-            matrix = [group for group in result["groups"] if group != "engine-blood"]
-            fh.write(f"matrix={json.dumps(matrix)}\n")
-            job_stages = {group: stages([group]) for group in result["groups"]}
-            fh.write(f"stages={json.dumps(job_stages)}\n")
-            fh.write(f"groups_csv={','.join(result['groups'])}\n")
-            fh.write(f"has_checks={'true' if result['has_checks'] else 'false'}\n")
-            fh.write(f"run_rust={'true' if result['run_rust'] else 'false'}\n")
-    print(json.dumps(result, indent=2))
-    return 0
+def outputs(result):
+    groups = result["groups"]
+    return {
+        "full": result["full"],
+        "groups": groups,
+        "stages": {group: stages([group]) for group in groups},
+        "has_checks": result["has_checks"],
+        "run_rust": result["run_rust"],
+    }
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    base = sys.argv[1]
+    files = git_changed_files(base) if base and base.strip("0") else []
+    for key, value in outputs(plan("pull_request" if base else "full", files)).items():
+        print(f"{key}={json.dumps(value)}")

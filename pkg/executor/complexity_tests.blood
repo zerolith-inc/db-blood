@@ -1,0 +1,254 @@
+namespace executor
+
+priv fn drain_single_row_portal(mut e: transactions.Engine, mut s: Session, stmt: str, count: u64)
+    -> (u64, u64, u64)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+    let allocs0 = std.perf.heap_allocs()
+    let bytes0 = std.perf.heap_bytes()
+    let copies0 = std.perf.buffer_copies()
+    let decodes0 = s.decoded.decodes
+    e.trace_scans()
+    let _ = s.resolve_live(mut e, .Some(0), .{}, stmt)?
+    let first = s.execute_live(mut e, 1)?
+    let bind_spans = e.take_scans()
+    let bind_work = e.traced_work()
+    assert bind_spans.len() <= 2 && bind_work.scan_rows <= count + 2
+    let .Rows { rows: r0, tag: t0, .. } = first.results[0] else { fail NotFound {} }
+    assert t0 == "SELECT 1" && r0 == [[.Some("1"), .Some("3")]] && first.suspended
+    for offset in 1..count {
+        assert s.portals.get_view("") is .Some(p) && p.execution is .Suspended(f) &&
+            f.next == offset && f.data[offset - 1].values.is_empty()
+        e.trace_scans()
+        let page = s.execute_live(mut e, 1)?
+        assert e.take_scans().is_empty() && e.traced_work() == .{}
+        let .Rows { rows, tag, .. } = page.results[0] else { fail NotFound {} }
+        let k = offset + 1
+        assert tag == "SELECT 1" && rows == [[.Some("$k"), .Some("${k * 3}")]] && page.suspended
+    }
+    e.trace_scans()
+    let done = s.execute_live(mut e, 1)?
+    assert e.take_scans().is_empty() && e.traced_work() == .{}
+    assert !done.suspended && done.results == [.Command("SELECT 0")]
+    let _ = s.close_live(mut e, true, "")?
+    assert s.decoded.decodes - decodes0 <= 1
+    (std.perf.heap_allocs() - allocs0, std.perf.heap_bytes() - bytes0, std.perf.buffer_copies() - copies0)
+}
+
+priv fn quadratic_suffix_copy_control(count: u64) -> (u64, u64) {
+    let remaining: Vec<Record> = []
+    for i in 0..count {
+        remaining.push(.{ id: i, values: [.Int4(i.to_i32()), .Int4((i * 3).to_i32())] })
+    }
+    let bytes0 = std.perf.heap_bytes()
+    let copies0 = std.perf.buffer_copies()
+    while !remaining.is_empty() {
+        remaining = remaining.slice(1, remaining.len())
+    }
+    (std.perf.heap_bytes() - bytes0, std.perf.buffer_copies() - copies0)
+}
+
+priv fn run_four_prepared_tables(mut e: transactions.Engine, mut s: Session) -> (u64, u64, u64)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+    for i in 0..4u64 {
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "q$i")?
+        let _ = s.execute_live(mut e, 2)?
+        let _ = s.close_live(mut e, true, "")?
+    }
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let c0 = std.perf.buffer_copies()
+    for _ in 0..2u64 {
+        for i in 0..4u64 {
+            let _ = s.resolve_live(mut e, .Some(0), .{}, "q$i")?
+            let page = s.execute_live(mut e, 2)?
+            let .Rows { rows, tag: "SELECT 2", .. } = page.results[0] else { fail NotFound {} }
+            assert rows == [[.Some("1"), .Some("$i")], [.Some("2"), .Some("$i")]] && page.suspended
+            let _ = s.close_live(mut e, true, "")?
+        }
+    }
+    (std.perf.heap_allocs() - a0, std.perf.heap_bytes() - b0, std.perf.buffer_copies() - c0)
+}
+
+priv fn prepare_six_row_tables(mut e: transactions.Engine, mut s: Session, start: u64, end: u64)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    for i in start..end {
+        let setup = s.query_live(mut e, "CREATE TABLE t$i(k int PRIMARY KEY,v int); INSERT INTO t$i VALUES(5,$i),(1,$i),(4,$i),(2,$i),(6,$i),(3,$i)")?
+        assert setup.results == [.Command("CREATE TABLE"), .Command("INSERT 0 6")]
+        let _ = s.parse_live(mut e, "SELECT k,v FROM t$i ORDER BY k", [], "q$i")?
+    }
+}
+
+priv fn drain_six_row_portal(mut e: transactions.Engine, mut s: Session, idx: u64, limit: u64, bound_bind_decode: bool)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+    let d_bind = s.decoded.decodes
+    e.trace_scans()
+    let _ = s.resolve_live(mut e, .Some(0), .{}, "q$idx")?
+    let offset = 0u64
+    while offset < 6 {
+        if offset > 0 { e.trace_scans() }
+        let page = s.execute_live(mut e, limit)?
+        let spans = e.take_scans()
+        if offset == 0 {
+            assert spans.len() <= 2 && (!bound_bind_decode || s.decoded.decodes - d_bind <= 1)
+        } else {
+            assert spans.is_empty() && e.traced_work() == .{} && (!bound_bind_decode || s.decoded.decodes <= d_bind + 1)
+        }
+        let n = std.num.min(limit, 6 - offset)
+        let .Rows { rows, tag, .. } = page.results[0] else { fail NotFound {} }
+        assert tag == "SELECT $n" && rows.len() == n
+        for j in 0..n { assert rows[j] == [.Some("${offset + j + 1}"), .Some("$idx")] }
+        assert page.suspended == (n == limit)
+        offset += n
+    }
+    e.trace_scans()
+    let done = s.execute_live(mut e, limit)?
+    assert e.take_scans().is_empty() && e.traced_work() == .{} && !done.suspended && done.results == [.Command("SELECT 0")]
+    let _ = s.close_live(mut e, true, "")?
+}
+
+@tag("native")
+test "complexity: repeated prepared portals bound schema decodes, scans and resume copies" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        prepare_six_row_tables(mut e, mut s, 0, 4)?
+        assert s.query_live(mut e, "BEGIN")?.state == .InTrans
+        // Measure 8 Bind+Execute cycles when s.prepared holds 4 statements.
+        let (bind_a4, bind_b4, bind_c4) = run_four_prepared_tables(mut e, mut s)?
+        assert s.query_live(mut e, "COMMIT")?.state == .Idle
+
+        for (name, count) in [("p16", 16u64), ("p64", 64u64)] {
+            let vals: Vec<str> = []
+            for i in 0..count {
+                let k = count - i
+                vals.push("($k,${k * 3})")
+            }
+            let setup = s.query_live(mut e, "CREATE TABLE $name(k int PRIMARY KEY,v int); INSERT INTO $name VALUES ${std.text.join(vals, ",")}")?
+            assert setup.results == [.Command("CREATE TABLE"), .Command("INSERT 0 $count")]
+            let _ = s.parse_live(mut e, "SELECT k,v FROM $name ORDER BY k", [], name)?
+        }
+        prepare_six_row_tables(mut e, mut s, 4, 36)?
+        assert s.prepared.len() == 38
+        assert s.query_live(mut e, "BEGIN")?.state == .InTrans
+        // Growing s.prepared 9.5x (4 -> 38 statements) keeps Bind+Execute O(1).
+        let (bind_a38, bind_b38, bind_c38) = run_four_prepared_tables(mut e, mut s)?
+        assert bind_a38 <= bind_a4 * 2 && bind_b38 <= bind_b4 * 2 && bind_c38 <= bind_c4 * 2
+
+        // Drain 16 vs 64 rows one row at a time from a cold schema cache.
+        s.decoded.tables.clear()
+        let (a16, b16, c16) = drain_single_row_portal(mut e, mut s, "p16", 16)?
+        s.decoded.tables.clear()
+        let (a64, b64, c64) = drain_single_row_portal(mut e, mut s, "p64", 64)?
+        assert a64 <= a16 * 6 && b64 <= b16 * 6 && c64 <= c16 * 6
+        let (bad_b16, bad_c16) = quadratic_suffix_copy_control(16)
+        let (bad_b64, bad_c64) = quadratic_suffix_copy_control(64)
+        assert bad_b64 > bad_b16 * 10 && bad_c64 > bad_c16 * 10
+
+        // Six tables fit inside the eight-table SchemaCache: four Bind+Execute
+        // passes (24 Binds, no Simple Query warmup) decode each schema once.
+        s.decoded.tables.clear()
+        let d_cached = s.decoded.decodes
+        for limit in [1u64, 2, 4, 6] {
+            for i in 0..6u64 { drain_six_row_portal(mut e, mut s, i, limit, false)? }
+        }
+        assert s.decoded.decodes - d_cached == 6
+
+        // Exceeding the eight-table cache across 12 tables still shares the
+        // BoundSelect schema across all resumed Execute batches without rescanning.
+        for limit in [1u64, 2, 4] {
+            for i in 0..12u64 { drain_six_row_portal(mut e, mut s, i, limit, true)? }
+        }
+
+        // Change physical column order while retaining the prepared result type.
+        let d_before_ddl = s.decoded.decodes
+        let ddl = s.query_live(mut e, "SAVEPOINT sp; DROP TABLE t0; CREATE TABLE t0(v int,k int PRIMARY KEY); INSERT INTO t0 VALUES(99,8)")?
+        assert ddl.results[3] == .Command("INSERT 0 1")
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "q0")?
+        assert s.execute_live(mut e)?.results[0] is .Rows { rows, .. } && rows == [[.Some("8"), .Some("99")]]
+        assert s.decoded.decodes == d_before_ddl + 1
+        assert s.query_live(mut e, "ROLLBACK TO SAVEPOINT sp")?.state == .InTrans
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "q0")?
+        let .Rows { rows: restored, .. } = s.execute_live(mut e)?.results[0] else { fail NotFound {} }
+        assert restored.len() == 6
+        for i in 0..6u64 { assert restored[i] == [.Some("${i+1}"), .Some("0")] }
+        assert s.query_live(mut e, "ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "complexity: indexed top four and point seeks bound postings inspected across table growth" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        for (tbl, idx, n) in [("t64", "ix64", 64u64), ("t", "ix", 256u64)] {
+            let values: Vec<str> = []
+            for i in 0..n { values.push("(${n - i},$i)") }
+            let setup = s.query(mut e, 1, "CREATE TABLE $tbl(k int,v int); CREATE INDEX $idx ON $tbl(k); INSERT INTO $tbl VALUES ${std.text.join(values, ",")}")?
+            assert setup.results[2] == .Command("INSERT 0 $n")
+        }
+
+        e.trace_scans()
+        let .Rows { rows: top64, path: .Index("ix64"), .. } = s.query(mut e, 2, "SELECT v FROM t64 ORDER BY k ASC LIMIT 4")?.results[0] else { fail NotFound {} }
+        assert top64 == [[.Some("63")], [.Some("62")], [.Some("61")], [.Some("60")]]
+        let ordered64 = e.take_scans()
+        let work64 = e.traced_work()
+        let defs64 = ordered64.len() - 1
+
+        let sql = "SELECT v FROM t ORDER BY k ASC LIMIT 4"
+        e.trace_scans()
+        let .Rows { rows: top, path: .Index("ix"), .. } = s.query(mut e, 3, sql)?.results[0] else { fail NotFound {} }
+        assert top == [[.Some("255")], [.Some("254")], [.Some("253")], [.Some("252")]]
+        let ordered = e.take_scans()
+        let work256 = e.traced_work()
+        let postings = catalog.postings("t", "ix", .Int4)?
+        let defs = catalog.definitions("t")?
+        assert ordered.len() == 1 || (ordered.len() == 2 && ordered[0].lower == defs.lower)
+        let last = ordered.len() - 1
+        assert ordered[last].lower == postings.lower && ordered[last].upper == postings.upper
+        assert work256.unbounded_scans == last && work256.bounded_scans == 1
+        assert work256.scan_rows == 4 + last && work64.scan_rows == 4 + defs64
+        assert work256.scan_inspected <= 24 && work256.point_gets <= 6
+
+        // Control: forcing an unordered heap scan on the same LIMIT query scans all 256 rows.
+        e.trace_scans()
+        let .Rows { rows: sorted, .. } = s.execute(mut e, 4, sql, .Heap)?.results[0] else { fail NotFound {} }
+        let _ = e.take_scans()
+        let heap_work = e.traced_work()
+        assert sorted == top
+        assert heap_work.scan_rows >= 256 && heap_work.scan_inspected >= 256
+
+        e.trace_scans()
+        let .Rows { rows: point, path: .Index("ix"), .. } = s.query(mut e, 5, "SELECT v FROM t WHERE k=129")?.results[0] else { fail NotFound {} }
+        assert point == [[.Some("127")]]
+        let reads = e.take_scans()
+        let point_work = e.traced_work()
+        let group = catalog.index_group("t", "ix", .Int4, .Int4(129))?
+        assert reads.len() == 1 || (reads.len() == 2 && reads[0].lower == defs.lower)
+        let seek = reads.len() - 1
+        assert reads[seek].lower == group.lower && reads[seek].upper == group.upper
+        assert point_work.scan_rows == 1 + seek && point_work.scan_inspected <= 16 && point_work.point_gets <= 4
+
+        let .Rows { rows: ranged, .. } = s.query(mut e, 6, "SELECT v FROM t WHERE k>=129 AND k<=129")?.results[0] else { fail NotFound {} }
+        e.trace_scans()
+        let .Rows { rows: scan, path: .Heap, .. } = s.query(mut e, 7, "SELECT v FROM t WHERE k+0=129")?.results[0] else { fail NotFound {} }
+        let _ = e.take_scans()
+        assert e.traced_work().scan_rows >= 256
+        assert ranged == point && scan == point
+
+        // Unbounded heap scans still count candidate tombstones in scan_inspected.
+        assert s.query(mut e, 8, "DELETE FROM t64 WHERE k<=60")?.results == [.Command("DELETE 60")]
+        e.trace_scans()
+        let .Rows { rows: live4, .. } = s.execute(mut e, 9, "SELECT v FROM t64", .Heap)?.results[0] else { fail NotFound {} }
+        let _ = e.take_scans()
+        let tomb_work = e.traced_work()
+        assert live4.len() == 4 && tomb_work.scan_rows <= 6 && tomb_work.scan_inspected >= 64
+    }
+}
