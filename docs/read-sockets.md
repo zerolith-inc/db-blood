@@ -1,6 +1,6 @@
 # Socket work during parallel reads
 
-[Issue #204](https://github.com/zerolith-inc/db/issues/204) separates socket work from [admission](https://github.com/zerolith-inc/db/pull/209) and [snapshot lifetime](https://github.com/zerolith-inc/db/pull/215). This experiment isolates socket work. It does not establish overall scaling. The primary outcome is reactor CPU per verified query. Report end-to-end tails and memory alongside it.
+[Issue #204](https://github.com/zerolith-inc/db/issues/204) separates socket work from [admission](https://github.com/zerolith-inc/db/pull/209) and [snapshot lifetime](https://github.com/zerolith-inc/db/pull/215). This experiment isolates socket work. See [the full comparison](read-scaling.md) for the final socket fixes and the combined build, with and without a writer. The primary outcome is reactor CPU per verified query. Report end-to-end tails and memory alongside it.
 
 ## Ownership and limits
 
@@ -30,4 +30,4 @@ Use separate `strace -ff -e sendto,epoll_ctl` runs to check thread ownership inc
 
 ## Progress under load
 
-On the combined admission, generation, Prepared and socket build, populate a separate slow table with integer primary keys 0…32,767. Warm `SELECT sum(k) FROM slow`, then start the same query and repeatedly issue eight concurrent point reads against items (v = 3 × k). Verify each batch of eight and count it only if the scan socket is still unreadable after all eight results. Verify the sum and end-of-results each time. Over eight scans per protocol the base completed 904–1,736 Simple points and 288–544 Prepared points before the scan result. The combined build completed 992–1,808 and 320–624 respectively. All scans completed. These counts test progress, not relative speed.
+On the combined admission, generation, Prepared and socket build, populate a separate slow table with integer primary keys 0…32,767. Warm `SELECT sum(k) FROM slow`, then start the same query and repeatedly issue eight concurrent point reads against items (v = 3 × k). Verify each batch of eight and count it only if the scan socket is still unreadable after all eight results. Verify the sum and end-of-results each time. Over eight scans per protocol the base completed 904–1,736 Simple points and 288–544 Prepared points before the scan result. The combined build with eligibility cached at Bind completed 832–1,784 and 352–608 respectively. Repeating after the buffered-write integration on main gave 464–1,352 and 288–616. All scans completed. These counts test progress, not relative speed.
