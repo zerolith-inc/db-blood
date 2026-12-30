@@ -1,5 +1,7 @@
 #include <pg_query.h>
 #include <string.h>
+#include <stdlib.h>
+#include "raw_nodes.h"
 
 // Borrow the JSON or diagnostic until pg_query_free_parse_result. Keep pointer
 // dereferencing inside this adapter so Blood callers need no std.Unsafe.
@@ -26,4 +28,266 @@ int32_t zdb_plain_name(const unsigned char *word, size_t size) {
     name[size] = '\0';
     int keyword = ScanKeywordLookup(name, &ScanKeywords);
     return keyword < 0 || ScanKeywordCategories[keyword] == 0;
+}
+
+// A tape is a sequence of complete statements. Tags and flags are bytes,
+// counts and one-based positions are little-endian u32, and strings have
+// a u32 byte length. No pointers into PostgreSQL survive the parse.
+typedef struct { char *data; size_t len, cap; } Tape;
+
+static bool append(Tape *t, const void *src, size_t n) {
+    if (n > UINT32_MAX - t->len) return false;
+    if (t->len + n > t->cap) {
+        size_t cap = 2 * (t->len + n) + 256;
+        char *p = realloc(t->data, cap);
+        if (!p) return false;
+        t->data = p;
+        t->cap = cap;
+    }
+    memcpy(t->data + t->len, src, n);
+    t->len += n;
+    return true;
+}
+
+static bool tag(Tape *t, uint8_t value) { return append(t, &value, 1); }
+static bool word(Tape *t, uint32_t value) { return append(t, &value, 4); }
+static bool position(Tape *t, int loc) {
+    return word(t, loc < 0 || loc == INT32_MAX ? 0 : (uint32_t)loc + 1);
+}
+static bool string(Tape *t, const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    return n <= UINT32_MAX && word(t, n) && (!n || append(t, s, n));
+}
+static int count(List *list) { return list ? list->length : 0; }
+static Node *one(List *list) { return count(list) == 1 ? list->elements[0] : NULL; }
+static bool is(Node *n, NodeTag type) { return n && n->type == type; }
+static bool named(List *list, const char *name) {
+    Node *n = one(list);
+    return is(n, T_String) && !strcmp(((String *)n)->sval, name);
+}
+
+static bool operand(Tape *t, Node *node, bool allow_default) {
+    if (is(node, T_ParamRef)) {
+        ParamRef *p = (ParamRef *)node;
+        return p->number >= 0 && position(t, p->location) && tag(t, '$') && word(t, p->number);
+    }
+    if (allow_default && is(node, T_SetToDefault))
+        return position(t, ((SetToDefault *)node)->location) && tag(t, 'd');
+    if (!is(node, T_A_Const)) return false;
+    A_Const *v = (A_Const *)node;
+    if (!position(t, v->location)) return false;
+    if (v->isnull) return tag(t, 'n');
+    switch (v->val.node.type) {
+    case T_Integer: return tag(t, 'i') && word(t, v->val.ival.ival);
+    case T_Boolean: return tag(t, v->val.boolval.boolval ? 't' : 'f');
+    case T_Float: return tag(t, 'r') && string(t, v->val.sval.sval);
+    case T_String: return tag(t, 's') && string(t, v->val.sval.sval);
+    default: return false;
+    }
+}
+
+static bool relation(Tape *t, RangeVar *r) {
+    return r && r->type == T_RangeVar && !r->catalogname && !r->alias && r->inh &&
+        r->relpersistence == 'p' && position(t, r->location) &&
+        string(t, r->schemaname) && string(t, r->relname);
+}
+
+// Qualified projections and transition expressions stay with the general
+// decoder. A star is never a filter, sort column or aliased result.
+static bool column(Tape *t, Node *node, bool star) {
+    if (!is(node, T_ColumnRef)) return false;
+    ColumnRef *ref = (ColumnRef *)node;
+    Node *field = one(ref->fields);
+    if (star && is(field, T_A_Star)) return position(t, ref->location) && string(t, NULL);
+    return is(field, T_String) && position(t, ref->location) && string(t, ((String *)field)->sval);
+}
+
+static bool targets(Tape *t, List *list, bool aliases) {
+    if (!word(t, count(list))) return false;
+    for (int i = 0; i < count(list); i++) {
+        ResTarget *r = (ResTarget *)list->elements[i];
+        if (r->type != T_ResTarget || r->indirection || (r->name && !aliases) ||
+            !column(t, r->val, !r->name) || !string(t, r->name)) return false;
+    }
+    return true;
+}
+
+static bool returning(Tape *t, ReturningClause *r) {
+    if (!r) return word(t, 0);
+    return !r->options && r->exprs && targets(t, r->exprs, false);
+}
+
+static bool predicate(Tape *t, Node *n, bool allow_range) {
+    if (!n) return tag(t, 0);
+    if (is(n, T_NullTest)) {
+        NullTest *x = (NullTest *)n;
+        return tag(t, x->nulltesttype ? '!' : 'n') && column(t, x->arg, false) && position(t, x->location);
+    }
+    if (!is(n, T_A_Expr)) return false;
+    A_Expr *e = (A_Expr *)n;
+    bool in = e->kind == 6; // AEXPR_IN
+    if (!in && e->kind != 0) return false; // AEXPR_OP
+    bool range = allow_range && !in && named(e->name, ">=");
+    if (!range && !named(e->name, "=")) return false;
+    if (!tag(t, range ? '>' : '=') || !column(t, e->lexpr, false) || !position(t, e->location)) return false;
+    if (!in) return word(t, 1) && operand(t, e->rexpr, false);
+    if (!is(e->rexpr, T_List)) return false;
+    List *list = (List *)e->rexpr;
+    if (!count(list) || !word(t, count(list))) return false;
+    for (int i = 0; i < count(list); i++)
+        if (!operand(t, list->elements[i], false)) return false;
+    return true;
+}
+
+static bool plain(SelectStmt *s) {
+    return !s->distinctClause && !s->intoClause && !s->groupClause && !s->groupDistinct &&
+        !s->havingClause && !s->windowClause && !s->withClause && !s->op && !s->all && !s->larg && !s->rarg;
+}
+
+static bool insert_rows(Tape *t, InsertStmt *s) {
+    if (s->withClause || s->onConflictClause || s->override || !relation(t, s->relation) ||
+        !word(t, count(s->cols))) return false;
+    for (int i = 0; i < count(s->cols); i++) {
+        ResTarget *r = (ResTarget *)s->cols->elements[i];
+        if (r->type != T_ResTarget || r->val || r->indirection || !r->name ||
+            !position(t, r->location) || !string(t, r->name)) return false;
+    }
+    if (!returning(t, s->returningClause)) return false;
+    if (!s->selectStmt) return word(t, 1) && word(t, 0);
+    if (!is(s->selectStmt, T_SelectStmt)) return false;
+    SelectStmt *v = (SelectStmt *)s->selectStmt;
+    if (!plain(v) || !v->valuesLists || v->fromClause || v->whereClause || v->targetList ||
+        v->sortClause || v->lockingClause || v->limitOffset || v->limitCount || v->limitOption ||
+        !word(t, count(v->valuesLists))) return false;
+    for (int i = 0; i < count(v->valuesLists); i++) {
+        List *row = (List *)v->valuesLists->elements[i];
+        if (row->type != T_List || !word(t, count(row))) return false;
+        for (int j = 0; j < count(row); j++)
+            if (!operand(t, row->elements[j], true)) return false;
+    }
+    return true;
+}
+
+static bool update_rows(Tape *t, UpdateStmt *s) {
+    if (s->withClause || s->fromClause || !relation(t, s->relation) ||
+        !s->targetList || !word(t, count(s->targetList))) return false;
+    for (int i = 0; i < count(s->targetList); i++) {
+        ResTarget *r = (ResTarget *)s->targetList->elements[i];
+        if (r->type != T_ResTarget || r->indirection || !r->name || !position(t, r->location) ||
+            !string(t, r->name) || !operand(t, r->val, i == 0)) return false;
+    }
+    return predicate(t, s->whereClause, false) && returning(t, s->returningClause);
+}
+
+static bool projection(Tape *t, SelectStmt *s) {
+    ResTarget *r = (ResTarget *)one(s->targetList);
+    if (!r || r->type != T_ResTarget || !is(r->val, T_FuncCall))
+        return tag(t, 0) && targets(t, s->targetList, true);
+    FuncCall *f = (FuncCall *)r->val;
+    return !s->sortClause && !s->lockingClause && !r->indirection && named(f->funcname, "count") &&
+        f->agg_star && !f->args && !f->agg_order && !f->agg_filter && !f->over &&
+        !f->agg_within_group && !f->agg_distinct && !f->func_variadic &&
+        tag(t, 1) && string(t, r->name ? r->name : "count");
+}
+
+static bool locking(Tape *t, List *clauses, const char *table) {
+    if (!clauses) return tag(t, 0);
+    LockingClause *lock = (LockingClause *)one(clauses);
+    if (!lock || lock->type != T_LockingClause) return false;
+    // Only FOR UPDATE carries an executable policy in Locations.
+    int policy = lock->strength == 4 ? 2 + lock->waitPolicy : 1;
+    if (!tag(t, policy)) return false;
+    for (int i = 0; i < count(lock->lockedRels); i++) {
+        RangeVar *r = (RangeVar *)lock->lockedRels->elements[i];
+        if (r->schemaname || r->catalogname) return tag(t, 1) && position(t, r->location);
+        if (strcmp(r->relname, table)) return tag(t, 2) && position(t, r->location);
+    }
+    return tag(t, 0);
+}
+
+static bool select_rows(Tape *t, SelectStmt *s) {
+    if (!plain(s) || s->valuesLists || !is(one(s->fromClause), T_RangeVar)) return false;
+    RangeVar *r = (RangeVar *)one(s->fromClause);
+    if (!strncmp(r->relname, "pg_", 3) || (r->schemaname &&
+        (!strcmp(r->schemaname, "pg_catalog") || !strcmp(r->schemaname, "information_schema")))) return false;
+    if (!relation(t, r) || !projection(t, s) || !predicate(t, s->whereClause, true)) return false;
+    if (s->sortClause) {
+        SortBy *b = (SortBy *)one(s->sortClause);
+        if (!b || b->type != T_SortBy || b->sortby_nulls || b->useOp || b->sortby_dir > 2 ||
+            !tag(t, b->sortby_dir == 2 ? 2 : 1) || !column(t, b->node, false)) return false;
+    } else if (!tag(t, 0)) return false;
+    if (s->limitOption != (s->limitCount || s->limitOffset)) return false;
+    return tag(t, s->limitCount != NULL) && (!s->limitCount || operand(t, s->limitCount, false)) &&
+        tag(t, s->limitOffset != NULL) && (!s->limitOffset || operand(t, s->limitOffset, false)) &&
+        locking(t, s->lockingClause, r->relname);
+}
+
+static bool characteristics(Tape *t, int kind, List *options) {
+    if (!options || !tag(t, 'B') || !tag(t, kind) || !word(t, count(options))) return false;
+    for (int i = 0; i < count(options); i++) {
+        DefElem *d = (DefElem *)options->elements[i];
+        if (d->type != T_DefElem || d->defnamespace || !is(d->arg, T_A_Const) ||
+            !string(t, d->defname) || !operand(t, d->arg, false)) return false;
+    }
+    return true;
+}
+
+static bool statement(Tape *t, Node *n) {
+    switch (n->type) {
+    case T_InsertStmt: return tag(t, 'I') && insert_rows(t, (InsertStmt *)n);
+    case T_SelectStmt: return tag(t, 'S') && select_rows(t, (SelectStmt *)n);
+    case T_UpdateStmt: return tag(t, 'U') && update_rows(t, (UpdateStmt *)n);
+    case T_DeleteStmt: {
+        DeleteStmt *s = (DeleteStmt *)n;
+        return !s->usingClause && !s->withClause && tag(t, 'D') && relation(t, s->relation) &&
+            predicate(t, s->whereClause, false) && returning(t, s->returningClause);
+    }
+    case T_VariableSetStmt: {
+        VariableSetStmt *v = (VariableSetStmt *)n;
+        if (v->kind != 3 || v->is_local || !v->name) return false; // VAR_SET_MULTI
+        if (!strcmp(v->name, "TRANSACTION")) return characteristics(t, 2, v->args);
+        if (!strcmp(v->name, "SESSION CHARACTERISTICS")) return characteristics(t, 3, v->args);
+        return false;
+    }
+    case T_TransactionStmt: {
+        TransactionStmt *x = (TransactionStmt *)n;
+        if (x->options) return x->kind <= 1 && characteristics(t, x->kind, x->options);
+        return !x->gid && x->kind <= 6 && tag(t, 'T') &&
+            tag(t, x->kind) && tag(t, x->chain) && string(t, x->savepoint_name);
+    }
+    default: return false;
+    }
+}
+
+// A miss projects the original entire tree to JSON in the same context.
+// Error strings, stderr and the result buffer follow pg_query_free_parse_result.
+PgQueryParseResult zdb_parse_tape(const char *sql, uint64_t *size) {
+    void *ctx = pg_query_enter_memory_context();
+    RawParse parsed = pg_query_raw_parse(sql, PG_QUERY_PARSE_DEFAULT);
+    PgQueryParseResult result = { NULL, parsed.stderr_buffer, parsed.error };
+    *size = 0;
+    if (!parsed.error) {
+        Tape t = {0};
+        bool ok = word(&t, count(parsed.tree));
+        for (int i = 0; ok && i < count(parsed.tree); i++) {
+            RawStmt *raw = (RawStmt *)parsed.tree->elements[i];
+            ok = raw->type == T_RawStmt && statement(&t, raw->stmt);
+        }
+        if (ok) {
+            result.parse_tree = t.data;
+            *size = t.len;
+        } else {
+            free(t.data);
+            const char *json = pg_query_nodes_to_json(parsed.tree);
+            size_t len = strlen(json) + 1;
+            result.parse_tree = malloc(len);
+            if (result.parse_tree) memcpy(result.parse_tree, json, len);
+        }
+    }
+    pg_query_exit_memory_context(ctx);
+    return result;
+}
+
+void zdb_copy_tape(const PgQueryParseResult *result, unsigned char *out, size_t size) {
+    memcpy(out, result->parse_tree, size);
 }
