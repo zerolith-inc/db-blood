@@ -1,13 +1,7 @@
 """M6 local process acceptance. Pass the path to the foreground zerolith executable."""
-from contextlib import ExitStack, closing, contextmanager
-from pathlib import Path
-from base64 import b64encode
-from hashlib import pbkdf2_hmac, sha256
-from hmac import digest
 import os
 import resource
 import runpy
-import secrets
 import select
 import signal
 import socket
@@ -15,77 +9,23 @@ import struct
 import subprocess
 import sys
 import tempfile
-from threading import Timer
 import time
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
 
 import psycopg
+
+from harness.local import HOST, command, configure, free_port, reference_wait, running, server_env, stop
+from harness.reference import clear_pg_env, endpoint
+from harness.sql import completion, local_dsn, next_result, query, response
 
 client = runpy.run_path(str(Path(__file__).with_name("postgres") / "local_server.py"))
 startup = runpy.run_path(str(Path(__file__).with_name("postgres") / "startup.py"))
 frames = runpy.run_path(str(Path(__file__).with_name("postgres") / "simple_frames.py"))
-response = runpy.run_path(str(Path(__file__).with_name("postgres") / "queries.py"))["response"]
-HOST = "127.0.0.1"
 ITEMS = client["COMMITTED"]
 AFTER_CRASH = dict(ITEMS, tag="SELECT 3", rows=[*ITEMS["rows"], ["4", "durable"]])
 VALUES = {"tag": "SELECT 3", "fields": [["k", 20, -1], ["v", 25, -1]],
           "rows": [["1", ""], ["2", None], ["3", "猫"]]}
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind((HOST, 0))
-        return sock.getsockname()[1]
-
-
-def configure(root):
-    # Never pass the client password to the server. Use the standard
-    # PostgreSQL verifier format and require SCRAM on every client.
-    password, salt = secrets.token_hex(24), secrets.token_bytes(16)
-    salted = pbkdf2_hmac("sha256", password.encode(), salt, 4096)
-    stored = sha256(digest(salted, b"Client Key", "sha256")).digest()
-    server = digest(salted, b"Server Key", "sha256")
-    verifier = root / "operator"
-    passfile = root / "pgpass"
-    for path in [verifier, passfile]:
-        path.touch(mode=0o600)
-    verifier.write_bytes(b"SCRAM-SHA-256$4096:" + b64encode(salt) + b"$" + b64encode(stored) + b":" + b64encode(server) + b"\n")
-    passfile.write_text(f"{HOST}:*:*:postgres:{password}\n")
-    os.environ.update(PGPASSFILE=str(passfile), PGREQUIREAUTH="scram-sha-256",
-                      ZEROLITH_ADMIN_FILE=str(verifier))
-
-
-@contextmanager
-def postgres_reference(root, port):
-    """Use the configured verifier on TCP. Only bootstrap uses the private Unix socket."""
-    data = root / "pg"
-    subprocess.run(["initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8",
-                    "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)
-    (data / "pg_hba.conf").write_text(
-        "local postgres postgres trust\nhostnossl main postgres 127.0.0.1/32 scram-sha-256\n"
-    )
-    ctl = ["pg_ctl", "-D", data, "-w", "-s"]
-    try:
-        options = f"-k {root} -h {HOST} -p {port}"
-        subprocess.run([*ctl, "-o", options, "-l", root / "log", "start"], check=True)
-        with psycopg.connect(host=str(root), port=port, user="postgres", dbname="postgres",
-                             require_auth="none", autocommit=True) as admin:
-            if admin.info.server_version != 180007:
-                raise AssertionError("expected PostgreSQL 18.7")
-            admin.execute("CREATE DATABASE main")
-            verifier = (root / "operator").read_text().strip()
-            admin.execute(psycopg.sql.SQL("ALTER ROLE postgres PASSWORD {}").format(verifier))
-        yield
-    finally:
-        if (data / "postmaster.pid").exists():
-            subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
-
-
-def server_env():
-    return {name: value for name, value in os.environ.items() if not name.startswith("PG")}
-
-
-def command(executable, data, port):
-    return [executable, "start", "--data-dir", data, "--port", str(port)]
 
 
 def refused(executable, data, port, stage):
@@ -187,7 +127,7 @@ def reserve_for_commit(proc, conn, port):
             query(conn, "COMMIT", [{"tag": "COMMIT"}])
         with socket.create_connection((HOST, port), timeout=5) as peer:
             reject_startup(peer)
-    dsn = client["local_dsn"](HOST, port)
+    dsn = local_dsn(HOST, port)
     with closing(psycopg.connect(dsn, autocommit=True)) as observer:
         committed_under_pressure(observer)
         restored_logins(proc, port, dsn)
@@ -225,41 +165,6 @@ def committed_under_pressure(conn):
         {"tag": "SELECT 1", "fields": [["k", 20, -1]], "rows": [["1"]]}])
 
 
-@contextmanager
-def running(executable, data, port, **extra_env):
-    dsn = client["local_dsn"](HOST, port)
-    with subprocess.Popen(command(executable, data, port), env=server_env() | extra_env, stdin=subprocess.DEVNULL) as proc:
-        # libpq's connect_timeout does not bound a blocked Simple Query.
-        watchdog = Timer(60, proc.kill)
-        watchdog.start()
-        try:
-            deadline = time.monotonic() + 15
-            while proc.poll() is None:
-                try:
-                    conn = psycopg.connect(dsn, autocommit=True)
-                except psycopg.OperationalError as exc:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("PostgreSQL startup") from exc
-                    time.sleep(0.05)
-                    continue
-                # Never retry a SQL mismatch after a successful handshake.
-                with closing(conn):
-                    yield proc, conn
-                return
-            raise AssertionError(("exited before PostgreSQL readiness", proc.returncode))
-        finally:
-            watchdog.cancel()
-            if proc.poll() is None:
-                proc.kill()
-
-
-def query(conn, sql, results, state="IDLE"):
-    actual = client["observe"](conn.pgconn, sql)
-    expected = dict(sql=sql, results=results, state=state)
-    if actual != expected:
-        raise AssertionError(("local SQL", expected, actual))
-
-
 def readback(conn, items):
     query(conn, client["SELECT"], [items])
     query(conn, "SELECT * FROM t ORDER BY k", [VALUES])
@@ -269,18 +174,6 @@ def pending(conn, visible):
     query(conn, "BEGIN; INSERT INTO items VALUES(3,'private')",
           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
     query(conn, client["SELECT"], [visible], "INTRANS")
-
-
-def stop(proc, conn, sig):
-    if proc.poll() is not None:
-        raise AssertionError(("exited before signal", sig, proc.returncode))
-    proc.send_signal(sig)
-    if sig == signal.SIGTERM:
-        # Permit both abort and drain. Disconnect without COMMIT or ROLLBACK.
-        conn.close()
-    expected = 0 if sig == signal.SIGTERM else -signal.SIGKILL
-    if proc.wait(timeout=10) != expected:
-        raise AssertionError(("shutdown", sig, expected, proc.returncode))
 
 
 def damaged_store(executable, data):
@@ -372,15 +265,6 @@ def contention(dsn, holder, commit, *, half_close=False):
         waiter.finish()
 
 
-def next_result(conn, deadline, failure):
-    while conn.pgconn.is_busy():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([conn.pgconn.socket], [], [], remaining)[0]:
-            raise AssertionError(failure)
-        conn.pgconn.consume_input()
-    return conn.pgconn.get_result()
-
-
 def negotiate(sock):
     sock.sendall(struct.pack("!II", 8, 80877103))  # SSLRequest
     if sock.recv(1) != b"N":
@@ -448,15 +332,6 @@ def free_descriptors(proc, count):
     finally:
         if proc.poll() is None:
             resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limit)
-
-
-def completion(conn, expected, state):
-    deadline = time.monotonic() + 10
-    results = []
-    while (result := next_result(conn, deadline, "missing completion")) is not None:
-        results.append(response(result))
-    if results != expected or conn.info.transaction_status.name != state:
-        raise AssertionError(("completion", expected, state, results, conn.info.transaction_status.name))
 
 
 def send_cancel(stack, conn):
@@ -548,7 +423,7 @@ def commit_clock(executable, root, resumed):
         holder = None
         tags = [{"tag": f"INSERT 0 {BATCH}"}]
         if resumed:
-            holder = stack.enter_context(closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)))
+            holder = stack.enter_context(closing(psycopg.connect(local_dsn(HOST, port), autocommit=True)))
             tags = [{"tag": "INSERT 0 1"}, *tags, {"tag": "COMMIT"}]
         offset = wal.stat().st_size
         synchronous_insert(proc, conn, holder=holder)
@@ -583,15 +458,6 @@ def commit_clock(executable, root, resumed):
         magic, stamp, kind = struct.unpack_from("<4s8xQB", frame, 68)
         if (magic, kind) != (b"ZBE1", 1) or not earliest <= stamp <= latest:
             raise AssertionError(("WAL commit time", resumed, magic, kind, stamp, earliest, latest))
-
-
-def reference_wait(holder, deadline):
-    # PostgreSQL buffers the prefix. Observe the wait in this private cluster.
-    while not holder.execute("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
-                             "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))").fetchone()[0]:
-        if time.monotonic() >= deadline:
-            raise AssertionError("missing PostgreSQL lock wait")
-        time.sleep(0.005)
 
 
 def cancel_after_sync(holder, waiter, observer, proc=None, *, deferred_reader=None):
@@ -698,7 +564,7 @@ def cancel_before_next(proc, holder, waiter, observer, dsn):
 
 def cancel_at_release(executable, root, case, waiter_first):
     port = free_port()
-    dsn = client["local_dsn"](HOST, port)
+    dsn = local_dsn(HOST, port)
     with running(executable, root / f"{case}-{waiter_first}", port) as (proc, observer), ExitStack() as stack:
         query(observer, client["SEED"], [{"tag": "CREATE TABLE"}, {"tag": "CREATE INDEX"}, {"tag": "INSERT 0 2"}])
         if case == "ordinary":
@@ -880,7 +746,7 @@ def setting_wait(holder, waiter, *, reference=False):
 def cancel_reference():
     if psycopg.pq.version() != 180007:
         raise RuntimeError("expected libpq 18.7")
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, client["compat"]["endpoint"](Path(tmp) / "pg") as dsn:
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, endpoint(Path(tmp) / "pg") as dsn:
         with (closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as holder,
               closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as waiter,
               closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as observer):
@@ -976,10 +842,10 @@ def cancel_under_pressure(proc, port, holder, waiter):
 
 def sessions(proc, port):
     frames["check_negotiation"](HOST, port, "3.0")
-    dsn = client["local_dsn"](HOST, port)
+    dsn = local_dsn(HOST, port)
     # Validate admission with the same authenticated role and another database.
     for name in ("missing", "trial"):
-        other = psycopg.pq.PGconn.connect(client["local_dsn"](HOST, port, dbname=name).encode())
+        other = psycopg.pq.PGconn.connect(local_dsn(HOST, port, dbname=name).encode())
         try:
             if other.status != psycopg.pq.ConnStatus.BAD or name.encode() not in other.error_message:
                 raise AssertionError("unresolved database must be refused explicitly")
@@ -1027,10 +893,10 @@ def lifecycle(executable, root):
         if other == port:
             raise AssertionError("writer lost its listening port")
         refused(executable, data, other, "second writer")
-        with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as live:
+        with closing(psycopg.connect(local_dsn(HOST, port), autocommit=True)) as live:
             readback(live, ITEMS)
             limited_descriptors(proc, live, port)
-            disconnect_cases(client["local_dsn"](HOST, port), live, proc, port)
+            disconnect_cases(local_dsn(HOST, port), live, proc, port)
             pending(live, client["PRIVATE"])
             stop(proc, live, signal.SIGTERM)
 
@@ -1055,9 +921,7 @@ def lifecycle(executable, root):
 
 if __name__ == "__main__":
     executable, = sys.argv[1:]
-    for name in list(os.environ):
-        if name.startswith("PG"):
-            del os.environ[name]
+    clear_pg_env()
     cancel_reference()
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))

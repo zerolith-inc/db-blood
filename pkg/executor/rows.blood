@@ -72,7 +72,10 @@ priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.V
 
 // Any and Column compare the ordered form of the named type. Zero selects
 // the stored value of a type with its own key kind.
-priv enum RowFilter { All, Never, Any(u64, u64, Vec<keys.Value>), NullTest(u64, bool), Column(u64, u64, keys.Value, parser.Operator) }
+priv enum RowFilter {
+    All, Never, NullTest(u64, bool), Column(u64, u64, keys.Value, parser.Operator),
+    Any(u64, u64, Vec<keys.Value>, Option<Set<keys.Value>>, bool),
+}
 
 // A lower bound below the column minimum must still exclude NULL.
 priv fn outside_range(pos: u64, kind: keys.Kind, negative: bool, op: parser.Operator) -> RowFilter {
@@ -103,27 +106,108 @@ priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison,
     if filter.op is .In {
         let values: Vec<keys.Value> = []
         let oid = 0u64
+        let widened = false
         for i in 0..filter.alternatives.len()+1 {
             let (item, location) = if i == 0 { (filter.value.clone(), at.operand) } else { filter.alternatives[i-1].clone() }
             let bound = single_filter(pos, field, item, .Equal, location, at, mut params)?
             if bound is .Column(_, form, cell, _) {
                 oid = form
                 if !(cell is .Null) { values.push(cell.clone()) }
-            }
+            } else { widened = true }
         }
-        return .Any(pos, oid, values)
+        // Conversion order matters for diagnostics. Index only the resulting
+        // non-NULL comparison keys, after all operands have been bound.
+        let lookup: Option<Set<keys.Value>> = if values.len() >= 16 {
+            let items: Set<keys.Value> = Set.new()
+            for value in values { let _ = items.insert(value.clone()) }
+            .Some(move items)
+        } else { .None }
+        return .Any(pos, oid, values, move lookup, widened)
     }
     single_filter(pos, field, filter.value, filter.op, at.operand, at, mut params)?
+}
+
+priv fn increment_decimal_magnitude(mut n: Decimal) {
+    let carry = true
+    for i in 0..n.value.digits.len() {
+        if !carry { break }
+        let next = n.value.digits[i] + 1
+        n.value.digits[i] = next % 10
+        carry = next == 10
+    }
+    if carry { n.value.digits.push(1) }
+}
+
+priv fn decimal_integer_filter(pos: u64, kind: keys.Kind, smallint: bool, raw: str, op: parser.Operator,
+    at: parser.Locations, location: i32) -> RowFilter fails { Diagnostic } {
+    let n = decimal_input(raw, location)?
+    if n.special != 0 { fail Diagnostic { code: "22P02", position: location } }
+    let _ = decimal_output(n)?
+    let fractional = n.value.scale > 0 && (for i in 0..std.num.min(n.value.digits.len(), n.value.scale.to_u64()) {
+        if n.value.digits[i] != 0 { break true }
+    } else { false })
+    let negative = n.value.negative
+    decimal_round(mut n, 0, true)
+    let bound_op = op
+    if fractional {
+        match op {
+            .Equal => return .Never,
+            .NotEqual => return .NullTest(pos, false),
+            .Less | .AtMost => {
+                bound_op = .AtMost
+                if negative {
+                    increment_decimal_magnitude(mut n)
+                    n.value.negative = true
+                }
+            },
+            .Greater | .AtLeast => {
+                bound_op = .AtLeast
+                if !negative {
+                    increment_decimal_magnitude(mut n)
+                    n.value.negative = false
+                }
+            },
+            _ => fail Diagnostic { code: "0A000", position: at.comparison },
+        }
+    }
+    let text = decimal_output(n)?
+    let literal = match try parser.parse_integer(text, std.i64.MIN) {
+        .Ok(val) => {
+            if smallint && (val < -32768 || val > 32767) {
+                return outside_range(pos, kind, val < 0, bound_op)
+            }
+            parser.Literal.Integer(val)
+        },
+        .Err(_) => {
+            if smallint { return outside_range(pos, kind, text.starts_with("-"), bound_op) }
+            parser.Literal.WideInteger(text)
+        },
+    }
+    literal_filter(pos, kind, literal, bound_op, at, location)?
 }
 
 priv fn single_filter(pos: u64, field: catalog.Field, operand: parser.Literal, op: parser.Operator,
     location: i32, at: parser.Locations, mut params: Parameters) -> RowFilter fails { Diagnostic } {
     let kind = field.kind
-    if field.stored_oid == 21 && operand is .Parameter(_) {
-        let (_, value) = typed_operand(operand, mut params, 21, location, at.comparison)?
-        let .Some(text) = value else { return .Column(pos, 0, .Null, op) }
-        let n = std.num.parse_i64(text) ?? fail Diagnostic { code: "42883", position: at.comparison }
-        return literal_filter(pos, kind, .Integer(n), op, at, location)?
+    if operand is .Decimal(raw) && (field.stored_oid == 21 || (!custom_field(field) && (kind is .Int4 || kind is .Bigint))) {
+        return decimal_integer_filter(pos, kind, field.stored_oid == 21, raw, op, at, location)?
+    }
+    if field.stored_oid == 21 {
+        if operand is .Parameter(_) {
+            let (_, value) = typed_operand(operand, mut params, 21, location, at.comparison)?
+            let .Some(text) = value else { return .Column(pos, 0, .Null, op) }
+            let n = std.num.parse_i64(text) ?? fail Diagnostic { code: "42883", position: at.comparison }
+            if n < -32768 || n > 32767 { return outside_range(pos, kind, n < 0, op) }
+            return literal_filter(pos, kind, .Integer(n), op, at, location)?
+        }
+        if operand is .String(raw) {
+            let text = typed_text(705, raw, 21, params.time_zone, location, params.date_style, params.interval_style)?
+            let n = std.num.parse_i64(text) ?? fail Diagnostic { code: "22P02", position: location }
+            return .Column(pos, 0, .Int4(n.to_i32()), op)
+        }
+        if operand is .Integer(number) && (number < -32768 || number > 32767) {
+            return outside_range(pos, kind, number < 0, op)
+        }
     }
     if custom_field(field) && field.stored_oid != 21 {
         return typed_filter(pos, field, operand, op, location, at.comparison, mut params)?
@@ -174,62 +258,101 @@ priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool fails { Diagnos
         .All => true,
         .Never => false,
         .Column(pos, oid, target, op) => matches_bound(filter_cell(oid, values[pos])?, target, op),
-        .Any(pos, oid, items) => items.contains(filter_cell(oid, values[pos])?),
+        .Any(pos, oid, items, lookup, _) => {
+            let cell = filter_cell(oid, values[pos])?
+            if lookup is .Some(set) { set.contains(cell) } else { items.contains(cell) }
+        },
         .NullTest(pos, is_null) => (values[pos] is .Null) == is_null,
     }
 }
 
-priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant, access: RowAccess = .{}, command: str = "select")
+priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant, access: RowAccess = .{}, command: str = "select", forced_heap: bool = false)
     -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if filter is .Never { return [] }
+    let (rows, _) = read_records(mut e, tx, table, filter, path, order, access, command, .None, std.u64.MAX, false, false, forced_heap)?
+    rows
+}
+
+priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path,
+    order: SortKey, access: RowAccess, command: str, move candidates: Option<Candidates> = .None,
+    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false, forced_heap: bool = false)
+    -> (Vec<Record>, u64) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if filter is .Never { return ([],0) }
     if !table.view.is_empty() {
         if command != "select" { fail Diagnostic { code: "0A000" } }
-        return view_rows(mut e,tx,table,filter,access)?
+        return view_rows(mut e,tx,table,filter,access,limit,counting)?
     }
-    let group = match path {
-        .Heap => catalog.heap_group(table.name)?,
-        .Index(name) => {
-            let key = catalog.definition(table.name, name)?
-            let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
-            let idx = catalog.read_index(table, key, bytes)?
-            if filter is .Column(pos, _, target, op) && pos == idx.column {
-                let kind = table.columns[pos].kind
-                let group = catalog.index_group(table.name, name, kind, target)?
-                if op is .AtLeast {
-                    // NULL sorts last. Stop before the first NULL posting.
-                    group.upper = .Some(catalog.index_group(table.name, name, kind, .Null)?.lower)
-                }
-                group
-            } else if filter is .All && order is .Column(pos) && pos == idx.column {
-                catalog.postings(table.name, name, table.columns[pos].kind)?
-            } else { fail Diagnostic { code: "0A000" } }
-        },
-    }
-    // A unique lookup protects the mapping (even when absent) and the
-    // matching row. A heap-wide predicate would also cover unrelated keys.
-    let entries: Vec<types.Change> = if path is .Heap && filter is .Column(pos, _, target, .Equal) &&
-        table.columns[pos].primary && table.primary_tail.is_empty() {
-        if target is .Null { return [] }
-        let cell: keys.Value = if table.columns[pos].stored_oid == 1042 && target is .Text(raw) { .Text(unpad(raw)) } else { target.clone() }
-        let mapping = catalog.primary(table.name, table.columns[pos].kind, cell)?
-        let .Some(key) = e.get(tx, mapping)? else { return [] }
-        let value = e.get(tx, key)?
-        [types.Change { key, value }]
-    } else { e.scan(tx, group.lower, group.upper)? }
+    let input = if candidates is .Some(rows) { move rows }
+        else { row_candidates(mut e, tx, table, filter, path, order, forced_heap)? }
+    if reverse { input.entries.reverse() }
     let out: Vec<Record> = []
-    for entry in move entries {
+    let count = 0u64
+    for entry in move input.entries {
         check_time(e.deadline())?
-        let id = catalog.locator(entry.key)?
-        let data = match path {
-            .Heap => std.mem.replace(mut entry.value, .None),
-            .Index(_) => e.get(tx, catalog.heap(table.name, id)?)?,
-        }
+        let key = if input.kind is .Mapping { entry.value.clone() ?? fail catalog.Error.Corrupt } else { entry.key }
+        let id = catalog.locator(key)?
+        let data = if input.kind is .Heap { std.mem.replace(mut entry.value, .None) }
+            else { e.get(tx, catalog.heap(table.name, id)?)? }
         let .Some(bytes) = data else { fail catalog.Error.Corrupt }
         let values = catalog.decode_row(table, bytes)?
         if !accepts(filter, values)? || !permits_row(access, values, command)? { continue }
-        out.push(.{ id, values: move values })
+        count += 1
+        if !counting { out.push(.{ id, values: move values }) }
+        if count >= limit { break }
     }
-    out
+    (move out, count)
+}
+
+priv fn bound_operator(op: parser.Operator) -> Option<str> {
+    match op {
+        .Equal => .Some("="),
+        .Less => .Some("<"),
+        .AtMost => .Some("<="),
+        .Greater => .Some(">"),
+        .AtLeast => .Some(">="),
+        _ => .None,
+    }
+}
+
+priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter,
+    path: Path, order: SortKey, forced_heap: bool = false) -> Candidates fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if path is .Heap {
+        if !forced_heap {
+            let cache = SchemaCache {}
+            if filter is .Column(pos, _, value, op) && table.columns[pos].primary {
+                if value is .Null { return .{} }
+                if bound_operator(op) is .Some(symbol) {
+                    let terms = [BoundTerm { slot: pos, op: symbol, values: [value.clone()] }]
+                    return scan_candidates(mut e, tx, table, terms, mut cache)? ?? fail catalog.Error.Corrupt
+                }
+            }
+            if filter is .Any(pos, _, values, _, _) && table.columns[pos].primary {
+                let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
+                if scan_candidates(mut e, tx, table, terms, mut cache)? is .Some(rows) { return rows }
+            }
+        }
+        return heap_entries(mut e, tx, table)?
+    }
+    let .Index(name) = path else { fail Diagnostic { code: "0A000" } }
+    let key = catalog.definition(table.name, name)?
+    let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
+    let idx = catalog.read_index(table, key, bytes)?
+    if filter is .Column(pos, _, target, op) && pos == idx.column {
+        if target is .Null { return .{} }
+        let .Some(symbol) = bound_operator(op) else { fail Diagnostic { code: "0A000" } }
+        let terms = [BoundTerm { slot: pos, op: symbol, values: [target.clone()] }]
+        return bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
+    }
+    if filter is .Any(pos, _, values, _, _) && pos == idx.column {
+        if values.is_empty() { return .{} }
+        let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
+        if idx.unique && !idx.deferrable && idx.tail.is_empty() {
+            if point_rows(mut e, tx, table, name, [pos], terms)? is .Some(rows) { return rows }
+        }
+        return bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
+    }
+    if !(filter is .All && order is .Column(pos) && pos == idx.column) { fail Diagnostic { code: "0A000" } }
+    let group = catalog.postings(table.name, name, table.columns[idx.column].kind)?
+    .{ kind: .Posting, entries: e.scan(tx, group.lower, group.upper)? }
 }
 
 priv struct Tuple { key: Vec<u8>, index: u64 }
@@ -238,9 +361,12 @@ priv struct Tuple { key: Vec<u8>, index: u64 }
 // records and only the sort permutation, never a second set of row values.
 priv struct Fetch {
     until: u64 = 0, time_zone: str = "UTC",
-    // The complete stream of COPY FROM STDIN.
-    input: Option<Vec<u8>> = .None,
+    input: Option<CopyStream> = .None,
+    file_input: Option<Vec<u8>> = .None,
     defer_errors: bool = false, late_error: Option<Diagnostic> = .None,
+    lead_settings: Vec<SettingChange> = [],
+    row_settings: Vec<Vec<SettingChange>> = [],
+    tail_settings: Vec<SettingChange> = [],
     limit: u64 = 0,
     formats: Vec<u16> = [],
     // Preserve the Bind projection across write waits until the output is ready.
@@ -308,7 +434,7 @@ priv fn count_rows(mut fetch: Fetch, size: u64, path: Path, label: str) -> Outpu
 }
 
 priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess, targets: [parser.ResultTarget], predicate: Option<parser.Comparison>, excluded: bool,
-    order: Option<str>, descending: bool, page: parser.Page, count: bool, path: Path, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch) -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    order: Option<str>, descending: bool, page: parser.Page, count: bool, path: Path, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch, forced_heap: bool = false) -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let (projection, filter, sort) = analyze_select(table, targets, predicate, order, at, mut params)?
     let oid = if origins || filter is .TableOid(_) { object_id(mut e, tx, table.name)? } else { 0u32 }
     let scan: RowFilter = match filter {
@@ -327,14 +453,25 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         return take_rows(mut fetch, if count { count_fields(at.count_name) } else { fields })?
     }
     if excluded { scan = .Never }
-    let data = records(mut e, tx, table, scan, path, sort, access)?
-    if count { return count_rows(mut fetch, data.len(), path, at.count_name)? }
+    let primary_order = !forced_heap && scan is .All && path is .Heap && sort is .Column(slot) && table.columns[slot].primary &&
+        table.view.is_empty() && slice.limit != std.u64.MAX && at.update_lock.is_none()
+    let input: Option<Candidates> = if primary_order {
+        let group = catalog.primary_group(table.name)?
+        .Some(.{ kind: .Mapping, entries: e.scan(tx,group.lower,group.upper)? })
+    } else { .None }
+    let ordered = primary_order || (sort is .Column(slot) && ((scan is .All && path is .Index(_)) ||
+        (scan is .Column(pos,_,_,_) && pos == slot &&
+            (path is .Index(_) || (!forced_heap && table.columns[pos].primary)))))
+    let early = !count && at.update_lock.is_none() && (ordered || sort is .Constant) && slice.limit != std.u64.MAX
+    let stop = if early { slice.offset + slice.limit } else { std.u64.MAX }
+    let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending, forced_heap)?
+    if count { return count_rows(mut fetch, total, path, at.count_name)? }
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
     let columns: Vec<keys.Column> = []
     if sort is .WholeRow {
         for field in table.columns { columns.push(.{ kind: field.kind, desc: descending }) }
-    } else if sort is .Column(pos) && !(scan is .All && path is .Index(_)) {
+    } else if sort is .Column(pos) && !ordered {
         first = pos
         columns.push(.{ kind: table.columns[first].kind, desc: descending })
     }
@@ -354,7 +491,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         for tuple in tuples { fetch.order.push(tuple.index) }
     } else {
         // An ordered index traversal already has ascending NULLS LAST order.
-        if descending { fetch.data.reverse() }
+        if descending && !ordered { fetch.data.reverse() }
     }
     if at.update_lock is .Some(policy) { lock_candidates(mut e, tx, table, access, scan, policy, at, mut params, slice, mut fetch)? }
     apply_page(mut fetch, slice)
@@ -373,35 +510,50 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output needs { std.sy
     let end = if fetch.order.is_empty() { fetch.data.len() } else { fetch.order.len() }
     if !fields.is_empty() && fetch.next < end { check_output_formats(fetch.formats)? }
     let rows: Vec<Vec<Option<str>>> = []
-    while fetch.next < end && (fetch.limit == 0 || rows.len() < fetch.limit) {
+    let settings: Vec<SettingChange> = std.mem.replace(mut fetch.lead_settings, [])
+    let binary = fetch.formats.contains(1)
+    let typed: Vec<TypedRow> = []
+    let last: Vec<u64> = []
+    if binary && fetch.next < end {
+        let first = if fetch.order.is_empty() { fetch.next } else { fetch.order[fetch.next] }
+        last = Vec.filled(fetch.data[first].values.len(), 0u64)
+        for i in 0..fetch.sources.len() { last[fetch.sources[i]] = i }
+    }
+    let start = fetch.next
+    while fetch.next < end && (fetch.limit == 0 || fetch.next - start < fetch.limit) {
         check_time(fetch.until)?
         let i = if fetch.order.is_empty() { fetch.next } else { fetch.order[fetch.next] }
         if !fetch.sources.is_empty() && !fits_data_row(fetch, i)? {
-            fetch.prefix = .Some(.{ fields: fields.clone(), rows: move rows })
+            fetch.prefix = .Some(.{ fields: fields.clone(), rows: move rows, typed: move typed })
             fail Diagnostic { code: "54000" }
         }
         fetch.next += 1
+        if i < fetch.row_settings.len() {
+            let per_row = std.mem.replace(mut fetch.row_settings[i], [])
+            for ch in move per_row { settings.push(move ch) }
+        }
         let values = std.mem.replace(mut fetch.data[i].values, [])
+        if binary {
+            typed.push(typed_row(fetch, fields, move values, last)?)
+            continue
+        }
         let cells: Vec<Option<str>> = []
         for pos in fetch.sources {
             let oid = if cells.len() < fields.len() { fields[cells.len()].oid } else { 0u64 }
-            match values[pos] {
-                .Null => cells.push(.None),
-                .Int4(n) => cells.push(.Some("${n}")),
-                .Bigint(n) => cells.push(.Some("${n}")),
-                .Bytea(bytes) => cells.push(.Some(bytea_text(bytes))),
-                .Text(text) => cells.push(.Some(session_text(oid, text, fetch.time_zone)?)),
-                _ => fail catalog.Error.Corrupt,
-            }
+            cells.push(text_cell(oid, values[pos], fetch.time_zone)?)
         }
         rows.push(move cells)
     }
     if fetch.next == end {
+        let tail = std.mem.replace(mut fetch.tail_settings, [])
+        for ch in move tail { settings.push(move ch) }
         fetch.data = []
         fetch.order = []
+        fetch.row_settings = []
     }
-    let tag = "${fetch.command} ${rows.len()}"
-    .Rows { tag, fields: fields.clone(), rows, path: fetch.path.clone() }
+    let tag = "${fetch.command} ${fetch.next - start}"
+    if binary { return .TypedRows { tag, fields: fields.clone(), rows: move typed, path: fetch.path.clone(), settings: move settings } }
+    .Rows { tag, fields: fields.clone(), rows, path: fetch.path.clone(), settings: move settings }
 }
 
 priv fn object_ids(mut e: transactions.Engine, tx: u64, refs: [parser.ObjectRef], describe: bool, formats: [u16]) -> Output

@@ -1172,9 +1172,9 @@ the complete WAL before replay, repair or collection. A failed decision
 read after publication leaves the outcome unknown and fresh reads blocked
 until the leader confirms publication.
 The CLI journal scopes its ZCJ2 key by database, principal and request ID.
-Each record starts with ZCR2 and four reserved zero bytes, followed by the
-key and numeric target ID. This keeps all target IDs distinct from the type
-tags used by WAL and checkpoint files.
+Each record starts with ZCR3 and four reserved zero bytes, followed by the
+key, numeric target ID, request binding and 32-byte stat witness. This keeps
+all target IDs distinct from the type tags used by WAL and checkpoint files.
 
 Stores and journals from the tenant-based pre-release must remain separate.
 Opening an old or mixed store fails. There is no in-place upgrade. Keep the

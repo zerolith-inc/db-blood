@@ -5,24 +5,26 @@ on the release server, before and after a SIGKILL. A second schedule streams
 rows into permanent tables on both servers. It compares every observation,
 including the exported bytes after recovery.
 """
-from contextlib import closing
-from io import StringIO
 import os
-from pathlib import Path
 import runpy
 import socket
-from struct import pack
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
+from io import StringIO
+from pathlib import Path
+from struct import pack
 
 import psycopg
 from psycopg import pq
 
+from harness import local
+from harness.sql import check, local_dsn
+
 HERE = Path(__file__).resolve().parent
 reference = runpy.run_path(str(HERE / "postgres/transfer.py"))
-local = runpy.run_path(str(HERE / "local_process.py"))
 METHODS = ["test_abandoned", "test_binary", "test_binary_copydone", "test_csv", "test_keys", "test_pool",
            "test_savepoint"]
 COLUMNS = "k,n,f,b,j,a,t,at"
@@ -33,11 +35,6 @@ TEXT = ('1\t1.005\t0.1\t\\\\x00ff\t{"b": [1, null], "a": "\\\\u65e5"}\t[0:1]={3,
 CSV = ('k;t;b\n3;"semi;colon ""quoted""\r\nsecond line";\n4;"";"\\x00"\n5;" padded ";\\xff\n').encode()
 SIGNATURE = b"PGCOPY\n\xff\r\n\x00" + pack("!II", 0, 0)
 BINARY = SIGNATURE + pack("!hiiiiiii", 3, 4, 6, -1, 0, 4, 2, 0) + pack("!h", -1)
-
-
-def check(stage, expected, actual):
-    if expected != actual:
-        raise AssertionError((stage, expected, actual))
 
 
 def methods(dsn):
@@ -209,10 +206,10 @@ def main(executable=None):
     started = time.monotonic()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        with local["postgres_reference"](root, port):
-            dsn = local["client"]["local_dsn"](local["HOST"], port)
+        local.configure(root)
+        port = local.free_port()
+        with local.postgres_reference(root, port):
+            dsn = local_dsn(local.HOST, port)
             count = methods(dsn)
             with psycopg.connect(dsn, autocommit=True) as conn:
                 first = load(conn, dsn)
@@ -223,9 +220,9 @@ def main(executable=None):
         if executable is None:
             return
         for stage in ("before", "after"):
-            port = local["free_port"]()
-            dsn = local["client"]["local_dsn"](local["HOST"], port)
-            with local["running"](executable, root / "db", port) as (proc, conn):
+            port = local.free_port()
+            dsn = local_dsn(local.HOST, port)
+            with local.running(executable, root / "db", port) as (proc, conn):
                 check("method count", count, methods(dsn))
                 actual = load(conn, dsn) if stage == "before" else recovered(conn, first)
                 expected = first if stage == "before" else second

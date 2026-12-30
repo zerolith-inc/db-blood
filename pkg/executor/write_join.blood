@@ -4,19 +4,18 @@ namespace executor
 // tuple is modified at most once, even if several source rows match.
 priv struct WriteJoin {
     data: CatalogData, columns: Vec<CatalogColumn>, rows: Vec<Vec<Option<str>>>,
-    predicate: Scalar, assignment: Option<Scalar>,
+    index: JoinCandidates, predicate: Scalar, assignment: Option<Scalar>,
     returning: Vec<u64> = [], fields: Vec<Field> = [],
 }
 
 priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value, table: catalog.Table,
     describe: bool, mut params: Parameters) -> WriteJoin needs { commit.Events, std.sys.Fs, std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let sources = write_sources(mut e, s, node)?
-    let data = query_data(mut e, s, node, sources, describe)?
+    let data = query_data(mut e, s, node, sources, describe, mut params)?
     let name = if (try { node.get("relation")?.get("alias")? }) is .Ok(range) {
         attribute(range,"aliasname") ?? fail Diagnostic { code: "0A000" }
     } else { local_name(table.name) }
     try {
-        catalog_parameters(node, mut params, mut data)?
         let ranges = node.get("fromClause") ?? node.get("usingClause")?
         if ranges.len() != 1 { fail NotFound {} }
         let aliases: Set<str> = Set.new()
@@ -27,7 +26,7 @@ priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value,
             columns.push(.{ alias: name.clone(), field: .{ name: field.name.clone(),
                 oid: field_oid(field) } })
         }
-        for col in move source.columns { columns.push(move col) }
+        for col in source.columns { columns.push(col.clone()) }
         let predicate = scalar("", 16, .Some("t"))
         if (try node.get("whereClause")) is .Ok(expr) {
             predicate = catalog_truth(catalog_expr(data, columns, expr)?)?
@@ -36,12 +35,22 @@ priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value,
         if (try node.get("targetList")) is .Ok(list) {
             let target = list.at(0)?.get("ResTarget")?
             let index = column(table, attribute(target, "name")?, parser.value_location(target))?
-            let value = catalog_expr(data, columns, target.get("val")?)?
-            let oid = columns[index].field.oid
-            if !assignable(value.field.oid, oid) { fail Diagnostic { code: "42804", position: value.position } }
-            assignment = .Some(if value.field.oid == 705 { catalog_coerce(move value, oid, data.time_zone)? } else { value })
+            if (try target.get("val")?.get("SetToDefault")) is .Err(_) {
+                let value = catalog_expr(data, columns, target.get("val")?)?
+                let oid = columns[index].field.oid
+                if !assignable(value.field.oid, oid) { fail Diagnostic { code: "42804", position: value.position } }
+                assignment = .Some(if value.field.oid == 705 { catalog_coerce(move value, oid, data.time_zone)? } else { value })
+            }
         }
-        WriteJoin { data: move data, columns, rows: move source.rows, predicate, assignment }
+        let split = table.columns.len()
+        let index = write_candidates(predicate, split, columns.len())
+        if !describe {
+            for i in 0..source.rows.len() {
+                check_time(e.deadline())?
+                add_candidate(mut index, i, source.rows[i], columns[split..], true)?
+            }
+        }
+        WriteJoin { index, data: move data, columns, rows: move source.rows, predicate, assignment }
     } catch {
         NotFound {} => fail Diagnostic { code: "0A000" },
         Diagnostic { code: "42P01", position, .. } => fail write_diagnostic(table,name,node,.{ code: "42P01", position })?,
@@ -49,18 +58,34 @@ priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value,
     }
 }
 
-priv fn join_match(source: WriteJoin, target: [keys.Value], field: catalog.Field)
-    -> Option<(u64, keys.Value)> fails { Diagnostic } {
+priv fn join_match(source: WriteJoin, target: [keys.Value], field: catalog.Field, until: u64, original: [keys.Value] = [], locator: u64 = 0, slot: u64 = 0)
+    -> Option<(u64, keys.Value)> needs { std.sys.Clock } fails { Diagnostic } {
     let row = scalar_row(target)
+    let prior = scalar_row(original)
     try {
-        for i in 0..source.rows.len() {
+        // A lock wait can invalidate an original joined pair. Recheck
+        // those pairs only, even when the successor has a new join key.
+        let matches = if original.is_empty() { candidates_for(source.index, row, source.columns, false)? }
+            else { candidates_for(source.index, prior, source.columns, false)? }
+        for i in matches {
+            check_time(until)?
             let other = source.rows[i]
+            if !original.is_empty() {
+                prior.truncate(original.len())
+                for cell in other { prior.push(cell.clone()) }
+                if catalog_eval(source.data, source.columns, prior, source.predicate)? != .Some("t") { continue }
+            }
             row.truncate(target.len())
             for cell in other { row.push(cell.clone()) }
-            if catalog_eval(source.data, source.columns, row, source.predicate)? != .Some("t") { continue }
+            let eval_data = source.data.clone()
+            eval_data.runtime.locator = locator
+            eval_data.runtime.column = slot + 1
+            if uses_wall_clock(source.predicate) { eval_data.runtime.wall_ns = std.sys.Clock.wall().ns }
+            if catalog_eval(eval_data, source.columns, row, source.predicate)? != .Some("t") { continue }
             let .Some(expr) = source.assignment else { return .Some((i, .Null)) }
-            let value = catalog_eval(source.data, source.columns, row, expr)?
-            return .Some((i, assign_cell(field, expr.field.oid, value, source.data.time_zone, 0)?))
+            if uses_wall_clock(expr) { eval_data.runtime.wall_ns = std.sys.Clock.wall().ns }
+            let value = catalog_eval(eval_data, source.columns, row, expr)?
+            return .Some((i, assign_cell(field, expr.field.oid, value, eval_data.time_zone, 0, eval_data.date_style, eval_data.interval_style)?))
         }
         .None
     } catch {

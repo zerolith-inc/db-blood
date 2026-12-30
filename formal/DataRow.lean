@@ -58,11 +58,11 @@ theorem frameFits (body : Nat) (accepted : body < 1073741823) :
     body + 4 ≤ 2147483647 := by omega
 
 -- INSERT INTO t VALUES('<n ASCII bytes>') RETURNING v,v,... (1664 v's).
--- ZCR1 doubles text bytes. The branch edit has heap and counter entries.
+-- ZCR2 frames variable fields by length. The branch edit has heap and counter entries.
 example : let n := 1310720
           let query := n + 3362 + 5
-          let wal := (60 + 8 + 8) + 33 + (8 + 6 + 8) + (8 + 14 + 15 + 2 * n)
-          query ≤ 1073741822 ∧ wal = 2621608 ∧ wal ≤ 1073741824 ∧ n ≤ 2147483647 ∧
+          let wal := (60 + 8 + 8) + 33 + (8 + 6 + 8) + (8 + 14 + 18 + n)
+          query ≤ 1073741822 ∧ wal = 1310891 ∧ wal ≤ 1073741824 ∧ n ≤ 2147483647 ∧
           1664 * (4 + n) > 1073741823 ∧ 6 + 1664 * (4 + n) > 2147483647 := by decide
 
 end ReturningSize

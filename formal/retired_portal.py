@@ -1,20 +1,20 @@
 """Check extended recovery after retirement of a Zerolith connection target."""
-from contextlib import closing
 import os
-from pathlib import Path
 import runpy
 import signal
 import socket
-from struct import unpack
 import sys
 import tempfile
+from contextlib import closing
+from pathlib import Path
+from struct import unpack
 
 import psycopg
 
+from harness import wire
+
 workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
 local, cli, check = (workspace[key] for key in ("local", "cli", "check"))
-frames = local["frames"]
-wire = frames["wire"]
 
 
 def retired(reader):
@@ -41,10 +41,10 @@ def exercise(port, target, drained):
     else:
         db = name
 
-    sync = wire["message"](b"S")
-    select = wire["parse"]("", "SELECT * FROM t")
-    bind, execute = wire["bind"]("", ""), wire["execute"]("")
-    rollback = wire["parse"]("", "ROLLBACK") + bind + execute
+    sync = wire.message(b"S")
+    select = wire.parse("", "SELECT * FROM t")
+    bind, execute = wire.bind("", ""), wire.execute("")
+    rollback = wire.parse("", "ROLLBACK") + bind + execute
     with closing(psycopg.connect(workspace["dsn"](port, db), autocommit=True)) as conn:
         local["query"](conn, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
         with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
@@ -53,28 +53,28 @@ def exercise(port, target, drained):
             def exchange(request, *expected):
                 sock.sendall(request + sync)
                 for frame in expected:
-                    check(frames["receive"](reader), frame)
+                    check(wire.receive(reader), frame)
 
-            exchange(select + bind, wire["PARSED"], wire["BOUND"], (b"Z", b"T"))
+            exchange(select + bind, wire.PARSED, wire.BOUND, (b"Z", b"T"))
             if drained:
-                exchange(execute, wire["row"](b"7"), wire["complete"]("SELECT 1"), (b"Z", b"T"))
+                exchange(execute, wire.row(b"7"), wire.complete("SELECT 1"), (b"Z", b"T"))
             cli(kind, "drop", name)
             replacement = cli(kind, "create", name, "--from", "main")
             check(replacement["id"] > created["id"], True)
 
             # Retry in E. No row, completion, metadata or queued recovery may
             # escape before Sync, even when the portal is already drained.
-            probes = [execute, execute, wire["describe"](b"P", ""), bind]
+            probes = [execute, execute, wire.describe(b"P", ""), bind]
             if target != "live":
-                probes.append(wire["describe"](b"S", ""))
+                probes.append(wire.describe(b"S", ""))
             for probe in probes:
                 sock.sendall(probe + rollback + sync)
                 retired(reader)
-                check(frames["receive"](reader), (b"Z", b"E"))
-            exchange(rollback, wire["PARSED"], wire["BOUND"], wire["complete"]("ROLLBACK"), (b"Z", b"I"))
+                check(wire.receive(reader), (b"Z", b"E"))
+            exchange(rollback, wire.PARSED, wire.BOUND, wire.complete("ROLLBACK"), (b"Z", b"I"))
             sock.sendall(select + bind + execute + sync)
             retired(reader)
-            check(frames["receive"](reader), (b"Z", b"I"))
+            check(wire.receive(reader), (b"Z", b"I"))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,6 @@ pub shareable extern service ArchiveWorker {
     fn report(fd: i32, field: i32, value: i32) = "zdb_s3_report"
     fn health(fd: i32, field: i32) -> i32 = "zdb_s3_health"
     fn writable(fd: i32) -> i32 = "zdb_s3_writable"
-    fn cancel() = "zdb_s3_cancel"
     fn isolate() -> i32 = "zdb_s3_isolate_worker"
 }
 
@@ -30,18 +29,18 @@ pub fn writer_health(fd: i32) -> (bool, Option<commit.SpaceLimit>)
 // A missing selector alone cannot distinguish a fresh prefix from a missing
 // bucket. Claim the initial empty WAL with If-None-Match and verify readback.
 // Only the archive worker may publish a selector after replay.
-pub fn bootstrap_archive(database: [u8; 16]) needs { Objects }
+pub fn bootstrap_archive(database: [u8; 16]) needs { objectstore.Objects }
     fails { std.sys.IoError, commit.Error } {
     let prefix = empty_prefix(database)?
     let wal = "$prefix/v2-${std.enc.hex_str(std.crypto.sha256([]))}"
-    if !Objects.publish(wal, [], "")? { fail commit.Error.Unavailable }
-    let (bytes, _) = Objects.selector(wal)?
+    if !objectstore.Objects.publish(wal, [], "")? { fail commit.Error.Unavailable }
+    let (bytes, _) = objectstore.Objects.versioned(wal)?
     if !bytes.is_empty() { fail commit.Error.Unavailable }
 }
 
-priv fn empty_prefix(database: [u8; 16]) -> str needs { Objects } fails { std.sys.IoError, commit.Error } {
+priv fn empty_prefix(database: [u8; 16]) -> str needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     let prefix = "database-v2/${std.enc.hex_str(database)}"
-    let (keys, next) = Objects.list("$prefix/", "", 1)?
+    let (keys, next) = objectstore.Objects.list("$prefix/", "", 1)?
     if !keys.is_empty() || !next.is_empty() { fail commit.Error.Unavailable }
     prefix
 }
@@ -59,21 +58,21 @@ priv fn cluster_claim(database: [u8; 16], cluster: [u8; 16]) -> (str, Vec<u8>) f
 
 // The identity is fresh, so reading it back proves this PUT succeeded even
 // if its reply was lost. A concurrent claimant leaves different bytes.
-pub fn claim_cluster(database: [u8; 16], cluster: [u8; 16]) needs { Objects }
+pub fn claim_cluster(database: [u8; 16], cluster: [u8; 16]) needs { objectstore.Objects }
     fails { std.sys.IoError, commit.Error } {
     let (key, data) = cluster_claim(database, cluster)?
     let _ = empty_prefix(database)?
-    let _ = try { Objects.publish(key, data, "")? } catch { std.sys.IoError { .. } => false }
-    if Objects.get(key)? != data { fail commit.Error.Unavailable }
+    let _ = try { objectstore.Objects.publish(key, data, "")? } catch { std.sys.IoError { .. } => false }
+    if objectstore.Objects.get(key)? != data { fail commit.Error.Unavailable }
 }
 
-pub fn check_cluster(database: [u8; 16], cluster: [u8; 16]) needs { Objects }
+pub fn check_cluster(database: [u8; 16], cluster: [u8; 16]) needs { objectstore.Objects }
     fails { std.sys.IoError, commit.Error } {
     let (key, data) = cluster_claim(database, cluster)?
-    if Objects.get(key)? != data { fail commit.Error.Unavailable }
+    if objectstore.Objects.get(key)? != data { fail commit.Error.Unavailable }
 }
 
-pub layer ResidentArchive(directory: std.sync.Atomic<i32>): commit.Events needs { ArchiveWorker, Objects, std.sys.Stdio } {
+pub layer ResidentArchive(directory: std.sync.Atomic<i32>): commit.Events needs { ArchiveWorker, objectstore.Objects, std.sys.Stdio } {
     fn preflight_member(fd: i32, database: [u8; 16]) fails { std.sys.IoError, commit.Error } {
         if ArchiveWorker.writable(fd) == 0 { fail commit.Error.Invalid }
         let _ = empty_prefix(database)?
@@ -117,143 +116,3 @@ pub layer ResidentArchive(directory: std.sync.Atomic<i32>): commit.Events needs 
         .Some((blocks, files, unit))
     }
 }
-
-pub shareable extern service Curl {
-    priv fn get(url: std.ffi.CStr, limit: u64, mut size: u64, mut status: i32,
-        mut tag: [u8], mut tag_size: u64) -> Option<std.ffi.MutPtr<u8>> = "zdb_s3_get"
-    priv fn list(url: std.ffi.CStr, bucket: std.ffi.CStr, prefix: std.ffi.CStr,
-        token: std.ffi.CStr, max_keys: u64, mut size: u64) -> Option<std.ffi.MutPtr<u8>> = "zdb_s3_list"
-    priv fn put(url: std.ffi.CStr, data: [u8], condition: std.ffi.CStr) -> i32 = "zdb_s3_put"
-    priv fn take(move response: std.ffi.MutPtr<u8>, mut out: [u8]) = "zdb_s3_take"
-}
-
-// Anonymous path-style requests for a local S3-compatible endpoint. Accept
-// only the simple archive key alphabet, without URL escapes or dot segments.
-priv fn valid_path(path: str, nested: bool) -> bool {
-    if path.is_empty() { return false }
-    for b in std.bytes.of_str(path) {
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
-            b == '-' || b == '_' || (nested && b == '/') { continue }
-        return false
-    }
-    true
-}
-
-priv fn endpoint(port: u64, bucket: str, key: str, limit: u64) -> str fails { std.sys.IoError } {
-    if port == 0 || port > 65535 || limit == 0 || limit > std.sys.MAX_FILE_LEN ||
-        !valid_path(bucket, false) || !key.starts_with("database-v2/") || !valid_path(key, true) {
-        fail std.sys.IoError { kind: .Invalid, path: key.clone() }
-    }
-    "http://127.0.0.1:$port/$bucket/$key"
-}
-
-priv fn fetch(path: str, limit: u64, selector: bool) -> (Vec<u8>, str)
-    needs { Curl } fails { std.sys.IoError } {
-    let invalid = std.sys.IoError { kind: .Invalid, path: path.clone() }
-    provide { std.mem.Arena } {
-        let url = std.ffi.CStr.from_str(path) ?? fail invalid
-        let size = 0u64
-        let status = 0i32
-        let tag: Vec<u8> = []
-        if selector { tag.resize_u8(256, 0) }
-        let n = 0u64
-        match Curl.get(url, limit, mut size, mut status, mut tag, mut n) {
-            .Some(response) => {
-                let bytes: Vec<u8> = []
-                bytes.resize_u8(size, 0)
-                Curl.take(move response, mut bytes)
-                let .Ok(validator) = try std.text.from_utf8_slice(tag[0..n]) else { fail invalid }
-                if selector && !valid_tag(validator) { fail invalid }
-                (bytes, validator)
-            },
-            .None if status == 404 => fail std.sys.IoError { kind: .NotFound, path: path.clone() },
-            .None => fail invalid,
-        }
-    }
-}
-
-// A single strong, quoted ETag. Exclude lists, wildcards and controls
-// before serializing the validator into a request header.
-priv fn valid_tag(tag: str) -> bool {
-    let bytes = std.bytes.of_str(tag)
-    let n = bytes.len()
-    if n < 3 || n > 256 || bytes[0] != '"' || bytes[n - 1] != '"' { return false }
-    for b in bytes[1..n - 1] {
-        if b < '!' || b > '~' || b == '"' { return false }
-    }
-    true
-}
-
-priv fn put(path: str, limit: u64, data: [u8], tag: str) -> bool needs { Curl } fails { std.sys.IoError } {
-    let invalid = std.sys.IoError { kind: .Invalid, path: path.clone() }
-    if data.len() > limit || (!tag.is_empty() && !valid_tag(tag)) { fail invalid }
-    let header = if tag.is_empty() { "If-None-Match: *" } else { "If-Match: $tag" }
-    provide { std.mem.Arena } {
-        let url = std.ffi.CStr.from_str(path) ?? fail invalid
-        let condition = std.ffi.CStr.from_str(header) ?? fail invalid
-        match Curl.put(url, data, condition) {
-            200 => true,
-            412 => false,
-            _ => fail invalid,
-        }
-    }
-}
-
-pub layer LoopbackS3(port: u64, bucket: str, limit: u64): Objects needs { Curl } {
-    fn local() -> bool { false }
-    fn location(key: str) -> str fails { std.sys.IoError } {
-        endpoint(port, bucket, key, limit)?
-    }
-
-    fn list(prefix: str, token: str, max_keys: u64) -> (Vec<str>, str) fails { std.sys.IoError } {
-        let invalid = std.sys.IoError { kind: .Invalid, path: prefix.clone() }
-        let _ = endpoint(port, bucket, prefix, limit)?
-        let .Ok(id) = try prefix.strip_prefix("database-v2/") else { fail invalid }
-        let raw = std.bytes.of_str(id)
-        if raw.len() != 33 || raw[32] != '/' || token.len() > 4096 ||
-            max_keys == 0 || max_keys > 64 { fail invalid }
-        for b in raw[..32] {
-            if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { fail invalid }
-        }
-        provide { std.mem.Arena } {
-            let path = "http://127.0.0.1:$port/$bucket?list-type=2&max-keys=$max_keys&prefix=$prefix"
-            let url = std.ffi.CStr.from_str(path) ?? fail invalid
-            let name = std.ffi.CStr.from_str(bucket) ?? fail invalid
-            let base = std.ffi.CStr.from_str(prefix) ?? fail invalid
-            let cursor = std.ffi.CStr.from_str(token) ?? fail invalid
-            let size = 0u64
-            let .Some(response) = Curl.list(url, name, base, cursor, max_keys, mut size) else { fail invalid }
-            let bytes: Vec<u8> = []
-            bytes.resize_u8(size, 0)
-            Curl.take(move response, mut bytes)
-            let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail invalid }
-            let fields = text.split("\0")
-            let last = fields.len() - 1
-            let next = fields[last].clone()
-            fields.truncate(last)
-            (fields, next)
-        }
-    }
-
-    fn get(key: str) -> Vec<u8> fails { std.sys.IoError } {
-        let (data, _) = fetch(endpoint(port, bucket, key, limit)?, limit, false)?
-        data
-    }
-
-    fn create(key: str, data: [u8]) -> bool fails { std.sys.IoError } {
-        // A 412 can mean an interrupted upload already completed. Both
-        // outcomes require the host to GET and verify the entire object.
-        let _ = put(endpoint(port, bucket, key, limit)?, limit, data, "")?
-        true
-    }
-
-    fn selector(key: str) -> (Vec<u8>, str) fails { std.sys.IoError } {
-        fetch(endpoint(port, bucket, key, limit)?, limit, true)?
-    }
-
-    fn publish(key: str, data: [u8], tag: str) -> bool fails { std.sys.IoError } {
-        put(endpoint(port, bucket, key, limit)?, limit, data, tag)?
-    }
-}
-
-pub fn valid_bucket(bucket: str) -> bool { valid_path(bucket, false) }

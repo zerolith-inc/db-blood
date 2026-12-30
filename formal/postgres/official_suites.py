@@ -21,6 +21,8 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+from harness.local import command, configure, free_port
+from harness.reference import endpoint
 import official_manifest as man_mod  # noqa: E402
 
 CAPPED_PREFIX = ("bash", "-c", 'ulimit -v 2097152 && exec "$@"', "zerolith-capped")
@@ -42,26 +44,26 @@ def stop_zerolith(proc):
     return None
 
 
-def reserve_port(local_mod):
+def reserve_port():
     with PORT_LOCK:
-        return local_mod["free_port"]()
+        return free_port()
 
 
 @contextmanager
-def start_zerolith(local_mod, executable, data_dir, creds_dir):
+def start_zerolith(executable, data_dir, creds_dir):
     data_dir = Path(data_dir)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "ZEROLITH_"))}
     env["ZEROLITH_ADMIN_FILE"] = str(Path(creds_dir) / "operator")
     proc = None
     err_path = data_dir.with_suffix(".stderr.log")
     for attempt in range(2):
-        port = reserve_port(local_mod)
+        port = reserve_port()
         dsn = (
             f"host=127.0.0.1 port={port} user=postgres dbname=main "
             f"passfile={Path(creds_dir) / 'pgpass'} sslmode=disable gssencmode=disable "
             "client_encoding=UTF8 connect_timeout=3"
         )
-        cmd = [*CAPPED_PREFIX, *local_mod["command"](str(executable), str(data_dir), port)]
+        cmd = [*CAPPED_PREFIX, *command(str(executable), str(data_dir), port)]
         with err_path.open("wb") as err_out:
             proc = subprocess.Popen(
                 cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_out
@@ -271,44 +273,26 @@ def finalize_direct_suite(entry, timed_out, raw_bytes, rc, exp_files, timeout_se
     return {**entry, **verdict}
 
 
+def resolve_commit(ref):
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+        cwd=man_mod.ROOT, stdout=subprocess.PIPE, text=True,
+    )
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    return result.stdout.strip()
+
+
 def load_base_floor(base_ref):
     explicit = bool(base_ref and base_ref != "0" * 40)
-    ref = base_ref if explicit else None
-    if ref is None:
-        has_origin_main = (
-            subprocess.run(
-                ["git", "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
-                cwd=man_mod.ROOT,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            == 0
-        )
-        if not has_origin_main:
-            return None
-        ref = "origin/main"
-        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=man_mod.ROOT, text=True).strip()
-        ref_sha = subprocess.check_output(["git", "rev-parse", f"{ref}^{{commit}}"], cwd=man_mod.ROOT, text=True).strip()
-        if ref_sha == head_sha and (
-            subprocess.run(
-                ["git", "rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"],
-                cwd=man_mod.ROOT,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            == 0
-        ):
-            ref = "HEAD~1"
-    elif (
-        subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-            cwd=man_mod.ROOT,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        != 0
-    ):
-        raise RuntimeError(f"cannot resolve --base-ref commit {ref!r}")
+    ref = resolve_commit(base_ref if explicit else "origin/main")
+    if not ref:
+        if explicit:
+            raise RuntimeError(f"cannot resolve --base-ref commit {base_ref!r}")
+        return None
+    if not explicit and ref == resolve_commit("HEAD"):
+        ref = resolve_commit("HEAD~1") or ref
 
     rel_floor = man_mod.FLOOR_PATH.relative_to(man_mod.ROOT)
     exists = subprocess.run(
@@ -366,8 +350,6 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
     isolation_bin = tbin_dir / "isolation/isolationtester"
     regress_groups = man_mod.parse_schedule_groups(regress_dir / "parallel_schedule")
 
-    compat = runpy.run_path(str(HERE / "compat.py"))
-    local = runpy.run_path(str(HERE.parent / "local_process.py"))
     os.environ.pop("PGREQUIREAUTH", None)
 
     workers = max(1, min(workers or min(8, os.cpu_count() or 4), 16))
@@ -421,7 +403,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                     PGTZ="America/Los_Angeles",
                     PGOPTIONS="-c intervalstyle=postgres_verbose",
                 )
-                with compat["endpoint"](tmp_root / "pg_strict") as strict_dsn:
+                with endpoint(tmp_root / "pg_strict") as strict_dsn:
                     strict_host = psycopg.conninfo.conninfo_to_dict(strict_dsn)["host"]
                     with psycopg.connect(strict_dsn, autocommit=True) as admin:
                         admin.execute("CREATE DATABASE regression TEMPLATE template0")
@@ -441,7 +423,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                             kind, target_cfg, [e["name"] for e in entries], tmp_root / "strict"
                         )
 
-                with compat["endpoint"](tmp_root / "pg_regress") as reg_admin_dsn:
+                with endpoint(tmp_root / "pg_regress") as reg_admin_dsn:
                     reg_host = psycopg.conninfo.conninfo_to_dict(reg_admin_dsn)["host"]
                     with psycopg.connect(reg_admin_dsn, autocommit=True) as admin:
                         admin.execute("CREATE DATABASE regression TEMPLATE template0")
@@ -466,7 +448,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                 iso_cluster_count = min(workers, 4, max(1, len(isolation_entries)))
                 with ExitStack() as stack:
                     cluster_dsns = [
-                        stack.enter_context(compat["endpoint"](tmp_root / f"pg_iso_{idx}"))
+                        stack.enter_context(endpoint(tmp_root / f"pg_iso_{idx}"))
                         for idx in range(iso_cluster_count)
                     ]
 
@@ -506,13 +488,13 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
             else:
                 creds_dir = tmp_root / "creds"
                 creds_dir.mkdir()
-                local["configure"](creds_dir)
+                configure(creds_dir)
                 for key in list(os.environ):
                     if key.startswith(("PG", "ZEROLITH_")):
                         del os.environ[key]
 
                 for kind, entries in (("regress", regress_entries), ("isolation", isolation_entries)):
-                    with start_zerolith(local, resolved_exe, tmp_root / f"strict_{kind}_db", creds_dir) as (
+                    with start_zerolith(resolved_exe, tmp_root / f"strict_{kind}_db", creds_dir) as (
                         s_proc,
                         s_port,
                         _,
@@ -541,7 +523,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                         reg_stack.close()
                         gen += 1
                         proc, _, dsn = reg_stack.enter_context(
-                            start_zerolith(local, resolved_exe, reg_root / f"db_{gen}", creds_dir)
+                            start_zerolith(resolved_exe, reg_root / f"db_{gen}", creds_dir)
                         )
                         if reseed:
                             subprocess.run(
@@ -616,7 +598,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                     shard_dir.mkdir(parents=True, exist_ok=True)
                     for idx, entry in enumerate(entries, 1):
                         name = entry["name"]
-                        with start_zerolith(local, resolved_exe, shard_dir / f"db_{idx}", creds_dir) as (
+                        with start_zerolith(resolved_exe, shard_dir / f"db_{idx}", creds_dir) as (
                             iso_proc,
                             _,
                             iso_dsn,

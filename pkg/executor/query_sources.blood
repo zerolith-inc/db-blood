@@ -20,8 +20,24 @@ priv fn query_sources(node: std.json.Value, mut sources: Vec<HeapSource>, ctes: 
         }
         let names = ctes.clone()
         if (try node.get("withClause")) is .Ok(clause) {
+            let recursive = (try clause.get("recursive")) is .Ok(flag) && flag.as_bool() == .Some(true)
             let list = clause.get("ctes")?
-            for i in 0..list.len() { names.push(attribute(list.at(i)?.get("CommonTableExpr")?, "ctename")?) }
+            if recursive {
+                for i in 0..list.len() { names.push(attribute(list.at(i)?.get("CommonTableExpr")?, "ctename")?) }
+                query_sources(clause, mut sources, names)?
+            } else {
+                for i in 0..list.len() {
+                    let cte = list.at(i)?.get("CommonTableExpr")?
+                    query_sources(cte.get("ctequery")?, mut sources, names)?
+                    names.push(attribute(cte, "ctename")?)
+                }
+            }
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if key == "withClause" { continue }
+                query_sources(node.get(key)?, mut sources, names)?
+            }
+            return
         }
         for i in 0..keys.len() { query_sources(node.get(keys.get(i))?, mut sources, names)? }
     }
@@ -53,14 +69,15 @@ priv fn read_sources(mut e: transactions.Engine, s: Session, query: std.json.Val
     .Some(move sources)
 }
 
-priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, describe: bool)
-    -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+priv struct OpenHeap { table: catalog.Table, access: RowAccess }
+
+priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mut cache: SchemaCache)
+    -> (OpenHeap,CatalogRows) fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let name = source.name
     if source.temporary { e.use_temporary(s.tx,true)? }
-    let table = read_schema(mut e, s.tx, name, catalog.table_key(name)?, source.position)?
+    let table = cached_schema(mut e, s.tx, name, catalog.table_key(name)?, source.position, mut cache)?
     let access = row_access(mut e, s, table, "select", false, source.unqualified, source.position)?
     let oid = if s.origins { object_id(mut e, s.tx, name)? } else { 0u32 }
-    let zone = session_zone(s)
     let output = CatalogRows {}
     for i in 0..table.columns.len() {
         let field = table.columns[i]
@@ -72,12 +89,29 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, de
         // shared by two independent ranges is ambiguous before evaluation.
         output.columns[0].missing = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"]
     }
-    if !describe {
-        for record in records(mut e, s.tx, table, .All, .Heap, .Constant, access)? {
-            let row = scalar_row(record.values)
-            for i in 0..row.len() { if row[i] is .Some(text) { row[i] = .Some(session_text(table.columns[i].stored_oid.to_u64(), text, zone)?) } }
-            output.rows.push(move row)
-        }
+    if source.temporary { e.use_temporary(s.tx,false)? }
+    (.{ table, access },move output)
+}
+
+priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, opened: OpenHeap,
+    data: CatalogData, query: std.json.Value, mut cache: SchemaCache, move output: CatalogRows, forced_heap: bool = false)
+    -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if source.temporary { e.use_temporary(s.tx,true)? }
+    let table = opened.table
+    let zone = data.time_zone
+    let terms = if forced_heap { [] } else { query_terms(data, query, table, source.position, output.columns) ?? [] }
+    let candidates: Option<Candidates> = if terms.is_empty() { .None } else { scan_candidates(mut e, s.tx, table, terms, mut cache)? }
+    let (stop, reverse) = if candidates.is_some() { ordered_prefix(query,table,terms) ?? (std.u64.MAX,false) }
+        else { (std.u64.MAX,false) }
+    let (rows, _) = read_records(mut e, s.tx, table, .All, .Heap, .Constant, opened.access, "select", move candidates, std.num.min(stop, 100001), false, reverse, forced_heap)?
+    if rows.len() > 100000 {
+        if source.temporary { e.use_temporary(s.tx,false)? }
+        fail Diagnostic { code: "54000" }
+    }
+    for record in move rows {
+        let row = scalar_row(record.values)
+        for i in 0..row.len() { if row[i] is .Some(text) { row[i] = .Some(session_text(table.columns[i].stored_oid.to_u64(), text, zone)?) } }
+        output.rows.push(move row)
     }
     if source.temporary { e.use_temporary(s.tx,false)? }
     output

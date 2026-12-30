@@ -1,10 +1,8 @@
 """Compare complete Simple Query replies on fresh PostgreSQL and Blood stores."""
-from pathlib import Path
-import runpy
 import sys
 
-probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
-observe = runpy.run_path(str(Path(__file__).with_name("queries.py")))["observe"]
+from harness.probe import run
+from harness.sql import observe
 
 QUERIES = [
     "SELECT current_user, session_user, current_schema(), current_schemas(true), current_schemas(false)",
@@ -60,27 +58,44 @@ QUERIES = [
     "SELECT * FROM ephemeral",
     "SELECT datcollate,datctype FROM pg_database WHERE datname=current_database()",
 ]
-EXPECTED = []
+
+
+def window_aggregates(conn):
+    """Exercise a single partition across the former million-member work boundary."""
+    conn.execute("CREATE TABLE window_rows(k integer)")
+    conn.execute("INSERT INTO window_rows VALUES " + ",".join(f"({i})" for i in range(1000)))
+    for size in (1000, 1001):
+        if size == 1001:
+            conn.execute("INSERT INTO window_rows VALUES (NULL)")
+        for aggregate, expected_value in (("count(*)", size), ("count(k)", 1000), ("sum(k)", 499500)):
+            sql = f"SELECT {aggregate} OVER () AS n FROM window_rows"
+            observed = observe(conn.pgconn, sql)
+            expected = dict(tag=f"SELECT {size}", fields=[["n", 20, -1]], rows=[[str(expected_value)]] * size)
+            if observed["state"] != "IDLE" or observed["results"] != [expected]:
+                raise AssertionError((sql, size, str(observed)[:250]))
+    sql = """SELECT k, count(*) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING),
+                    count(k) OVER (PARTITION BY k % 2),
+                    count(*) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW),
+                    sum(k) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING),
+                    sum(k) OVER (PARTITION BY k % 2),
+                    sum(k) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+             FROM window_rows WHERE k < 3 ORDER BY k"""
+    if conn.execute(sql).fetchall() != [(0, 1, 2, 0, 0, 2, 3), (1, 2, 1, 1, 1, 1, 2), (2, 3, 2, 2, 3, 2, 1)]:
+        raise AssertionError("changing window frame, partition or exclusion")
 
 
 def exercise(conn):
-    reference = not EXPECTED
-    failures = []
-    for i, sql in enumerate(QUERIES):
+    window_aggregates(conn)
+    results = []
+    for sql in QUERIES:
         result = observe(conn.pgconn, sql)
-        if reference:
-            error = result["results"][0].get("error")
-            if error != ("42P01" if sql == "SELECT * FROM items" else None):
-                raise AssertionError(result)
-            EXPECTED.append(result)
-        elif EXPECTED[i] != result:
-            failures.append((i, EXPECTED[i], result))
-    print(f"{len(QUERIES)-len(failures)}/{len(QUERIES)} matched")
-    if failures:
-        for failure in failures:
-            print(failure)
-        raise AssertionError(len(failures))
+        error = result["results"][0].get("error")
+        if error != ("42P01" if sql == "SELECT * FROM items" else None):
+            raise AssertionError(result)
+        results.append(result)
+    return results
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, lambda _: None)
+    run(sys.argv[1], exercise)
+    print(f"{len(QUERIES)}/{len(QUERIES)} matched")

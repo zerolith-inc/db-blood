@@ -24,10 +24,9 @@ pub linear struct Database {
     priv next_reader: u64,
     priv dispatches: Vec<Dispatch> = [],
     priv observed: u64,
+    priv deadlines: Deadlines,
     priv instance: u64,
     priv live_generation: u64 = 0,
-    priv main_cut: u64 = 0,
-    priv main_rows: std.BTreeMap<Vec<u8>, (u64, Vec<u8>)> = std.BTreeMap.new(),
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
@@ -38,143 +37,17 @@ pub fn Database.close(move db: Database) needs { std.sys.Fs } {
 pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, configured: Option<commit.DataRoot> = .None)
     -> Database needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
     let catalog = initial()
-    let journal = commit.Journal.open_checked(dir, mode, database, configured) { blocks =>
-        if !blocks.is_empty() { catalog = decode_blocks(blocks, true)? }
+    let journal = commit.Journal.open_checked(dir, mode, database, configured) { block =>
+        admit_block(mut catalog, block.index, block.count, block.data, true)?
     }?
     errdefer commit.Journal.close(move journal)
-    let observed = replay_tail(mut catalog, journal.tail()?)?
+    let observed = catalog.times[catalog.version]
+    journal.replay_tail { data => apply_tail_entry(mut catalog, mut observed, data)? }?
     restored(database, .Local(move journal), move catalog, observed)
 }
 
-priv fn rebuild_main_cache(mut db: Database) {
-    let rows: std.BTreeMap<Vec<u8>, (u64, Vec<u8>)> = std.BTreeMap.new()
-    let target = if db.catalog.live.is_empty() { 0u64 } else { db.catalog.live[0].cut }
-    let chain: Vec<u64> = []
-    let at = target
-    while at != 0 {
-        let i = node_index(db.catalog, at)
-        chain.push(i)
-        at = db.catalog.nodes[i].prior
-    }
-    let k = chain.len()
-    while k > 0 {
-        k -= 1
-        let idx = chain[k]
-        let branch = db.catalog.nodes[idx].branch
-        for change in db.catalog.nodes[idx].changes {
-            if change.value is .Some(val) {
-                rows.insert(change.key.clone(), (branch, val.clone()))
-            } else {
-                let _ = rows.remove(change.key)
-            }
-        }
-    }
-    db.main_cut = target
-    db.main_rows = move rows
-}
-
-priv fn advance_main_cache(mut db: Database) {
-    let target = if db.catalog.live.is_empty() { 0u64 } else { db.catalog.live[0].cut }
-    if target == db.main_cut { return }
-    let i = node_index(db.catalog, target)
-    if i < db.catalog.nodes.len() && db.catalog.nodes[i].id == target && db.catalog.nodes[i].prior == db.main_cut {
-        let branch = db.catalog.nodes[i].branch
-        for change in db.catalog.nodes[i].changes {
-            if change.value is .Some(val) {
-                db.main_rows.insert(change.key.clone(), (branch, val.clone()))
-            } else {
-                let _ = db.main_rows.remove(change.key)
-            }
-        }
-        db.main_cut = target
-        return
-    }
-    rebuild_main_cache(mut db)
-}
-
-priv fn cached_visible(db: Database, cut: u64, key: Vec<u8>) -> Option<(u64, Vec<u8>)> {
-    let c = db.catalog
-    let at = cut
-    while at != 0 {
-        if at == db.main_cut { return db.main_rows.get_cloned(key) }
-        let i = node_index(c, at)
-        let j = lower_bound(c.nodes[i].changes, key)
-        if j < c.nodes[i].changes.len() && c.nodes[i].changes[j].key == key {
-            let .Some(value) = c.nodes[i].changes[j].value else { return .None }
-            return .Some((c.nodes[i].branch, value.clone()))
-        }
-        at = c.nodes[i].prior
-    }
-    .None
-}
-
-priv fn cached_get(db: Database, cut: u64, key: Vec<u8>) -> Option<Vec<u8>> {
-    let .Some((_, value)) = cached_visible(db, cut, key) else { return .None }
-    .Some(value)
-}
-
-priv fn cached_merged(db: Database, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>, edits: [types.Change])
-    -> Vec<types.Change> {
-    let hi: std.Bound<Vec<u8>> = match upper {
-        .Some(key) => .Excluded(key.clone()),
-        .None => .Unbounded,
-    }
-    if cut == db.main_cut && edits.is_empty() {
-        let direct: Vec<types.Change> = []
-        db.main_rows.for_each_range(.Included(lower.clone()), hi) { key, entry =>
-            let (_, val) = entry
-            direct.push(.{ key: key.clone(), value: .Some(val.clone()) })
-        }
-        return direct
-    }
-    let c = db.catalog
-    let latest: std.BTreeMap<Vec<u8>, Option<Vec<u8>>> = std.BTreeMap.new()
-    let at = cut
-    let hit_main = false
-    while at != 0 {
-        if at == db.main_cut {
-            hit_main = true
-            break
-        }
-        let i = node_index(c, at)
-        let start = lower_bound(c.nodes[i].changes, lower)
-        let end = match upper {
-            .Some(key) => lower_bound(c.nodes[i].changes, key),
-            .None => c.nodes[i].changes.len(),
-        }
-        for j in start..end {
-            if !latest.contains(c.nodes[i].changes[j].key) {
-                latest.insert(c.nodes[i].changes[j].key.clone(), c.nodes[i].changes[j].value.clone())
-            }
-        }
-        at = c.nodes[i].prior
-    }
-    if hit_main {
-        db.main_rows.for_each_range(.Included(lower.clone()), hi) { key, entry =>
-            let (_, val) = entry
-            if !latest.contains(key) {
-                latest.insert(key.clone(), .Some(val.clone()))
-            }
-        }
-    }
-    for edit in edits {
-        if edit.key.cmp(lower) is .Less { continue }
-        if upper is .Some(end_key) {
-            if !(edit.key.cmp(end_key) is .Less) { continue }
-        }
-        latest.insert(edit.key.clone(), edit.value.clone())
-    }
-    let rows: Vec<types.Change> = []
-    latest.for_each { key, value =>
-        if value.is_some() { rows.push(.{ key: key.clone(), value: value.clone() }) }
-    }
-    rows
-}
-
 priv fn restored(database: types.DatabaseId, move journal: Journal, move catalog: Catalog, observed: u64) -> Database {
-    let db = Database { database, observed, instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
-    rebuild_main_cache(mut db)
-    db
+    Database { database, observed, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
 }
 
 // A clock or execution time frame advances the WAL without advancing the database.
@@ -190,19 +63,21 @@ priv fn replay(blocks: Vec<Vec<u8>>, tail: Vec<Vec<u8>>) -> (Catalog, u64) fails
     (move catalog, observed)
 }
 
+priv fn apply_tail_entry(mut catalog: Catalog, mut observed: u64, data: Vec<u8>) fails { Error } {
+    if std.bytes.starts_with(data, "ZBT1") || std.bytes.starts_with(data, "ZBH1") {
+        observed = replay_clock(catalog, observed, data)?
+        return
+    }
+    if std.bytes.starts_with(data, "ZBX1") { replay_elapsed(mut catalog, data)?; return }
+    let (version, time, edit) = decode_edit(data)?
+    if time < observed { fail Error.Corrupt }
+    observed = time
+    try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
+}
+
 priv fn replay_tail(mut catalog: Catalog, tail: Vec<Vec<u8>>) -> u64 fails { Error } {
     let observed = catalog.times[catalog.version]
-    for data in tail {
-        if std.bytes.starts_with(data, "ZBT1") || std.bytes.starts_with(data, "ZBH1") {
-            observed = replay_clock(catalog, observed, data)?
-            continue
-        }
-        if std.bytes.starts_with(data, "ZBX1") { replay_elapsed(mut catalog, data)?; continue }
-        let (version, time, edit) = decode_edit(data)?
-        if time < observed { fail Error.Corrupt }
-        observed = time
-        try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
-    }
+    for data in tail { apply_tail_entry(mut catalog, mut observed, data)? }
     observed
 }
 
@@ -236,9 +111,7 @@ priv fn fresh(mut db: Database) needs { std.sys.Fs, commit.Events } fails { Erro
 
 pub fn Database.heads(db: Database) -> Vec<Root> fails { Error } {
     untimed(db)?
-    let live = db.catalog.live.clone()
-    live.retain { root => root.expires_at.is_none() }
-    live
+    db.catalog.live.filter { root => root.expires_at.is_none() }
 }
 
 pub fn Database.pins(db: Database) -> Vec<Root> fails { Error } {
@@ -308,11 +181,11 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
     if command is .Checkpoint {
         let next = checkpoint(db.catalog, now)?
         let blocks = encode_blocks(next)?
-        if !admit_rotation(db.journal, blocks, deadline_wal(next, now)) { fail Error.Capacity }
+        if !admit_rotation(db.journal, blocks, deadline_wal(db.deadlines)) { fail Error.Capacity }
         db.ready = false
         db.journal.rotate(blocks)?
+        db.deadlines = deadlines(next, now)
         db.catalog = move next
-        rebuild_main_cache(mut db)
         db.observed = now
     } else {
         let edit = prepare(db.catalog, now, command, actor)?
@@ -336,11 +209,11 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
         .Some(.Created { expires_at: .Some(_), .. }) | .Some(.Changed(.Some(_))) => 1u64,
         _ => 0u64,
     }
-    if !admit_append(db.journal, data.len(), deadline_wal(db.catalog, now, extra)) { fail Error.Capacity }
+    if !admit_append(db.journal, data.len(), deadline_wal(db.deadlines, extra)) { fail Error.Capacity }
     db.ready = false
     db.journal.append(data)?
     publish_validated(mut db.catalog, version, now, edit)?
-    advance_main_cache(mut db)
+    track_edit(mut db.deadlines, db.catalog, now, edit)
     db.observed = now
     db.ready = true
 }
@@ -407,34 +280,35 @@ priv fn register(mut db: Database, cut: u64) -> u64 fails { Error } {
     let id = db.next_reader
     if id == std.u64.MAX { fail .Unavailable }
     db.next_reader += 1
-    db.catalog.readers.push(.{ id, name: [], cut })
+    add_reader(mut db.catalog, id, cut)
     id
 }
 
 pub fn Database.finish(mut db: Database, reader: u64) fails { Error } {
     // Aborting a reader must release its in-memory pin even after a journal failure.
-    let _ = find_root(db.catalog.readers, reader)?
-    db.catalog.readers.retain { root => root.id != reader }
+    let i = db.catalog.index.readers.remove(reader) ?? fail Error.Invalid
+    let .Ok(_) = try db.catalog.readers.swap_remove(i) else { fail Error.Invalid }
+    if i < db.catalog.readers.len() { db.catalog.index.readers.insert(db.catalog.readers[i].id, i) }
     db.dispatches.retain { active => active.reader != reader }
 }
 
 pub fn Database.cut(db: Database, reader: u64) -> u64 fails { Error } {
     ready(db)?
-    db.catalog.readers[find_root(db.catalog.readers, reader)?].cut
+    db.catalog.readers[root_slot(db.catalog.index.readers, reader)?].cut
 }
 
 pub fn Database.get(db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    cached_get(db, db.cut(reader)?, key)
+    get(db.catalog, db.cut(reader)?, key)
 }
 
 pub fn Database.scan(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
     -> Vec<types.Change> fails { Error } {
-    cached_merged(db, db.cut(reader)?, lower, upper, [])
+    scan(db.catalog, db.cut(reader)?, lower, upper)
 }
 
 pub fn Database.scan_with(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     edits: [types.Change]) -> Vec<types.Change> fails { Error } {
-    cached_merged(db, db.cut(reader)?, lower, upper, edits)
+    merged(db.catalog, db.cut(reader)?, lower, upper, edits)
 }
 
 pub fn Database.diff(db: Database, left: u64, right: u64) -> Diff fails { Error } {
@@ -468,21 +342,19 @@ pub fn Database.changed_admitted(db: Database, access: Access, reader: u64, lowe
 priv fn changed_since(db: Database, head: u64, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     excluded: std.BTreeSet<u64>) -> bool fails { Error } {
     let base = db.cut(reader)?
-    let at = head
-    while at > base {
-        let i = node_index(db.catalog, at)
-        at = db.catalog.nodes[i].prior
-        if excluded.contains(db.catalog.nodes[i].id) { continue }
-        let j = lower_bound(db.catalog.nodes[i].changes, lower)
-        if j < db.catalog.nodes[i].changes.len() {
-            match upper {
-                .None => return true,
-                .Some(key) => if db.catalog.nodes[i].changes[j].key.cmp(key) is .Less { return true },
-            }
+    let c = db.catalog
+    let result = visit_range(c, head, base, lower, upper) { _, history, end =>
+        let i = end
+        while i > 0 {
+            i -= 1
+            let hit = history[i]
+            let version = row_version(c.nodes[hit.node], hit.row)
+            if version <= base { break }
+            if !excluded.contains(version) { return true }
         }
+        false
     }
-    if at != base { fail .Invalid }
-    false
+    match result { .Complete => false, .Unrelated => fail .Invalid, .Stopped => true }
 }
 
 pub fn Database.head(db: Database, branch: u64) -> u64 fails { Error } {
@@ -490,22 +362,22 @@ pub fn Database.head(db: Database, branch: u64) -> u64 fails { Error } {
 }
 
 pub fn Database.latest(db: Database, branch: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    cached_get(db, db.head(branch)?, key)
+    get(db.catalog, db.head(branch)?, key)
 }
 
 
 pub fn Database.read_live(mut db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>>
     needs { std.sys.Fs, commit.Events } fails { Error } {
     let cut = db.current(access)?
-    cached_get(db, cut, key)
+    get(db.catalog, cut, key)
 }
 
 pub fn Database.read_admitted(db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    cached_get(db, db.admitted_cut(access)?, key)
+    get(db.catalog, db.admitted_cut(access)?, key)
 }
 
 // Referential checks run under the key lock, after any blocking writer.
 pub fn Database.scan_admitted_with(db: Database, access: Access, lower: Vec<u8>, upper: Option<Vec<u8>>,
     edits: [types.Change]) -> Vec<types.Change> fails { Error } {
-    cached_merged(db, db.admitted_cut(access)?, lower, upper, edits)
+    merged(db.catalog, db.admitted_cut(access)?, lower, upper, edits)
 }

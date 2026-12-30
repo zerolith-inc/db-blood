@@ -1,78 +1,52 @@
 """Frozen PostgreSQL 18.7 observations for the DML used by the psql workflow."""
-from pathlib import Path
 import os
-import runpy
 import socket
-import sys
-import tempfile
+from functools import partial
 
 from psycopg import pq
 
-ext = runpy.run_path(str(Path(__file__).with_name("extended_process.py")))
-local = ext["local"]
-client = local["client"]
-check = ext["check"]
+from harness import wire
+from harness.dml import connect, count, expect, reject_change, run
+from harness.extended import check, execute
+
 FIELDS = [["v", 25, -1], ["k", 20, -1]]
 
 
-def count(value):
-    return dict(tag="SELECT 1", fields=[["count", 20, -1]], rows=[[str(value)]])
-
-
-def reject_change(stage, changed, expected):
-    try:
-        check(stage, changed, expected)
-    except AssertionError:
-        return
-    raise AssertionError(("missed mutation", stage))
-
-
 def delete_portal(conn, simple):
-    wire = ext["wire"]
     simple("CREATE TABLE victim(k bigint PRIMARY KEY)", {"tag": "CREATE TABLE"})
     simple("INSERT INTO victim VALUES (1)", {"tag": "INSERT 0 1"})
     oid = conn.exec_(b"SELECT k FROM victim").ftable(0)
     if not oid:
         raise AssertionError("missing victim origin")
-    fields = wire["description"](wire["column"]("k", 20, 8, table=oid, number=1))
-    describe = wire["describe"](b"P", "p")
-    execute = wire["execute"]("p")
+    fields = wire.description(wire.column("k", 20, 8, table=oid, number=1))
+    describe = wire.describe(b"P", "p")
+    execute = wire.execute("p")
     simple("BEGIN", {"tag": "BEGIN"}, "INTRANS")
     with socket.socket(fileno=os.dup(conn.socket)) as sock, sock.makefile("rb") as reader:
         sock.settimeout(5)
 
         def sync(request, *expected):
-            sock.sendall(request + wire["message"](b"S"))
+            sock.sendall(request + wire.message(b"S"))
             for frame in (*expected, (b"Z", b"T")):
-                check(request, ext["frames"]["receive"](reader), frame)
+                check(request, wire.receive(reader), frame)
 
         sql = "DELETE FROM victim WHERE k=1 RETURNING *"
-        sync(wire["parse"]("q", sql) + wire["bind"]("p", "q") + describe,
-             wire["PARSED"], wire["BOUND"], fields)
+        sync(wire.parse("q", sql) + wire.bind("p", "q") + describe,
+             wire.PARSED, wire.BOUND, fields)
         simple("ALTER TABLE victim ADD COLUMN a text", {"tag": "ALTER TABLE"}, "INTRANS")
-        sync(describe + execute, fields, wire["row"](b"1"), wire["complete"]("DELETE 1"))
-        sync(execute, wire["complete"]("DELETE 0"))
+        sync(describe + execute, fields, wire.row(b"1"), wire.complete("DELETE 1"))
+        sync(execute, wire.complete("DELETE 0"))
     simple("COMMIT", {"tag": "COMMIT"})
     simple("SELECT count(*) FROM victim", count(0))
-
-
-def connect(dsn):
-    conn = pq.PGconn.connect(dsn.encode())
-    check("connected", conn.status, pq.ConnStatus.OK)
-    check("psql target", (conn.host, conn.user, conn.db), (b"127.0.0.1", b"postgres", b"main"))
-    check("SCRAM required", os.environ.get("PGREQUIREAUTH"), "scram-sha-256")
-    check("password authentication", conn.used_password, True)
-    return conn
 
 
 def exercise(dsn):
     conn = connect(dsn)
     try:
-        def simple(sql, result, state="IDLE"):
-            check(sql, client["observe"](conn, sql), dict(sql=sql, results=[result], state=state))
+        simple = partial(expect, conn)
 
         def bound(sql, args, result, state="IDLE"):
-            return ext["execute"](conn, sql, result, state, values=args)
+            return execute(conn, sql, result, state, values=args)
 
         simple("CREATE TABLE edited(k bigint PRIMARY KEY, v text NOT NULL)", {"tag": "CREATE TABLE"})
         simple("CREATE INDEX edited_value ON edited(v)", {"tag": "CREATE INDEX"})
@@ -112,25 +86,6 @@ def exercise(dsn):
     finally:
         conn.finish()
     print("Simple and extended UPDATE, filtered DELETE RETURNING and count(*) matched.")
-
-
-def run(workload):
-    for name in list(os.environ):
-        if name.startswith("PG"):
-            del os.environ[name]
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        if len(sys.argv) == 1:
-            server = local["postgres_reference"](root, port)
-        else:
-            executable, = sys.argv[1:]
-            data = root / "data"
-            data.mkdir(mode=0o700)
-            server = local["running"](executable, data, port)
-        with server:
-            workload(client["local_dsn"](local["HOST"], port))
 
 
 if __name__ == "__main__":

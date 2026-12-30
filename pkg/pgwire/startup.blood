@@ -159,48 +159,50 @@ pub fn Handshake.cancellation(h: Handshake) -> Option<Cancellation> {
     .None
 }
 
+pub fn Cancellation.backend(request: Cancellation) -> u64 { request.pid.to_u64() }
+
 pub fn Handshake.matches(h: Handshake, request: Cancellation) -> bool {
     if h.stage is .Ready(backend) { return backend == request }
     false
 }
 
-priv fn authentication(mut out: Vec<u8>, code: u32, data: str) fails { Error } {
-    let at = begin_frame(mut out, 'R')
+priv fn authentication(mut out: std.bytes.Bytes, code: u32, data: str) fails { Error } {
+    let at = pgcodec.begin_frame(mut out, 'R')
     out.push_u32_be(code)
     out.push_str(data)
-    end_frame(mut out, at)?
+    pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
 }
 
 // PostgreSQL emits a truncation notice for each setting, but reports only
 // the last name. The identifier limit applies before pg_clean_ascii escaping.
-priv fn application_value(mut out: Vec<u8>, name: str) -> str fails { Error } {
+priv fn application_value(mut out: std.bytes.Bytes, name: str) -> str fails { Error } {
     let value = executor.application_identifier(name)
     if value.len() < name.len() {
-        let notice = begin_frame(mut out, 'N')
-        out.push_str("SNOTICE\0VNOTICE\0C42622\0Midentifier \"$name\" will be truncated to \"$value\"\0\0")
-        end_frame(mut out, notice)?
+        pgcodec.diagnostic(mut out, 'N', .{ severity: "NOTICE", code: "42622",
+            message: "identifier \"$name\" will be truncated to \"$value\"" }) ?? fail Error.InvalidReply
     }
     value
 }
 
 priv fn clean_application_name(value: str) -> Vec<u8> {
     let clean: Vec<u8> = []
-    for b in std.bytes.of_str(value) {
+    let bytes: [u8] = value
+    for b in bytes {
         if b >= 32 && b <= 126 { clean.push(b) }
         else { clean.push_str("\\x${std.enc.hex_str([b])}") }
     }
     clean
 }
 
-priv fn application_status(mut out: Vec<u8>, value: [u8]) fails { Error } {
-    let at = begin_frame(mut out, 'S')
+priv fn application_status(mut out: std.bytes.Bytes, value: [u8]) fails { Error } {
+    let at = pgcodec.begin_frame(mut out, 'S')
     out.push_str("application_name\0")
     out.push_bytes(value)
-    out.push(0)
-    end_frame(mut out, at)?
+    out.push_byte(0)
+    pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
 }
 
-priv fn Handshake.welcome(mut h: Handshake, mut out: Vec<u8>, backend: Cancellation) fails { Error } {
+priv fn Handshake.welcome(mut h: Handshake, mut out: std.bytes.Bytes, backend: Cancellation) fails { Error } {
     authentication(mut out, 0, "")?
     let value = ""
     for name in h.application_names { value = application_value(mut out, name)? }
@@ -214,40 +216,34 @@ priv fn Handshake.welcome(mut h: Handshake, mut out: Vec<u8>, backend: Cancellat
     for field in ["server_version\018.7", "server_encoding\0UTF8", "client_encoding\0UTF8",
                   "DateStyle\0${h.reported_date}", "IntervalStyle\0${h.reported_interval}", "TimeZone\0${h.reported_zone}", "integer_datetimes\0on",
                   "standard_conforming_strings\0on", "session_authorization\0${h.role}"] {
-        let at = begin_frame(mut out, 'S')
+        let at = pgcodec.begin_frame(mut out, 'S')
         out.push_str(field)
-        out.push(0)
-        end_frame(mut out, at)?
+        out.push_byte(0)
+        pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
     }
-    let at = begin_frame(mut out, 'K')
+    let at = pgcodec.begin_frame(mut out, 'K')
     out.push_u32_be(backend.pid)
     out.push_u32_be(backend.key)
-    end_frame(mut out, at)?
+    pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
     out.push_bytes(['Z',0,0,0,5,'I'])
 }
 
 pub fn fatal(code: str, message: str) -> Vec<u8> fails { Error } {
-    let out: Vec<u8> = []
-    let at = begin_frame(mut out, 'E')
-    out.push_str("SFATAL\0VFATAL\0C")
-    cstring(mut out, code)?
-    out.push('M')
-    cstring(mut out, message)?
-    out.push(0)
-    end_frame(mut out, at)?
-    out
+    let out = std.bytes.Bytes.with_capacity(128)
+    pgcodec.diagnostic(mut out, 'E', .{ severity: "FATAL", code: code.clone(), message: message.clone() }) ?? fail Error.InvalidReply
+    out.into_vec()
 }
 
 pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, names: [str] = ["main"],
     prefixes: [str] = [], scoped: bool = false, role: Option<str> = .None)
     -> Option<(Vec<u8>, u64)> needs { std.sys.Random } fails { AdmissionError, Error, std.os.Errno, executor.Diagnostic } {
-    let out: Vec<u8> = []
+    let out = std.bytes.Bytes.with_capacity(128)
     if h.stage is .Startup {
         let .Some(pair) = startup(input, names, prefixes, scoped, h.policy == .Require && !h.encrypted)? else { return .None }
         let (request, size) = pair
         if request is .Cancel(target, key) {
             h.stage = .Cancel(.{ pid: target, key })
-            return .Some((out, size))
+            return .Some((out.into_vec(), size))
         }
         if request is .Negotiate(method) {
             if method == 80877103 {
@@ -269,11 +265,11 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, n
         let .Open { user, database, version, options, raw, direct } = request else { fail AdmissionError.Protocol }
         let settings = startup_settings(raw, move direct)?
         if version > PROTOCOL_3_0 || !options.is_empty() {
-            let at = begin_frame(mut out, 'v')
+            let at = pgcodec.begin_frame(mut out, 'v')
             out.push_u32_be(PROTOCOL_3_0)
             out.push_u32_be(options.len().to_u32())
-            for name in options { cstring(mut out, name)? }
-            end_frame(mut out, at)?
+            for name in options { pgcodec.cstring(mut out, name) ?? fail Error.InvalidReply }
+            pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
         }
         authentication(mut out, 10, "SCRAM-SHA-256\0\0")?
         h.credential = credential_id(user)
@@ -283,7 +279,7 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, n
             else { h.defaults.insert(name.clone(), value.clone()) }
         }
         h.stage = .Initial
-        return .Some((out, size))
+        return .Some((out.into_vec(), size))
     }
     if h.credential.is_some() {
         let .Some(name) = role else { fail AdmissionError.Denied }
@@ -314,5 +310,5 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, n
         h.application_names = []
         h.stage = .Ready(backend)
     }
-    .Some((out, size))
+    .Some((out.into_vec(), size))
 }

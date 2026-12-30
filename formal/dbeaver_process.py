@@ -7,23 +7,23 @@ row edits use the same driver. This does not run the DBeaver GUI.
 
 Without an executable, only calibrate the verifier on two PostgreSQL servers.
 """
-from contextlib import ExitStack
-from copy import deepcopy
 import json
-import os
-from pathlib import Path
 import re
-import runpy
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
+from copy import deepcopy
+from pathlib import Path
 
 import psycopg
 
+from harness import local
+from harness.reference import clear_pg_env
+
 HERE = Path(__file__).resolve().parent
-local = runpy.run_path(str(HERE / "local_process.py"))
 SCHEMA = [
     "CREATE TABLE parent(id integer PRIMARY KEY, label text NOT NULL)",
     "CREATE TABLE child(id integer PRIMARY KEY, pid integer NOT NULL REFERENCES parent(id), note text DEFAULT 'draft')",
@@ -45,7 +45,7 @@ GENERATED = 12000
 
 
 def connect(port, database):
-    return psycopg.connect(host=local["HOST"], port=port, user="postgres", dbname=database,
+    return psycopg.connect(host=local.HOST, port=port, user="postgres", dbname=database,
                            sslmode="disable", autocommit=True, connect_timeout=5)
 
 
@@ -305,23 +305,21 @@ def reference_server(stack, root, name):
     path = root / name
     path.mkdir()
     shutil.copy(root / "operator", path / "operator")
-    port = local["free_port"]()
-    stack.enter_context(local["postgres_reference"](path, port))
+    port = local.free_port()
+    stack.enter_context(local.postgres_reference(path, port))
     return port
 
 
 def main(executable=None):
-    for key in list(os.environ):
-        if key.startswith("PG"):
-            del os.environ[key]
+    clear_pg_env()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, ExitStack() as stack:
         root = Path(tmp)
-        local["configure"](root)
+        local.configure(root)
         calibrate(reference_server(stack, root, "first"), reference_server(stack, root, "peer"))
         if executable:
             reference = reference_server(stack, root, "reference")
-            port = local["free_port"]()
-            with local["running"](executable, root / "db", port):
+            port = local.free_port()
+            with local.running(executable, root / "db", port):
                 compare("dbeaver", reference, port)
 
 

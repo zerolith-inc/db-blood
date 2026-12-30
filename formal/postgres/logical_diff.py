@@ -4,16 +4,15 @@ Each side starts at a copy of the same committed database. Verify normalized
 changes only. The caller must check endpoint identities, cuts and pagination
 before passing a complete candidate to verify(). Never execute candidate SQL.
 """
+import json
 from collections import Counter
 from contextlib import ExitStack
-import json
-import os
 from pathlib import Path
-import runpy
-import tempfile
 
 import psycopg
-from psycopg.sql import Identifier, SQL
+from psycopg.sql import SQL, Identifier
+
+from harness.reference import reference_dsn
 
 
 def fixtures():
@@ -330,13 +329,5 @@ def replay(dsn):
 
 
 if __name__ == "__main__":
-    for key in list(os.environ):
-        if key.startswith("PG"):
-            del os.environ[key]
-    if socket := os.environ.get("ZDB_REFERENCE_SOCKET"):
-        replay(psycopg.conninfo.make_conninfo(host=socket, port=5432, user="postgres",
-                                              dbname="postgres", connect_timeout=3))
-    else:
-        endpoint = runpy.run_path(str(Path(__file__).with_name("compat.py")))["endpoint"]
-        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, endpoint(Path(tmp) / "ref") as dsn:
-            replay(dsn)
+    with reference_dsn() as dsn:
+        replay(dsn)

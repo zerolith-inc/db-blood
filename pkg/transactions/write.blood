@@ -63,7 +63,7 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy, m
         let _ = live_branch(mut e, i)?
         e.active[i].locked = .Some(key.clone())
         let view = e.active[i].temp
-        return .Locked(temporary_value(view, key, view.edits.len()))
+        return .Locked(temporary_value(view, key, view.edits.entries.len()))
     }
     match acquire_row(mut e, i, key, mode, policy)? {
         .Waiting => return .Waiting,
@@ -76,12 +76,12 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy, m
         fail .Serialization
     }
     e.active[i].locked = .Some(key.clone())
-    if last_edit(e.active[i], key, e.active[i].edits.len()) is .Some(pos) {
-        return .Locked(e.active[i].edits[pos].value.clone())
+    if last_edit(e.active[i].edits, key, e.active[i].edits.entries.len()) is .Some(pos) {
+        return .Locked(e.active[i].edits.entries[pos].value.clone())
     }
     // The observation outlives a lock released by ROLLBACK TO.
     if e.active[i].level is .Serializable {
-        serial_read(mut e, i, .{ lower: key.clone(), upper: successor(key) })?
+        serial_point_read(mut e, i, key.clone())?
     }
     .Locked(e.db.read_admitted(access, key)?)
 }
@@ -92,16 +92,17 @@ pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error,
     let mode = e.active[i].locked_mode
     if key != change.key || !(mode is .Update || mode is .NoKeyUpdate) { fail Error.Invalid }
     if e.active[i].temp.selected {
-        push_temp_edit(mut e.active[i].temp, change.clone())
+    push_edit(mut e.active[i].temp.edits, change.clone())
         e.active[i].locked = .None
         return
     }
-    for r in e.active[i].ranges {
-        if r.key == key { fail Error.Invalid }
+    if e.active[i].counters.lookup(change.key) is .Some(pos) &&
+        (e.active[i].ranges[pos].kind is .Locator || change.value.is_some()) {
+        fail Error.Invalid
     }
     if e.active[i].level is .Serializable { check_serial_write(mut e, i, change.key)? }
     e.manager.written(id, e.active[i].branch, change.key, current_scope(e.active[i]), mode)
-    push_edit(mut e.active[i], change.clone())
+    push_edit(mut e.active[i].edits, change.clone())
     e.active[i].locked = .None
 }
 
@@ -109,6 +110,7 @@ pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error,
 // blocked by DDL must bind to the schema that survives the wait.
 pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode, policy: locks.Policy = .Wait, defer_check: bool = false) -> bool
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    observe_counters(mut e)?
     let i = relation_index(e, id, key, mode)?
     // An immutable schema neither waits for nor blocks concurrent DDL.
     if e.active[i].access.reader().is_some() { return true }
@@ -161,6 +163,7 @@ priv fn acquire_relation(mut e: Engine, i: u64, key: Vec<u8>, mode: locks.Mode, 
 // an earlier statement leaves the acquisition log at the same mark.
 pub fn Engine.start_relation_probe(mut e: Engine, id: u64, now: u64, key: Vec<u8>) -> bool
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    observe_counters(mut e)?
     let i = relation_index(e, id, key, .TableAccessExclusive)?
     let access = admit_statement(mut e, i, now)?
     let mark = e.manager.mark(id)
@@ -192,6 +195,7 @@ priv fn resume_access(mut e: Engine, i: u64) needs { std.sys.Fs, commit.Events }
 // discarding only staged changes from this unfinished statement. This
 // permits deterministic SQL commands to rebuild from the same candidates.
 pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    observe_counters(mut e)?
     let i = index(e, id)?
     if e.active[i].executing && e.active[i].blocked_by != 0 {
         resume_access(mut e, i)?
@@ -203,7 +207,15 @@ pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool needs { std.sys.Fs, c
         if acquire_row(mut e, i, key, mode, .Wait)? is .Waiting { fail Error.Waiting }
     } else if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
     let prior = e.active[i].prior_edits
-    truncate_edits(mut e.active[i], prior)
+    truncate_edits(mut e.active[i].edits, prior)
+    let keep = e.active[i].created_serials.len()
+    while keep > 0 && e.active[i].created_serials[keep - 1].1 >= prior { keep -= 1 }
+    e.active[i].created_serials.truncate(keep)
+    let temporary = e.active[i].prior_temporary
+    truncate_edits(mut e.active[i].temp.edits, temporary)
+    let keep_temp = e.active[i].temp.serials.len()
+    while keep_temp > 0 && e.active[i].temp.serials[keep_temp - 1].1 >= temporary { keep_temp -= 1 }
+    e.active[i].temp.serials.truncate(keep_temp)
     let prefix = e.active[i].prior_cost
     restore_cost(mut e, i, prefix)
     e.active[i].locked = .None
@@ -219,7 +231,8 @@ pub fn Engine.reference_rows(e: Engine, id: u64, lower: Vec<u8>, upper: Option<V
     if fixed(tx.level) && e.db.changed_admitted(tx.access, tx.reader, lower, upper, std.BTreeSet.new())? {
         fail .Serialization
     }
-    e.db.scan_admitted_with(tx.access, lower, upper, tx.edits)?
+    let edits = edits_in_range(tx.edits, lower, upper, tx.edits.entries.len())
+    e.db.scan_admitted_with(tx.access, lower, upper, edits)?
 }
 
 pub fn Engine.reference_value(e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error, branches.Error } {
@@ -228,7 +241,7 @@ pub fn Engine.reference_value(e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8
     if fixed(tx.level) && e.db.changed_admitted(tx.access, tx.reader, key, successor(key), std.BTreeSet.new())? {
         fail .Serialization
     }
-    if last_edit(tx, key, tx.edits.len()) is .Some(pos) { return tx.edits[pos].value.clone() }
+    if last_edit(tx.edits, key, tx.edits.entries.len()) is .Some(pos) { return tx.edits.entries[pos].value.clone() }
     e.db.read_admitted(tx.access, key)?
 }
 
@@ -281,7 +294,7 @@ pub fn Engine.read_relations(mut e: Engine, id: u64, keys: [Vec<u8>]) -> bool ne
 pub fn Engine.lock_catalog(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>>
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
     let tx = e.active[index(e, id)?]
-    if last_edit(tx, key, tx.edits.len()) is .Some(pos) { return tx.edits[pos].value.clone() }
+    if last_edit(tx.edits, key, tx.edits.entries.len()) is .Some(pos) { return tx.edits.entries[pos].value.clone() }
     e.db.read_live(tx.access, key)?
 }
 

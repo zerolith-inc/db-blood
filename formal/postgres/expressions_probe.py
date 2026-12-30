@@ -10,8 +10,7 @@ from hypothesis import given, seed, settings, strategies as st
 import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plans import checked_paths
-from queries import observe, response
+from harness.sql import checked_paths, observe, response
 from resolution import grids, statement
 
 SEED = 1807

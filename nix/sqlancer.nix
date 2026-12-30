@@ -39,7 +39,10 @@ runCommand "sqlancer-postgres-${version}" {
     --add-flags "-ea -Duser.timezone=UTC -cp $out/classes:${classpath} SqlancerCheck"
 
   cp ${../formal/postgres/JdbcPool.java} JdbcPool.java
-  javac -cp "${jdbcClasspath}" -d "$out/classes" JdbcPool.java
+  cp ${../formal/postgres/Metadata.java} Metadata.java
+  javac -cp "${jdbcClasspath}" -d "$out/classes" JdbcPool.java Metadata.java
   makeWrapper ${jdk21_headless}/bin/java "$out/bin/jdbc-pool" \
     --add-flags "-ea -Duser.timezone=UTC -cp $out/classes:${jdbcClasspath} JdbcPool"
+  makeWrapper ${jdk21_headless}/bin/java "$out/bin/jdbc-metadata" \
+    --add-flags "-ea -Duser.timezone=UTC -cp $out/classes:${jdbcClasspath} Metadata"
 ''

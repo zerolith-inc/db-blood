@@ -1,0 +1,201 @@
+namespace executor
+
+@derive(Copy, Eq)
+priv enum LineEnd { Unknown, Newline, Return, Both }
+
+@derive(Copy, Eq)
+priv enum BinaryPart { Header, Extension(u64), Count, Length, Field(u64), Done }
+
+// CopyData ends anywhere, including between CR and LF or inside a length.
+// Retain only the unfinished line or binary component in wire form. Keep
+// parsed literals until CopyDone so cancellation and lock retries stay atomic.
+priv struct CopyStream {
+    format: CopyFormat, names: Vec<str>, types: Vec<u64> = [], zone: str = "UTC",
+    total: u64 = 0, tail: Vec<u8> = [], error: Option<Diagnostic> = .None,
+    rows: Vec<Vec<parser.Literal>> = [], row: Vec<parser.Literal> = [],
+    ending: LineEnd = .Unknown, quoted: bool = false, escaped: bool = false,
+    cr: bool = false, marker: bool = false, stopped: bool = false,
+    part: BinaryPart = .Header,
+}
+
+// Return the byte just past a complete record's contents. Consume the
+// separator separately, leaving the next record at 'at'.
+priv fn CopyStream.line(mut stream: CopyStream, bytes: [u8], mut at: u64, final: bool) -> Option<u64> fails { Diagnostic } {
+    let start = at
+    let csv = stream.format.kind == .Csv
+    let bad = Diagnostic { code: "22P04" }
+    let end = start
+    while at < bytes.len() || stream.cr {
+        if stream.cr {
+            if at == bytes.len() && !final { return .None }
+            stream.cr = false
+            if stream.ending != .Return && at < bytes.len() && bytes[at] == '\n' {
+                at += 1
+                stream.ending = .Both
+            } else {
+                if stream.ending == .Both { fail bad }
+                stream.ending = .Return
+            }
+            return .Some(end)
+        }
+        let byte = bytes[at]
+        at += 1
+        if csv {
+            if stream.format.escape != stream.format.quote && stream.quoted && byte == stream.format.escape { stream.escaped = !stream.escaped }
+            if byte == stream.format.quote && !stream.escaped { stream.quoted = !stream.quoted }
+            if stream.format.escape == stream.format.quote || byte != stream.format.escape { stream.escaped = false }
+            if stream.quoted { continue }
+        } else if stream.escaped {
+            stream.escaped = false
+            if byte == '.' {
+                if stream.tail.len() + at - start != 2 { fail bad }
+                stream.marker = true
+            }
+            continue
+        } else if stream.marker && byte != '\r' && byte != '\n' { fail bad }
+        else if byte == '\\' { stream.escaped = true; continue }
+        if byte == '\r' {
+            if stream.ending == .Newline { fail bad }
+            stream.cr = true
+            end = at - 1
+            continue
+        }
+        if byte == '\n' {
+            if stream.ending == .Return || stream.ending == .Both { fail bad }
+            stream.ending = .Newline
+            return .Some(at - 1)
+        }
+    }
+    if final && (!stream.tail.is_empty() || start != at) { return .Some(at) }
+    .None
+}
+
+priv fn CopyStream.record(mut stream: CopyStream, line: [u8]) fails { Diagnostic } {
+    let header = std.mem.replace(mut stream.format.header, .None)
+    if header == .Skip { return }
+    let fields = if stream.format.kind == .Csv { csv_fields(stream.format, line)? } else { text_fields(stream.format, line)? }
+    let bad = Diagnostic { code: "22P04" }
+    if header == .Match {
+        if fields.len() != stream.names.len() { fail bad }
+        for i in 0..fields.len() { if fields[i] != .Some(stream.names[i].clone()) { fail bad } }
+        return
+    }
+    if fields.len() > stream.names.len() { fail bad }
+    for cell in move fields {
+        stream.row.push(match move cell { .Some(text) => .String(move text), .None => .Null })
+    }
+    // Earlier fields of a short row must still undergo type conversion.
+    if stream.row.len() != stream.names.len() { fail bad }
+    stream.rows.push(std.mem.replace(mut stream.row, []))
+}
+
+priv fn CopyStream.text(mut stream: CopyStream, bytes: [u8], final: bool, until: u64)
+    needs { std.sys.Clock } fails { Diagnostic } {
+    let at = 0u64
+    while !stream.stopped {
+        check_time(until)?
+        let start = at
+        let .Some(end) = stream.line(bytes, mut at, final)? else {
+            let end = if stream.cr && at > start { at - 1 } else { at }
+            stream.tail.push_bytes(bytes[start..end])
+            break
+        }
+        if stream.marker { stream.stopped = true; stream.tail = []; break }
+        if stream.tail.is_empty() { stream.record(bytes[start..end])? }
+        else {
+            let line = std.mem.replace(mut stream.tail, [])
+            line.push_bytes(bytes[start..end])
+            stream.record(line)?
+        }
+    }
+}
+
+priv fn CopyStream.component(mut stream: CopyStream, bytes: [u8]) fails { Diagnostic } {
+    let bad = Diagnostic { code: "22P04" }
+    match stream.part {
+        .Header => {
+            if !std.bytes.eq(bytes[..11], copy_signature()) || std.bytes.load_u32_be(bytes, 11) >> 16 != 0 { fail bad }
+            let extension = std.bytes.load_u32_be(bytes, 15).to_i32()
+            if extension < 0 { fail bad }
+            stream.part = if extension == 0 { .Count } else { .Extension(extension.to_u64()) }
+            return
+        },
+        .Count => {
+            let count = std.bytes.load_u16_be(bytes, 0).to_i16()
+            if count == -1 { stream.part = .Done; return }
+            if count < 0 || count.to_u64() != stream.types.len() { fail bad }
+        },
+        .Length => {
+            let length = std.bytes.load_u32_be(bytes, 0).to_i32()
+            if length >= 0 { stream.part = .Field(length.to_u64()); return }
+            if length != -1 { fail bad }
+            stream.row.push(.Null)
+        },
+        .Field(_) => {
+            let oid = stream.types[stream.row.len()]
+            let text = if oid == 17 { bytea_text(bytes) } else {
+                let value = decode_input(oid.to_u32(), .{ format: 1, bytes: .Some(bytes) }, stream.zone)?
+                match move value {
+                    .Int4(n) => "$n",
+                    .Bigint(n) => "$n",
+                    .Text(value) => if catalog.element_type(oid) == 0 { move value } else { array_output(value)? },
+                    _ => fail Diagnostic { code: "XX000" },
+                }
+            }
+            stream.row.push(.String(move text))
+        },
+        .Extension(_) | .Done => fail bad,
+    }
+    if stream.row.len() == stream.types.len() {
+        stream.rows.push(std.mem.replace(mut stream.row, []))
+        stream.part = .Count
+    } else { stream.part = .Length }
+}
+
+priv fn CopyStream.binary(mut stream: CopyStream, bytes: [u8], final: bool, until: u64)
+    needs { std.sys.Clock } fails { Diagnostic } {
+    let at = 0u64
+    while at < bytes.len() || stream.part is .Field(0) {
+        let size = match stream.part {
+            .Header => 19u64,
+            .Extension(n) => {
+                let skip = std.num.min(n, bytes.len() - at)
+                at += skip
+                stream.part = if n == skip { .Count } else { .Extension(n - skip) }
+                continue
+            },
+            .Count => { check_time(until)?; 2u64 },
+            .Length => 4u64,
+            .Field(n) => n,
+            .Done => fail Diagnostic { code: "22P04" },
+        }
+        let n = std.num.min(size - stream.tail.len(), bytes.len() - at)
+        if n == size { stream.component(bytes[at..at+n])? }
+        else {
+            stream.tail.push_bytes(bytes[at..at+n])
+            if stream.tail.len() == size {
+                let part = std.mem.replace(mut stream.tail, [])
+                stream.component(part)?
+            }
+        }
+        at += n
+    }
+    // PostgreSQL accepts a missing trailer and a single byte of the next count.
+    if final && stream.part != .Done && stream.part != .Count { fail Diagnostic { code: "22P04" } }
+}
+
+// Keep consuming frames after a malformed record. CopyFail, disconnect and
+// the cumulative size limit can still supersede the error before CopyDone.
+priv fn feed_copy(mut stream: CopyStream, bytes: [u8], final: bool, until: u64) needs { std.sys.Clock } {
+    if stream.error.is_some() { return }
+    try {
+        if stream.format.kind == .Binary { stream.binary(bytes, final, until)? }
+        else { stream.text(bytes, final, until)? }
+        check_time(until)?
+    } catch {
+        error => {
+            let expired = (try check_time(until)) is .Err(_)
+            stream.error = .Some(if expired { Diagnostic { code: "53400" } } else { error.clone() })
+        },
+    }
+}

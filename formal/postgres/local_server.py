@@ -3,21 +3,21 @@
 The reference owns a private PostgreSQL process. A product harness supplies
 its already listening endpoint to check_server() and owns its lifetime.
 """
-from copy import deepcopy
 import json
 import os
-from pathlib import Path
 import re
 import runpy
 import subprocess
-import tempfile
+from copy import deepcopy
+from pathlib import Path
 
 import psycopg
 from psycopg import pq
 
+from harness.reference import reference_dsn
+from harness.sql import local_dsn, observe, psql
+
 HERE = Path(__file__).resolve().parent
-compat = runpy.run_path(str(HERE / "compat.py"))
-observe = compat["observe"]
 
 # Keep the psql input identical to the M5 demonstration, including the
 # deliberately failing batch. The second CREATE proves the first rolled back.
@@ -125,13 +125,6 @@ DELETE 1
 """.encode()
 
 
-def psql(dsn, sql, *, script=False):
-    result = subprocess.run(["psql", "-XAt", "-w", "-v", "ON_ERROR_STOP=1",
-                             "-v", "VERBOSITY=sqlstate", "-d", dsn, *([] if script else ["-c", sql])],
-                            input=sql.encode() if script else None, capture_output=True, env=dict(os.environ, LC_ALL="C"), timeout=10)
-    return result.returncode, result.stdout, result.stderr
-
-
 def verify_client(write, read):
     # psql emits its catalog SQL with ECHO_HIDDEN. Only the generated OID
     # of public.notes varies. Preserve every reference to that same OID.
@@ -198,12 +191,6 @@ def verify(transcript):
         check(stage, dict(sql=sql, results=results, state=state))
     check("reuse", (0, b"BEGIN\nINSERT 0 1\nROLLBACK\n", b""))
     check("reconnect", (0, "1|固\n2|keep\n".encode(), b""))
-
-
-def local_dsn(host, port, user="postgres", dbname="main"):
-    return psycopg.conninfo.make_conninfo(
-        host=host, port=port, user=user, dbname=dbname, connect_timeout=5,
-        sslmode="disable", gssencmode="disable", client_encoding="UTF8", max_protocol_version="3.0")
 
 
 def check_server(host, port, *, user="postgres", dbname="main"):
@@ -292,12 +279,5 @@ def reference(dsn):
 
 
 if __name__ == "__main__":
-    for key in list(os.environ):
-        if key.startswith("PG"):
-            del os.environ[key]
-    if socket := os.environ.get("ZDB_REFERENCE_SOCKET"):
-        reference(psycopg.conninfo.make_conninfo(host=socket, port=5432, user="postgres",
-                                                 dbname="postgres", connect_timeout=3))
-    else:
-        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, compat["endpoint"](Path(tmp) / "ref") as dsn:
-            reference(dsn)
+    with reference_dsn() as dsn:
+        reference(dsn)

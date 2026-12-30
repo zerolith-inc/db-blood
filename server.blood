@@ -13,6 +13,7 @@ priv enum StartupFailure { Busy, InvalidStore, NoMajority, InvalidTls, PublicSec
 
 priv struct Client {
     principal: str = "postgres", meter: Option<TimeSlice> = .None,
+    copy_policy: u64 = 0, copy_credit: u64 = 0,
     watch: Watch = .Read, notified: bool = false,
     queued: u64 = 0,
     fd: i32, pid: u32, branch: Option<u64> = .None, login: pgwire.Handshake, session: executor.Session,
@@ -27,7 +28,7 @@ priv const LOGIN_TIMEOUT: u64 = 60000000000
 
 priv fn Client.new(fd: i32, pid: u32, policy: pgwire.Encryption, until: u64) -> Client {
     .{ fd, pid, login: pgwire.Handshake.new(policy), session: executor.Session.new(0),
-        input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), until }
+        input: std.bytes.Bytes.new(), output: std.bytes.Bytes.with_capacity(1024), until }
 }
 
 priv fn Client.sending(c: Client) -> bool { sending(c.output, c.stream) }
@@ -46,8 +47,15 @@ priv fn transfer(mut c: Client, writable: bool) -> bool needs { std.sys.Net, tls
     alive
 }
 
+// A normal reply owns the output buffer. A diagnostic may follow an
+// already queued prefix, which must stay ahead of it.
+priv fn Client.enqueue(mut c: Client, move bytes: Vec<u8>) {
+    if c.output.is_empty() { c.output = std.bytes.Bytes.from_vec(move bytes) }
+    else { c.output.push_bytes(bytes) }
+}
+
 priv fn refuse(mut c: Client, code: str, message: str) fails { pgwire.Error } {
-    c.output.push_bytes(pgwire.fatal(code, message)?)
+    c.enqueue(pgwire.fatal(code, message)?)
     c.closing = true
 }
 
@@ -178,7 +186,7 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, secur
         },
         _ => ?,
     }
-    if answer is .Some(pair) {
+    if move answer is .Some(pair) {
         let (reply, size) = pair
         c.input.consume(size)
         if c.login.encrypted() && c.stream.is_none() {
@@ -209,15 +217,15 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, secur
                 c.session.describe_connection(.{ user: c.login.user(), role: c.login.role(), database,
                     pid: c.pid, encrypted: c.login.encrypted() })
             }
-            c.output.push_bytes(reply)
+            c.enqueue(move reply)
         }
     }
 }
 
 priv fn send_reply(mut c: Client, reply: executor.Reply) fails { pgwire.Error } {
     c.query = if reply.copying { .Copying } else if reply.waiting { .Waiting } else { .Complete }
-    let bytes = if c.cycle.active() { c.cycle.encode(reply)? } else { c.login.encode(reply)? }
-    c.output.push_bytes(bytes)
+    if c.cycle.active() { c.cycle.append_reply(mut c.output, reply)? }
+    else { c.login.append_reply(mut c.output, reply)? }
 }
 
 priv fn reject_target(mut c: Client, mut e: transactions.Engine)
@@ -229,7 +237,7 @@ priv fn reject_target(mut c: Client, mut e: transactions.Engine)
     end_session(mut c, mut e, "57P01", "branch no longer available")?
 }
 
-// Buffer every complete CopyData at once. A stream of single bytes would
+// Consume every complete CopyData at once. A stream of single bytes would
 // otherwise need one pass of the event loop for each of them.
 priv fn copy_frames(mut c: Client, mut e: transactions.Engine) -> Option<executor.Reply>
     needs { std.sys.Clock, std.sys.Fs, commit.Events, executor.Pglz }
@@ -245,7 +253,7 @@ priv fn copy_frames(mut c: Client, mut e: transactions.Engine) -> Option<executo
             .Err(.UnknownTag) => { refuse(mut c, "08P01", "invalid frontend message type")?; break },
         }
         match message {
-            .Other('d', bytes) => if !c.session.copy_data(bytes) { reply = .Some(c.session.cancel(mut e, "54000")?) },
+            .Other('d', bytes) => if c.session.copy_data(bytes) is .Some(code) { reply = .Some(c.session.cancel(mut e, code)?) },
             // PostgreSQL ignores these too. libpq sends Sync with Execute.
             .Other('H' | 'S', _) => {},
             .Other('c', _) => reply = .Some(c.session.copy_done(mut e)?),
@@ -258,25 +266,25 @@ priv fn copy_frames(mut c: Client, mut e: transactions.Engine) -> Option<executo
     reply
 }
 
-priv fn dispatch(mut c: Client, mut e: transactions.Engine)
+priv fn execute_frame(mut c: Client, mut e: transactions.Engine) -> Option<executor.Reply>
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { pgwire.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let reply = if c.query is .Waiting { c.session.resume_live(mut e)? } else if c.query is .Copying {
-        copy_frames(mut c, mut e)? ?? return
+        copy_frames(mut c, mut e)? ?? return .None
     } else {
         match try pgwire.decode(c.input.view_of()) {
-            .Ok(.None) => return,
+            .Ok(.None) => return .None,
             .Ok(.Some(pair)) => {
                 let (message, size) = pair
-                c.input.consume(size)
+                defer c.input.consume(size)
                 match message {
-                    .Terminate => { c.closing = true; return },
+                    .Terminate => { c.closing = true; return .None },
                     .Query(sql) => {
                         c.cycle.begin_query()
                         c.session.query_live(mut e, sql)?
                     },
-                    .Other('c' | 'd' | 'f', _) => return,
-                    .Other('F', _) => { refuse(mut c, "0A000", "unsupported frontend message")?; return },
+                    .Other('c' | 'd' | 'f', _) => return .None,
+                    .Other('F', _) => { refuse(mut c, "0A000", "unsupported frontend message")?; return .None },
                     .Other(tag, body) => match c.cycle.receive(tag, body) {
                         .Parse(name, sql, types) => c.session.parse_live(mut e, sql, types, name)?,
                         .Bind(portal, statement, codes, inputs) => c.session.resolve_live(mut e, .Some(codes), inputs, statement, portal)?,
@@ -285,13 +293,17 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
                         .Portal(name) => c.session.describe_portal(mut e, name)?,
                         .Execute(limit, name) => c.session.execute_live(mut e, limit, name)?,
                         // Admission already skips complete empty Flush frames.
-                        .Flush => return,
+                        .Flush => return .None,
                         .Sync => {
                             // Sync owns the final ReadyForQuery, including a
                             // deferred error after a completed Execute.
                             let synced = try { c.session.sync_reply(mut e)? } catch {
                                 branches.Error.Capacity => c.session.protocol_error(mut e, "53100", .Sync)?,
                                 _ => ?,
+                            }
+                            if !synced.waiting && synced.results.is_empty() {
+                                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style, synced.date_style, synced.time_zone)?
+                                return .None
                             }
                             c.cycle.begin_query()
                             synced
@@ -301,8 +313,8 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
                     },
                 }
             },
-            .Err(.Invalid) => { c.closing = true; return },
-            .Err(.UnknownTag) => { refuse(mut c, "08P01", "invalid frontend message type")?; return },
+            .Err(.Invalid) => { c.closing = true; return .None },
+            .Err(.UnknownTag) => { refuse(mut c, "08P01", "invalid frontend message type")?; return .None },
             // A complete but malformed Q owns its ReadyForQuery even when
             // there is implicit work to abort. It never reaches SQL entry.
             .Err(.Body(size)) => {
@@ -317,6 +329,13 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
             },
         }
     }
+    .Some(move reply)
+}
+
+priv fn dispatch(mut c: Client, mut e: transactions.Engine)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { pgwire.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let .Some(reply) = execute_frame(mut c, mut e)? else { return }
     // Once the executor has stopped, deliver its diagnostic even if the
     // grant ran out while producing it. Active result streams stay metered.
     if c.meter.is_some() && !reply.results.is_empty() && reply.results[reply.results.len()-1] is .Failure(_) {
@@ -354,27 +373,25 @@ priv fn update_watch(mut c: Client, mut poll: std.sys.Poller)
 
 // The cancellation connection receives EOF only. A completed Query leaves
 // no cancellation flag for a later Query on the same connection.
-priv fn cancel_query(mut clients: Vec<Client>, mut e: transactions.Engine,
+priv fn cancel_query(mut clients: Vec<Client>, slots: Map<u64, u64>, mut e: transactions.Engine,
     mut poll: std.sys.Poller, request: pgwire.Cancellation)
     needs { std.sys.Poll } fails { std.sys.IoError, transactions.Error, branches.Error, pgwire.Error } {
-    for i in 0..clients.len() {
-        if clients[i].closing || !clients[i].login.matches(request) { continue }
-        let reply = if clients[i].query is .Waiting || clients[i].query is .Copying {
-            clients[i].session.cancel(mut e)?
-        } else {
-            // Only the head frame owns the queued turn. A Simple Query
-            // replies immediately. Extended errors discard through Sync.
-            if clients[i].queued == 0 || clients[i].query is .Complete { return }
-            let .Some((source, size)) = clients[i].cycle.cancel_queued(clients[i].input.view_of()) else { return }
-            let error = clients[i].session.protocol_error(mut e, "57014", source)?
-            clients[i].input.consume(size)
-            error
-        }
-        clients[i].queued = 0
-        send_reply(mut clients[i], reply)?
-        update_watch(mut clients[i], mut poll)?
-        return
+    let .Some(i) = slots.lookup(request.backend()) else { return }
+    if clients[i].closing || !clients[i].login.matches(request) { return }
+    let reply = if clients[i].query is .Waiting || clients[i].query is .Copying {
+        clients[i].session.cancel(mut e)?
+    } else {
+        // Only the head frame owns the queued turn. A Simple Query
+        // replies immediately. Extended errors discard through Sync.
+        if clients[i].queued == 0 || clients[i].query is .Complete { return }
+        let .Some((source, size)) = clients[i].cycle.cancel_queued(clients[i].input.view_of()) else { return }
+        let error = clients[i].session.protocol_error(mut e, "57014", source)?
+        clients[i].input.consume(size)
+        error
     }
+    clients[i].queued = 0
+    send_reply(mut clients[i], reply)?
+    update_watch(mut clients[i], mut poll)?
 }
 
 priv fn close_client(mut c: Client, mut e: transactions.Engine, mut poll: std.sys.Poller)
@@ -415,14 +432,14 @@ priv fn startup(mut c: Client, verifier: pgwire.Verifier, reserved: bool, securi
 }
 
 priv fn service_reserved(mut slot: Option<Reserved>, queued: bool, verifier: pgwire.Verifier, security: Option<tls.Context>,
-    mut clients: Vec<Client>, mut e: transactions.Engine, mut poll: std.sys.Poller)
+    mut clients: Vec<Client>, slots: Map<u64, u64>, mut e: transactions.Engine, mut poll: std.sys.Poller)
     needs { tls.OpenSsl, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, commit.Events } fails { std.sys.IoError, branches.Error } {
     let .Some(r) = std.mem.replace(mut slot, .None) else { return }
     // Sample the deadline before the final read. A stall after sending
     // the negotiation reply can span both cancellation and expiry.
     let expired = std.sys.Clock.now() >= r.until
     if startup(mut r.client, verifier, true, security, mut e)? is .Some(request) {
-        cancel_query(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
+        cancel_query(mut clients, slots, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
     }
     let done = r.client.closing && !r.client.sending()
     if !done && !queued && !expired {
@@ -431,7 +448,7 @@ priv fn service_reserved(mut slot: Option<Reserved>, queued: bool, verifier: pgw
     } else { close_client(mut r.client, mut e, mut poll) }
 }
 
-priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier, security: Option<tls.Context>,
+priv fn service_clients(mut clients: Vec<Client>, mut slots: Map<u64, u64>, verifier: pgwire.Verifier, security: Option<tls.Context>,
     mut e: transactions.Engine, mut poll: std.sys.Poller)
     needs { tls.OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, commit.Events, std.sys.Clock } fails { std.sys.IoError, branches.Error } {
     let i = clients.len()
@@ -441,7 +458,7 @@ priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier, sec
         // must dispatch its buffered frame before another read sees FIN.
         if !clients[i].login.ready() && !clients[i].closing {
             if startup(mut clients[i], verifier, false, security, mut e)? is .Some(request) {
-                cancel_query(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
+                cancel_query(mut clients, slots, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
             }
             clients[i].notified = false
             update_watch(mut clients[i], mut poll)?
@@ -452,7 +469,9 @@ priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier, sec
         if clients[i].closing && !clients[i].sending() {
             refresh_meter(mut clients[i], mut e, true)?
             close_client(mut clients[i], mut e, mut poll)
+            let _ = slots.remove(clients[i].pid.to_u64())
             let _ = clients.swap_remove(i) ?? fail std.sys.io(.Invalid, "client")
+            if i < clients.len() { slots.insert(clients[i].pid.to_u64(), i) }
         }
     }
 }
@@ -479,6 +498,7 @@ priv fn process_frame(mut c: Client, mut e: transactions.Engine)
     try {
         if start_meter(mut c, mut e)? is .Some(code) { interrupt_meter(mut c, mut e, code)?; return }
         dispatch(mut c, mut e)?
+        if c.query is .Copying && c.output.len() == 0 { refresh_meter(mut c, mut e, true)? }
         if c.query is .Waiting && start_meter(mut c, mut e)? is .Some(code) { stop_work(mut c, mut e, code)? }
     } catch {
         commit.Error.Unknown | branches.Error.Unavailable if !e.majority_log() => fail branches.Error.Unavailable,
@@ -516,7 +536,7 @@ priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenS
         }
     }
     if !c.closing && c.login.ready() && c.output.len() == 0 && c.queued == 0 {
-        // Input rows only fill a buffer. Storing them needs a SQL turn.
+        // Only CopyDone admits the parsed rows for SQL execution.
         if c.query is .Copying {
             if !pgwire.copy_ends(c.input.view_of()) { return c.input.len() != 0 }
             c.queued = turn
@@ -537,27 +557,52 @@ priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenS
     false
 }
 
+// Clock-only expiry moves no database version. A cached schedule must
+// also expire at the first live deadline, even after a wall clock step.
+priv struct Schedule {
+    version: Option<u64> = .None, deadline: Option<u64> = .None,
+    live: Map<u64, bool> = Map.new(),
+}
+
+priv fn Schedule.refresh(mut schedule: Schedule, mut e: transactions.Engine, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let version = e.version_at(now)?
+    if schedule.version == .Some(version) {
+        if schedule.deadline is .None { return }
+        if schedule.deadline is .Some(at) && !e.reached(at, now) { return }
+    }
+    let roots = e.roots(now, false)?
+    schedule.live.clear()
+    schedule.deadline = .None
+    for root in roots {
+        schedule.live.insert(root.id, root.protected)
+        if root.expires_at is .Some(at) && at <= (schedule.deadline ?? std.u64.MAX) {
+            schedule.deadline = .Some(at)
+        }
+    }
+    schedule.version = .Some(version)
+}
+
 // Walk immutable creation IDs downward, then wrap. Newer roots cannot
 // continually extend a round. Within a branch, take the oldest ready
 // socket. Work shares the same queue order when no protected root is ready.
 priv fn next_client(clients: Vec<Client>, deferred: bool, last: u64, mut served_expired: bool,
-    mut e: transactions.Engine)
+    mut schedule: Schedule, mut e: transactions.Engine)
     -> Option<(u64, Option<u64>)> needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { branches.Error } {
-    let live: Map<u64, bool> = Map.new()
+    let refreshed = false
     let best: Option<(u64, Option<u64>)> = .None
     let expired: Option<u64> = .None
     for i in 0..clients.len() {
         let c = clients[i]
         if c.closing || c.queued == 0 || c.output.len() != 0 ||
             (deferred && needs_admission(c)) { continue }
-        if live.is_empty() {
-            for root in e.roots(wall_seconds(), false)? {
-                live.insert(root.id, root.protected)
-            }
+        if !refreshed {
+            schedule.refresh(mut e, wall_seconds())?
+            refreshed = true
         }
         let branch = c.session.branch_id()
         if branch is .Some(id) {
-            let priority = live.get_cloned(id)
+            let priority = schedule.live.lookup(id)
             // Queued and suspended statements both recheck the original
             // target at dispatch. Refusal needs no spare capacity and
             // does not advance the protected rotation.
@@ -617,7 +662,7 @@ priv fn has_spare() -> bool needs { std.sys.Fs } {
 }
 
 priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: Vec<Client>,
-    mut slot: Option<Reserved>, pid: u32, policy: pgwire.Encryption)
+    mut slots: Map<u64, u64>, mut slot: Option<Reserved>, pid: u32, policy: pgwire.Encryption)
     -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     // Durable head replacement opens one temporary file, then syncs
     // its directory after closing it. Reserve that slot during accept.
@@ -644,14 +689,17 @@ priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: V
     let c = Client.new(std.os.into_raw(move socket), pid, policy, std.sys.Clock.now() + LOGIN_TIMEOUT)
     if cancel_only {
         slot = .Some(.{ client: move c, until: std.sys.Clock.now() + 250000000 })
-    } else { clients.push(move c) }
+    } else {
+        slots.insert(pid.to_u64(), clients.len())
+        clients.push(move c)
+    }
     true
 }
 
 // A full batch can hide a ready listener. Coalesce client events until
 // the listener is found or one rotation of the registered sockets ends.
 priv fn poll_clients(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
-    mut clients: Vec<Client>, timeout: u64) -> bool
+    mut clients: Vec<Client>, slots: Map<u64, u64>, timeout: u64) -> bool
     needs { std.sys.Poll } fails { std.sys.IoError } {
     let incoming = false
     let delay = timeout
@@ -660,12 +708,10 @@ priv fn poll_clients(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent
         delay = 0
         for event in events {
             if event.token.raw == 0 { incoming = true; continue }
-            for i in 0..clients.len() {
-                if clients[i].pid.to_u64() != event.token.raw { continue }
+            if slots.lookup(event.token.raw) is .Some(i) {
                 if event.error {
                     clients[i].abandon()
                 } else { clients[i].notified = true }
-                break
             }
         }
         if incoming || n < std.sys.POLL_BATCH { break }
@@ -690,8 +736,7 @@ priv fn end_session(mut c: Client, mut engine: transactions.Engine, code: str, m
     // Preserve earlier Simple Query results without a ReadyForQuery or
     // a completion for the statement that lost authority.
     let results = c.session.take_completed()
-    let bytes = c.login.encode(.{ results, state: .Idle, waiting: true })?
-    c.output.push_bytes(bytes)
+    c.login.append_reply(mut c.output, .{ results, state: .Idle, waiting: true })?
     refuse(mut c, code, message)?
     c.session.disconnect(mut engine) ?? ()
 }
@@ -699,7 +744,7 @@ priv fn end_session(mut c: Client, mut engine: transactions.Engine, code: str, m
 priv fn serve(path: str, network: Network, file: str, socket: Option<str>, leader: Option<Leader>)
     needs { tls.OpenSsl, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
         std.sys.Unix, httpwire.Http,
-        commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
+        commit.Events, parser.PgQuery, executor.Pglz, objectstore.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
     let raw = read_private(file, 4096)?
     let verifier = pgwire.Verifier.parse(std.text.from_utf8_slice(raw.view_of())?)?
@@ -708,7 +753,7 @@ priv fn serve(path: str, network: Network, file: str, socket: Option<str>, leade
     if leader is .Some(config) {
         let member = config.member
         let cluster: [u8; 16] = [0; 16]
-        if member.mode == .Create && !runtime.Objects.local() {
+        if member.mode == .Create && !objectstore.Objects.local() {
             let fresh = std.sys.Random.bytes(16)?
             for i in 0..16 { cluster[i] = fresh[i] }
         }
@@ -728,7 +773,7 @@ priv fn serve(path: str, network: Network, file: str, socket: Option<str>, leade
         },
         err => fail err,
     }
-    let profile: host.Profile = if runtime.Objects.local() { .Local } else { .SingleS3 }
+    let profile: host.Profile = if objectstore.Objects.local() { .Local } else { .SingleS3 }
     let local = try { host.Local.open_profile(path, profile)? } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail StartupFailure.Busy,
         commit.Error.Corrupt | commit.Error.Invalid | branches.Error.Corrupt => fail StartupFailure.InvalidStore,
@@ -741,7 +786,7 @@ priv fn serve(path: str, network: Network, file: str, socket: Option<str>, leade
 // Both profiles own a recovered engine before binding the SQL socket.
 priv fn listen(mut engine: transactions.Engine, network: Network, security: Option<tls.Context>, verifier: pgwire.Verifier, socket: Option<str>, replicated: bool, db: types.DatabaseId)
     needs { tls.OpenSsl, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
-        std.sys.Unix, httpwire.Http, commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
+        std.sys.Unix, httpwire.Http, commit.Events, parser.PgQuery, executor.Pglz, objectstore.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
     fails { std.sys.IoError, commit.Error, branches.Error, pgwire.Error } {
     let operator = command.Context { database: std.enc.hex_str(db.bytes), principal: "postgres" }
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -752,7 +797,7 @@ priv fn listen(mut engine: transactions.Engine, network: Network, security: Opti
     defer std.sync.Channel.release(move replies)
     let progress = ArchiveProgress {}
     defer close_progress(move progress)
-    if runtime.Objects.local() {
+    if objectstore.Objects.local() {
         serve_sql(mut engine, replicated, network, security, signals, verifier, operator, socket, work, replies, mut progress, false)?
         return
     }
@@ -762,7 +807,7 @@ priv fn listen(mut engine: transactions.Engine, network: Network, security: Opti
         let worker = fork { provide { commit.Silent } { archive_worker(work, replies, db) } }
         defer std.tasks.Task.join_ok(move worker)
         defer std.sync.Channel.close(work)
-        defer runtime.ArchiveWorker.cancel()
+        defer objectstore.Objects.cancel()
         // Never copy the listener or client sockets into the archive worker.
         let .Ok(.Ready) = try replies.recv() else { fail commit.Error.Unavailable }
         serve_sql(mut engine, replicated, network, security, signals, verifier, operator, socket, work, replies, mut progress, true)?
@@ -801,6 +846,8 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
     let admin = open_operator(socket, network.management, security, mut poll, operator)?
     defer close_operator(mut admin)
     let clients: Vec<Client> = []
+    let slots: Map<u64, u64> = Map.new()
+    let schedule = Schedule {}
     let slot: Option<Reserved> = .None
     // Keep a descriptor for cancellation separate from the WAL spare.
     // Releasing it lets accept retry under a lower soft limit. Capacity
@@ -828,18 +875,18 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
         // descriptor closing. Always drain admission before the next SQL.
         if deferred && timeout != 0 {
             std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
-            let _ = poll_clients(mut poll, mut events, mut clients, timeout)?
+            let _ = poll_clients(mut poll, mut events, mut clients, slots, timeout)?
             std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
             timeout = 0
         }
         let prepared = false
         loop {
             deferred = false
-            let incoming = poll_clients(mut poll, mut events, mut clients, timeout)?
+            let incoming = poll_clients(mut poll, mut events, mut clients, slots, timeout)?
             timeout = 0
-            service_reserved(mut slot, incoming && budget > 0, verifier, security, mut clients, mut engine, mut poll)?
+            service_reserved(mut slot, incoming && budget > 0, verifier, security, mut clients, slots, mut engine, mut poll)?
             if incoming && budget > 0 {
-                if accept_one(listener, mut poll, mut clients, mut slot, pid, policy)? {
+                if accept_one(listener, mut poll, mut clients, mut slots, mut slot, pid, policy)? {
                     pid += 1
                     budget -= 1
                     continue
@@ -854,7 +901,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 deferred = true
             }
             let before = clients.len()
-            service_clients(mut clients, verifier, security, mut engine, mut poll)?
+            service_clients(mut clients, mut slots, verifier, security, mut engine, mut poll)?
             // Closing a holder may free both the row and a descriptor.
             // Retry within the same intake budget before resuming the waiter.
             if deferred && clients.len() != before { continue }
@@ -886,14 +933,45 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
         // reply. Take cancellation traffic before the next SQL dispatch
         // even then, and only charge a turn for a grant.
         let expired = served_expired
-        let next = try { next_client(clients, deferred, last, mut expired, mut engine)? } catch {
+        let next = try { next_client(clients, deferred, last, mut expired, mut schedule, mut engine)? } catch {
             branches.Error.Unavailable if replicated => oldest_client(clients, deferred),
             _ => ?,
         }
         immediate = next.is_some()
         if next is .Some((j, branch)) {
             clients[j].queued = 0
+            let tag: Option<u8> = if clients[j].query is .Idle { clients[j].cycle.buffered(clients[j].input.view_of()) } else { .None }
             let granted = service_frame(mut clients[j], mut engine)?
+            // The socket is already paused. Before a new cancellation
+            // target, probe admission without rearming the SQL socket.
+            // Yield to the regular intake on any new event or pressure.
+            while granted && tag.is_some() && tag != .Some('S') && tag != .Some('H') &&
+                !clients[j].closing && clients[j].query is .Complete &&
+                clients[j].output.len() < 65536 && clients[j].meter.is_none() {
+                let contended = for k in 0..clients.len() {
+                    if k != j && !clients[k].closing &&
+                        (clients[k].queued != 0 || clients[k].query is .Waiting || clients[k].query is .Copying) {
+                        break true
+                    }
+                } else { false }
+                if contended { break }
+                tag = clients[j].cycle.buffered(clients[j].input.view_of())
+                if tag.is_none() { break }
+                if needs_admission(clients[j]) {
+                    // A denied grant needs a fresh output buffer for its
+                    // diagnostic. Keep timed work on its own send cycle.
+                    if metered(clients[j]) && engine.policy(clients[j].principal) is .Some((_, policy)) &&
+                        policy.time_limit.is_some() { break }
+                    if deferred || slot.is_some() || poll_clients(mut poll, mut events, mut clients, slots, 0)? ||
+                        clients[j].closing { break }
+                    let other = for event in events {
+                        if event.token.raw != clients[j].pid.to_u64() { break true }
+                    } else { false }
+                    if other { break }
+                }
+                clients[j].query = .Idle
+                if !service_frame(mut clients[j], mut engine)? { break }
+            }
             update_watch(mut clients[j], mut poll)?
             if granted {
                 turn += 1

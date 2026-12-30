@@ -11,7 +11,7 @@ pub fn Database.position(db: Database, reader: u64) -> Position fails { Error } 
 // Return the branch that published the visible value, even if that branch
 // has since been retired. A tombstone hides all older versions of the key.
 pub fn Database.origin(db: Database, reader: u64, key: Vec<u8>) -> Option<(u64, Vec<u8>)> fails { Error } {
-    cached_visible(db, db.cut(reader)?, key)
+    visible_value(db.catalog, db.cut(reader)?, key)
 }
 
 @derive(Eq, Show, std.Json)
@@ -44,22 +44,16 @@ pub fn Attribution.first(by: Attribution) -> Original {
 // so unlike attribution it does not depend on scope or retained activity.
 pub fn Database.creation(db: Database, reader: u64, key: Vec<u8>) -> Option<Position> fails { Error } {
     let c = db.catalog
-    let at = db.cut(reader)?
-    while at != 0 {
-        let node = c.nodes[node_index(c, at)]
-        let i = lower_bound(node.changes, key)
-        if i < node.changes.len() && node.changes[i].key == key {
-            if node.changes[i].value.is_none() { return .None }
-            if receipt_index(c.receipts, at) is .Some(j) && c.receipts[j].action is .Work(w) {
-                for row in w.origins {
-                    if row.key == key { return .Some(.{ branch: row.original.branch_id, cut: row.original.version }) }
-                }
-            }
-            return .Some(.{ branch: node.branch, cut: at })
+    let .Some(hit) = revision(c, db.cut(reader)?, key) else { return .None }
+    let node = c.nodes[hit.node]
+    if node.changes[hit.row].value.is_none() { return .None }
+    let at = row_version(node, hit.row)
+    if receipt_index(c.receipts, at) is .Some(j) && c.receipts[j].action is .Work(w) {
+        for row in w.origins {
+            if row.key == key { return .Some(.{ branch: row.original.branch_id, cut: row.original.version }) }
         }
-        at = node.prior
     }
-    .None
+    .Some(.{ branch: node.branch, cut: at })
 }
 
 // Whether one pinned view reaches another through its own writes and forks
@@ -67,53 +61,88 @@ pub fn Database.creation(db: Database, reader: u64, key: Vec<u8>) -> Option<Posi
 pub fn Database.inherits(db: Database, reader: u64, ancestor: u64) -> bool fails { Error } {
     let c = db.catalog
     let end = db.cut(ancestor)?
-    let at = db.cut(reader)?
-    while at > end { at = c.nodes[node_index(c, at)].prior }
-    at == end
+    common_base(c, db.cut(reader)?, end) == end
+}
+
+priv fn writer(writes: Vec<SqlWrite>, cut: u64) -> Option<SqlWrite> {
+    let i = writes.view_of().partition_point { row => row.version < cut }
+    if i == writes.len() || writes[i].version != cut { return .None }
+    .Some(writes[i].clone())
 }
 
 // None also covers a visible key whose provenance is pruned or out of scope.
 // The caller must check visibility itself before reporting an absent key.
 pub fn Database.attribution(db: Database, reader: u64, key: Vec<u8>) -> Option<Attribution> fails { Error } {
-    let c = db.catalog
-    let cut = db.cut(reader)?
-    let scope = scope_of(c.receipts, c.nodes[node_index(c, cut)].branch)?
-    while cut != 0 {
-        let node = c.nodes[node_index(c, cut)]
-        let index = lower_bound(node.changes, key)
-        if index < node.changes.len() && node.changes[index].key == key {
-            if node.changes[index].value.is_none() || scope_of(c.receipts, node.branch)? != scope { return .None }
-            let transaction = "$cut"
-            let mutation = "write"
-            let original: Option<Original> = .None
-            let review_id: Option<u64> = .None
-            let source_branch_id: Option<u64> = .None
-            let source_version: Option<u64> = .None
-            let by = if receipt_index(c.receipts, cut) is .Some(i) {
-                let item = c.receipts[i]
-                if item.action is .Work(w) {
-                    if w.kind == "commit" { transaction = w.name.clone() }
-                    if w.kind == "mask" { mutation = "mask" }
-                    if w.kind == "approve" {
-                        mutation = "approve"
-                        for row in w.origins {
-                            if row.key == key { original = .Some(row.original.clone()); break }
-                        }
-                        review_id = .Some(w.review)
-                        source_branch_id = .Some(w.source)
-                        source_version = .Some(w.source_version)
-                    }
-                }
-                item.actor.clone()
-            } else if node.origin is .Some(by) { by.clone() } else {
-                let i = c.writes.view_of().partition_point { row => row.version < cut }
-                if i == c.writes.len() || c.writes[i].version != cut { return .None }
-                c.writes[i].actor.clone()
-            }
-            return .Some(.{ version: cut, branch_id: node.branch, transaction, mutation, original, principal: by.principal.clone(),
-                agent: by.agent.clone(), run: by.run.clone(), review_id, source_branch_id, source_version })
-        }
-        cut = node.prior
+    let index = ApprovalIndex { batch: false }
+    attributed(db, db.cut(reader)?, key, mut index)?
+}
+
+// The index lives only while resolving this one pinned review. Preserve
+// first occurrence even when a receipt mentions a storage key twice.
+priv struct ApprovalIndex {
+    batch: bool, versions: Map<u64, Map<Vec<u8>, u64>> = Map.new(),
+}
+
+priv fn original_row(mut index: ApprovalIndex, version: u64, rows: [ApprovedRow], key: Vec<u8>) -> Option<Original> {
+    if !index.batch {
+        for row in rows { if row.key == key { return .Some(row.original.clone()) } }
+        return .None
     }
-    .None
+    if !index.versions.contains(version) {
+        let slots: Map<Vec<u8>, u64> = Map.new()
+        for i in 0..rows.len() {
+            if !slots.contains(rows[i].key) { slots.insert(rows[i].key.clone(), i) }
+        }
+        index.versions.insert(version, move slots)
+    }
+    let i = index.versions.get_view(version)?.get_cloned(key)?
+    .Some(rows[i].original.clone())
+}
+
+pub fn Database.review_origins(db: Database, reader: u64, keys: [(Vec<u8>, Vec<u8>)])
+    -> Vec<ApprovedRow> fails { Error } {
+    let cut = db.cut(reader)?
+    let index = ApprovalIndex { batch: true }
+    let result: Vec<ApprovedRow> = []
+    for (source, target) in keys {
+        if attributed(db, cut, source, mut index)? is .Some(by) {
+            result.push(.{ key: target.clone(), original: by.first() })
+        }
+    }
+    result
+}
+
+priv fn attributed(db: Database, view: u64, key: Vec<u8>, mut index: ApprovalIndex) -> Option<Attribution> fails { Error } {
+    let c = db.catalog
+    let .Some(hit) = revision(c, view, key) else { return .None }
+    let node = c.nodes[hit.node]
+    let cut = row_version(node, hit.row)
+    let scope = scope_of(c.receipts, c.nodes[node_index(c, view)].branch)?
+    if node.changes[hit.row].value.is_none() || scope_of(c.receipts, node.branch)? != scope { return .None }
+    let transaction = "$cut"
+    let mutation = "write"
+    let original: Option<Original> = .None
+    let review_id: Option<u64> = .None
+    let source_branch_id: Option<u64> = .None
+    let source_version: Option<u64> = .None
+    let by = if receipt_index(c.receipts, cut) is .Some(i) {
+        let item = c.receipts[i]
+        if item.action is .Work(w) {
+            if w.kind == "commit" { transaction = w.name.clone() }
+            if w.kind == "mask" { mutation = "mask" }
+            if w.kind == "approve" {
+                mutation = "approve"
+                original = original_row(mut index, cut, w.origins, key)
+                review_id = .Some(w.review)
+                source_branch_id = .Some(w.source)
+                source_version = .Some(w.source_version)
+            }
+        }
+        item.actor.clone()
+    } else if writer(node.authors, cut) is .Some(w) { w.actor.clone() } else {
+        let .Some(w) = writer(c.writes, cut) else { return .None }
+        w.actor.clone()
+    }
+    .Some(.{ version: cut, branch_id: node.branch, transaction, mutation, original, principal: by.principal.clone(),
+        agent: by.agent.clone(), run: by.run.clone(), review_id, source_branch_id, source_version })
 }

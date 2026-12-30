@@ -210,6 +210,27 @@ RULES = [
      r'(Relevant(Counter) \ {i \in kept : log[i] = "delete"}) \subseteq skip', "NoLostConflict"),
     ("CounterRead", "THEN skip \\cup {Len(log')}", 'THEN skip', "SelfOnly"),
     ("CounterRead", "Relevant(Span) \\subseteq mask", "Relevant(Counter) \\subseteq mask", "NoLostConflict"),
+    ("SerialPivot", 'doomed[t] \\/ (firstOut[t] # 0 /\\ Incoming(t, k))', "FALSE", "NoCycle"),
+    ("SerialPivot", "IF conflictOut \\/ selfDoom", "IF selfDoom", "NoCycle"),
+    ("SerialPivot", 'IF doomed[t]\n       THEN /\\ state\' = [state EXCEPT ![t] = "rejected"]',
+     'IF FALSE\n       THEN /\\ state\' = [state EXCEPT ![t] = "rejected"]', "NoCycle"),
+    ("SerialPivot",
+     'ELSE IF doomed[t] \\/ (firstOut[t] # 0 /\\ Incoming(t, k))\n            THEN /\\ state\' = [state EXCEPT ![t] = "rejected"]\n                 /\\ held\' = Release(t)',
+     'ELSE IF doomed[t] \\/ (firstOut[t] # 0 /\\ Incoming(t, k))\n            THEN /\\ state\' = [state EXCEPT ![t] = "rejected"]\n                 /\\ held\' = held \\cup {<<t, k>>}',
+     "LockReleasedOnReject"),
+    ("SerialPivot", "firstOut[t] # 0 /\\ Incoming(t, k)",
+     '(firstOut[t] # 0 /\\ Incoming(t, k)) \\/ (\\E r \\in Tx \\ {t} : state[r] = "active" /\\ k \\in reads[r])',
+     "DeferActiveWriters"),
+    ("SerialPivot", "~(ReadOnly(r) /\\ cut[r] < fOut)", "TRUE", "SoundRejection"),
+    ("SerialPivot", 'state[r] = "active" /\\ ~doomed[r]',
+     'state[r] \\in {"active", "aborted"} /\\ ~doomed[r]', "SoundRejection"),
+    ("SerialPivot", "IF rCut >= wCut THEN TRUE\n    ELSE ~\\E m \\in Committed :",
+     "IF TRUE THEN TRUE\n    ELSE ~\\E m \\in Committed :", "SoundRejection"),
+    ("SafeSnapshot", "IF Unsafe(cut[\"D\"])", "IF FALSE", "NoCycle"),
+    ("SafeSnapshot", "firstOut[p] # 0", "TRUE", "KeepSafeCut"),
+    ("SafeSnapshot", "CancelWait ==\n    /\\ state[\"D\"] = \"waiting\"\n    /\\ ~cancelled\n    /\\ state' = [state EXCEPT ![\"D\"] = \"new\"]\n    /\\ wait' = {}",
+     "CancelWait ==\n    /\\ state[\"D\"] = \"waiting\"\n    /\\ ~cancelled\n    /\\ state' = [state EXCEPT ![\"D\"] = \"new\"]\n    /\\ wait' = wait",
+     "CancelClearsWait"),
     ("AllocationOrder", "Max(high, live) + 1", "high + 1", "Disjoint"),
     ("AllocationOrder", "Max(high, live) + 1", 'Max(IF mode = "RR" THEN Cut ELSE high, live) + 1', "Disjoint"),
     ("AllocationOrder", "Max(high, ticket[t])", "ticket[t]", "PrivateBatch"),
@@ -302,7 +323,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) < 198 or len({r[0] for r in RULES}) < 36:
+    if len(RULES) < 209 or len({r[0] for r in RULES}) < 38:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

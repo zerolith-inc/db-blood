@@ -4,7 +4,7 @@ namespace zerolith
 // lock waits and nonblocking result sends, but not across idle input gaps.
 // Only the monotonic clock takes part, so a wall clock step is irrelevant.
 @derive(Copy)
-priv struct TimeSlice { start: u64, held: u64 }
+priv struct TimeSlice { start: u64, held: u64, available: u64, credit: u64, policy: u64 }
 
 priv fn deadline(start: u64, available: u64) -> u64 {
     start + std.num.min(available, (std.u64.MAX - start) / 1000000) * 1000000
@@ -24,7 +24,7 @@ priv fn discards_work(c: Client) -> bool needs { parser.PgQuery } {
 priv fn metered(c: Client) -> bool {
     if c.query is .Waiting { return true }
     let input = c.input.view_of()
-    if c.query is .Copying { return pgwire.copy_ends(input) }
+    if c.query is .Copying { return pgwire.copy_work(input) }
     !input.is_empty() && (input[0] == 'Q' || input[0] == 'P' || input[0] == 'E') && pgwire.buffered_query_size(input).is_some()
 }
 
@@ -33,13 +33,25 @@ priv fn begin_meter(mut c: Client, mut e: transactions.Engine) -> bool
     fails { branches.Error } {
     if c.meter.is_some() { return true }
     if !metered(c) { return true }
-    let .Some((_, policy)) = e.policy(c.principal) else { return true }
-    if policy.time_limit.is_none() { return true }
+    let .Some((id, policy)) = e.policy(c.principal) else {
+        c.copy_credit = 0
+        return true
+    }
+    if policy.time_limit.is_none() {
+        c.copy_credit = 0
+        return true
+    }
+    let credit = if c.query is .Copying && c.copy_policy == id { c.copy_credit } else { 0u64 }
+    c.copy_policy = id
+    c.copy_credit = 0
     let hold = e.hold_time(c.principal, 0, 0)?
-    if hold.available == 0 { return !(c.query is .Waiting || c.query is .Copying) && discards_work(c) }
+    if hold.available == 0 && credit == 0 {
+        return !(c.query is .Waiting || c.query is .Copying) && discards_work(c)
+    }
     let start = std.sys.Clock.now()
-    c.meter = .Some(.{ start, held: hold.held })
-    c.session.deadline(deadline(start, hold.available))
+    let base = start + std.num.min(credit, std.u64.MAX - start)
+    c.meter = .Some(.{ start, held: hold.held, available: hold.available, credit, policy: id })
+    c.session.deadline(deadline(base, hold.available))
     true
 }
 
@@ -48,18 +60,28 @@ priv fn begin_meter(mut c: Client, mut e: transactions.Engine) -> bool
 priv fn tick_meter(mut c: Client, mut e: transactions.Engine, done: bool) -> bool
     needs { std.sys.Fs, std.sys.Clock, commit.Events } fails { branches.Error } {
     let .Some(slice) = c.meter else { return true }
-    let used = std.num.max(1u64, (std.sys.Clock.now() - slice.start + 999999) / 1000000)
+    let elapsed = std.sys.Clock.now() - slice.start
+    let used = if elapsed > slice.credit {
+        (elapsed - slice.credit + 999999) / 1000000
+    } else if slice.credit == 0 { 1u64 } else { 0u64 }
     if !done {
         let hold = e.hold_time(c.principal, slice.held, used)?
-        if used < hold.available {
-            c.meter = .Some(.{ start: slice.start, held: hold.held })
-            c.session.deadline(deadline(slice.start, hold.available))
+        if used < hold.available || (used == 0 && elapsed < slice.credit) {
+            c.meter = .Some(.{ start: slice.start, held: hold.held, available: hold.available, credit: slice.credit, policy: slice.policy })
+            let base = slice.start + std.num.min(slice.credit, std.u64.MAX - slice.start)
+            c.session.deadline(deadline(base, hold.available))
             return true
         }
     }
     e.finish_time(c.principal, slice.held, used)?
     c.meter = .None
     c.session.deadline(0)
+    if done && c.query is .Copying && used <= slice.available {
+        c.copy_policy = slice.policy
+        c.copy_credit = slice.credit + used * 1000000 - elapsed
+    } else {
+        c.copy_credit = 0
+    }
     done
 }
 

@@ -2,20 +2,18 @@ namespace branches
 
 // The catalog contains only validated cuts in increasing publication order.
 priv fn node_index(c: Catalog, cut: u64) -> u64 {
+    if c.index.nodes.len() == c.nodes.len() && c.index.nodes.get_cloned(cut) is .Some(i) &&
+        c.nodes[i].id == cut { return i }
     c.nodes.view_of().partition_point { node => node.id < cut }
 }
 
-priv fn lower_bound(changes: Vec<types.Change>, key: Vec<u8>) -> u64 {
-    changes.view_of().partition_point { row => row.key.cmp(key) is .Less }
-}
-
 priv fn sorted(changes: Vec<types.Change>) -> Vec<types.Change> {
-    let latest: std.BTreeMap<Vec<u8>, Option<Vec<u8>>> = std.BTreeMap.new()
-    for row in changes {
-        latest.insert(row.key.clone(), row.value.clone())
+    let latest: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new()
+    for i in 0..changes.len() {
+        latest.insert(changes[i].key.clone(), i)
     }
     let rows: Vec<types.Change> = []
-    latest.for_each { key, value => rows.push(.{ key: key.clone(), value: value.clone() }) }
+    latest.for_each { _, i => rows.push(changes[i].clone()) }
     rows
 }
 
@@ -25,38 +23,56 @@ priv fn get(c: Catalog, cut: u64, key: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 priv fn visible_value(c: Catalog, cut: u64, key: Vec<u8>) -> Option<(u64, Vec<u8>)> {
-    let at = cut
-    while at != 0 {
-        let i = node_index(c, at)
-        let j = lower_bound(c.nodes[i].changes, key)
-        if j < c.nodes[i].changes.len() && c.nodes[i].changes[j].key == key {
-            let .Some(value) = c.nodes[i].changes[j].value else { return .None }
-            return .Some((c.nodes[i].branch, value.clone()))
-        }
-        at = c.nodes[i].prior
-    }
-    .None
+    let hit = revision(c, cut, key)?
+    let node = c.nodes[hit.node]
+    let .Some(value) = node.changes[hit.row].value else { return .None }
+    .Some((node.branch, value.clone()))
 }
 
-// Walk newest first. Keep the first entry even when it deletes the key,
-// so neither a range scan nor a diff can see through to an older value.
+// Visit each branch at its captured cut. On the base branch only revisions
+// strictly above the common cut belong to the delta.
+@derive(Copy)
+priv enum RangeResult { Complete, Unrelated, Stopped }
+
+priv fn visit_range(c: Catalog, cut: u64, base: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    visit: |Vec<u8>, Vec<Revision>, u64| -> bool) -> RangeResult {
+    let lo = std.Bound.Included(lower.clone())
+    let hi: std.Bound<Vec<u8>> = match upper {
+        .Some(key) => .Excluded(key.clone()),
+        .None => .Unbounded,
+    }
+    let at = cut
+    while at > base {
+        let branch = c.nodes[node_index(c, at)].branch
+        let .Some(line) = c.index.branches.get_view(branch) else { return .Unrelated }
+        let stopped = false
+        line.slots.for_each_range(lo, hi) { key, slot =>
+            if stopped { return }
+            let history = line.histories[slot]
+            let end = revision_end(c, history, at)
+            if end > 0 && c.nodes[history[end - 1].node].id > base && visit(key, history, end) { stopped = true }
+        }
+        if stopped { return .Stopped }
+        if branch <= base {
+            if c.nodes[node_index(c, base)].branch == branch { return .Complete }
+            return .Unrelated
+        }
+        at = parent_cut(c, branch)
+    }
+    if at == base { .Complete } else { .Unrelated }
+}
+
+// A tombstone shadows older values just like a put.
 priv fn overlay(c: Catalog, cut: u64, base: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
     -> std.BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+    if c.index.nodes.is_empty() { return overlay(indexed(c.clone()), cut, base, lower, upper) }
     let latest: std.BTreeMap<Vec<u8>, Option<Vec<u8>>> = std.BTreeMap.new()
-    let at = cut
-    while at != base {
-        let i = node_index(c, at)
-        let start = lower_bound(c.nodes[i].changes, lower)
-        let end = match upper {
-            .Some(key) => lower_bound(c.nodes[i].changes, key),
-            .None => c.nodes[i].changes.len(),
+    let _ = visit_range(c, cut, base, lower, upper) { key, history, end =>
+        if !latest.contains(key) {
+            let hit = history[end - 1]
+            latest.insert(key.clone(), c.nodes[hit.node].changes[hit.row].value.clone())
         }
-        for j in start..end {
-            if !latest.contains(c.nodes[i].changes[j].key) {
-                latest.insert(c.nodes[i].changes[j].key.clone(), c.nodes[i].changes[j].value.clone())
-            }
-        }
-        at = c.nodes[i].prior
+        false
     }
     latest
 }
@@ -94,15 +110,17 @@ priv fn net(c: Catalog, cut: u64, base: u64) -> Vec<Delta> {
 }
 
 priv fn common_base(c: Catalog, left: u64, right: u64) -> u64 {
-    // Each predecessor is strictly earlier. Advance only the newer side
-    // until the cuts coincide, even if distinct cuts have identical values.
+    // Branch IDs increase at every fork. Advance the newer branch to
+    // its parent until both cuts lie on the same linear timeline.
     let a = left
     let b = right
-    while a != b {
-        if a > b { a = c.nodes[node_index(c, a)].prior }
-        else { b = c.nodes[node_index(c, b)].prior }
+    loop {
+        let x = c.nodes[node_index(c, a)].branch
+        let y = c.nodes[node_index(c, b)].branch
+        if x == y { return std.num.min(a, b) }
+        if x > y { a = parent_cut(c, x) }
+        else { b = parent_cut(c, y) }
     }
-    a
 }
 
 priv fn diff(c: Catalog, left: u64, right: u64) -> Diff {

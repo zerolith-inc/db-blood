@@ -69,10 +69,8 @@ pub fn validate_vote_entries(accepted: u64, entries: Vec<Vec<u8>>) fails { Error
     }
 }
 
-// The candidate and the disk validator use the same order. A
-// follower can install only a vote from its already promised leader.
-pub fn Adoption.select_peer(vote: Adoption, database: types.DatabaseId, id: u8, current: MemberImage)
-    -> bool fails { Error } {
+priv fn select_peer_prefix(vote: Adoption, database: types.DatabaseId, id: u8, current: MemberImage,
+                           count: u64, matched_vote: u64) -> bool fails { Error } {
     if vote.format != 4 || vote.database != std.enc.hex_str(database.bytes) ||
         vote.id < 1 || vote.id > 3 || vote.id == id || vote.promised != current.promised ||
         vote.accepted > vote.promised.epoch { fail Error.Invalid }
@@ -82,8 +80,18 @@ pub fn Adoption.select_peer(vote: Adoption, database: types.DatabaseId, id: u8, 
         return true
     }
     if vote.accepted != current.accepted { return vote.accepted > current.accepted }
-    if !covers(vote.entries, current, std.num.min(current.entries.len(), vote.entries.len())) { fail Error.Corrupt }
-    vote.entries.len() > current.entries.len()
+    if matched_vote < std.num.min(count, vote.entries.len()) { fail Error.Corrupt }
+    vote.entries.len() > count
+}
+
+// The candidate and the disk validator use the same order. A
+// follower can install only a vote from its already promised leader.
+pub fn Adoption.select_peer(vote: Adoption, database: types.DatabaseId, id: u8, current: MemberImage)
+    -> bool fails { Error } {
+    let limit = std.num.min(current.entries.len(), vote.entries.len())
+    let matched = 0u64
+    while matched < limit && current.entries[matched] == vote.entries[matched] { matched += 1 }
+    select_peer_prefix(vote, database, id, current, current.entries.len(), matched)?
 }
 
 pub fn MemberImage.retains(current: MemberImage, entries: Vec<Vec<u8>>) -> bool {
@@ -116,33 +124,64 @@ priv fn prepare_member(mut journal: Journal, owner: Owner, id: u8, mut blocks: V
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let .Ok(next) = try member_image(blocks) else { fail Error.Invalid }
     let current = member_image(journal.blocks()?, true)?
-    for event in journal.tail()? { current.apply(id, event)? }
+    let count = current.entries.len()
+    let matched_next = 0u64
+    while matched_next < count && matched_next < next.entries.len() &&
+        current.entries[matched_next] == next.entries[matched_next] {
+        matched_next += 1
+    }
+    let matched_vote = 0u64
+    if source is .Some(vote) {
+        while matched_vote < count && matched_vote < vote.entries.len() &&
+            current.entries[matched_vote] == vote.entries[matched_vote] {
+            matched_vote += 1
+        }
+    }
+    current.entries.clear()
+    journal.replay_tail { event =>
+        let next_phase = transition(phase(current, id), event.is_empty()) ?? fail Error.Corrupt
+        current.pending = next_phase == .Pending
+        if !event.is_empty() {
+            if matched_next == count && count < next.entries.len() && next.entries[count] == event {
+                matched_next += 1
+            }
+            if source is .Some(vote) && matched_vote == count && count < vote.entries.len() &&
+                vote.entries[count] == event {
+                matched_vote += 1
+            }
+            count += 1
+        } else if !current.pending {
+            current.published = .Some(count)
+        }
+    }?
     if next.promised.epoch < current.promised.epoch ||
         (next.promised.epoch == current.promised.epoch && next.promised != current.promised) ||
         next.accepted < current.accepted { fail Error.Invalid }
     if next.cluster != current.cluster && !current.joins(next.cluster) { fail Error.Invalid }
 
     let minimum = std.num.max(current.minimum, current.published ?? 0)
-    if current.pending { minimum = current.entries.len() }
+    if current.pending { minimum = count }
     if current.accepted != 0 && current.accepted == current.promised.epoch && id != current.promised.leader {
         // A follower accepting the leader's entries is the second disk.
-        minimum = current.entries.len()
+        minimum = count
     }
     if next.accepted > current.accepted {
         if next.accepted != next.promised.epoch { fail Error.Invalid }
         if source is .Some(vote) {
             if next.promised != current.promised { fail Error.Invalid }
-            let peer = vote.select_peer(owner.database, id, current)?
-            if next.entries != (if peer { vote.entries } else { current.entries }) { fail Error.Invalid }
-            if !covers(next.entries, current, minimum) { fail Error.Corrupt }
+            let peer = select_peer_prefix(vote, owner.database, id, current, count, matched_vote)?
+            if peer {
+                if next.entries != vote.entries { fail Error.Invalid }
+            } else if next.entries.len() != count || matched_next != count { fail Error.Invalid }
+            if minimum > next.entries.len() || matched_next < minimum { fail Error.Corrupt }
         } else if current.promised.epoch != 0 || !first_follower(next, id) {
             fail Error.Invalid
         }
     } else if next.accepted != next.promised.epoch {
-        if next.entries != current.entries { fail Error.Invalid }
+        if next.entries.len() != count || matched_next != count { fail Error.Invalid }
     } else {
         if current.pending || current.published.is_some() ||
-            !covers(next.entries, current, current.entries.len()) { fail Error.Invalid }
+            count > next.entries.len() || matched_next < count { fail Error.Invalid }
     }
     if minimum != 0 {
         let floor = Vec.with_capacity_u8(20)

@@ -27,7 +27,8 @@ def incomplete(schedules, events):
     """Name each schedule without a completed client call or a durable position."""
     calls = {e["schedule"] for e in events if e["kind"] != "position" and "returned" in e and "error" not in e}
     positions = {e["schedule"] for e in events if e["kind"] == "position"}
-    return [name for name in schedules if name not in calls & positions]
+    complete = calls & positions
+    return [name for name in schedules if name not in complete]
 
 
 class History:

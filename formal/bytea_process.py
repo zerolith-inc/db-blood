@@ -1,33 +1,10 @@
 """Run bytea acceptance on PostgreSQL 18.7 and the authenticated local server."""
-from pathlib import Path
-import runpy
 import sys
-import tempfile
 
-import psycopg
 from psycopg import pq
 
-local = runpy.run_path(str(Path(__file__).with_name("local_process.py")))
-client = local["client"]
-
-
-def check(stage, expected, actual):
-    if expected != actual:
-        raise AssertionError((stage, expected, actual))
-
-
-def command(conn, sql, tag, *, params=None, types=None, formats=None, state="IDLE"):
-    result = conn.pgconn.exec_params(sql.encode(), params, types, formats)
-    error = result.error_field(pq.DiagnosticField.SQLSTATE)
-    check(sql, (tag, state), ((error or result.command_status).decode(), conn.info.transaction_status.name))
-    return result
-
-
-def values(result, columns):
-    check("fields", columns, [(result.fname(i), result.ftype(i), result.fsize(i), result.fformat(i))
-                              for i in range(result.nfields)])
-    return [[result.get_value(i, j) for j in range(result.nfields)] for i in range(result.ntuples)]
-
+from harness.probe import run
+from harness.sql import check, command, values
 
 DATA = [b"\0\xff", None, b"", bytes(range(256)), b"\0A", b"A\\\xff"]
 
@@ -76,26 +53,6 @@ def exercise(conn):
     check("bytewise order", [[br"\x"], [br"\x00"], [br"\xff"]],
           values(command(conn, "SELECT b FROM binary_keys ORDER BY b", "SELECT 3"), [(b"b", 17, -1, 0)]))
     readback(conn)
-
-
-def run(executable, workload, recovered):
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        with local["postgres_reference"](root, port):
-            dsn = client["local_dsn"](local["HOST"], port)
-            with psycopg.connect(dsn, autocommit=True) as reference:
-                workload(reference)
-            with psycopg.connect(dsn, autocommit=True) as fresh:
-                recovered(fresh)
-        print("PostgreSQL 18.7 matched", flush=True)
-        if executable is None:
-            return
-        for action in (workload, recovered):
-            with local["running"](executable, root / "db", local["free_port"]()) as (_, conn):
-                action(conn)
-        print("Blood matched before and after restart")
 
 
 if __name__ == "__main__":

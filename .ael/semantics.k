@@ -127,6 +127,7 @@ impl.Bind(ref.flow("pg_reference")) {
         impl.file("formal/postgres/queries.jsonl", purpose = "Freeze the SQL, text results, column metadata, command tags, errors and transaction states observed on PostgreSQL 18.7."),
         impl.file("formal/postgres/sessions.jsonl", purpose = "Freeze cursor, savepoint, prepared plan, DDL, MERGE, diagnostic and relational expression outcomes."),
         impl.file("formal/postgres/boundaries.jsonl", purpose = "Compare scalar, container, recursive, aggregate, join and window boundaries."),
+        impl.file("formal/postgres/query_surface_process.py", purpose = "Compare window counts across the work limit with NULLs, changing frames, partitions and exclusions on both servers."),
         impl.file("formal/postgres/migrations.jsonl", purpose = "Check referential actions, identity progress, validation, dependencies and remaining state."),
         impl.file("formal/postgres/catalog.jsonl", purpose = "Check transactional metadata, cached statement execution, privileges and row policies."),
         impl.file("formal/postgres/queries.py", purpose = "Replay each simple Query and compare every response before ReadyForQuery."),

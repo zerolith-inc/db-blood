@@ -14,6 +14,8 @@ import tempfile
 
 import psycopg
 
+from harness.local import postgres_reference
+
 workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
 local, api, cli, sql, catalog, check = (workspace[key] for key in ("local", "api", "cli", "sql", "catalog", "check"))
 
@@ -560,7 +562,7 @@ def typed(exe, root):
     store = root / "databases"
     store.mkdir(mode=0o700)
     os.environ["ZEROLITH_DATABASES_DIR"] = str(store)
-    with local["postgres_reference"](root, reference), \
+    with postgres_reference(root, reference), \
             closing(psycopg.connect(host=local["HOST"], port=reference, user="postgres", dbname="main", autocommit=True)) as oracle:
         for statement in TYPED:
             oracle.execute(statement)

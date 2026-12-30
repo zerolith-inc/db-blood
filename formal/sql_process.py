@@ -1,17 +1,15 @@
 """M5 local retained_fork_recovery: real SQL, checkpoint GC and a surviving WAL."""
-from pathlib import Path
 import resource
-import runpy
 import shutil
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 # Both probes use kvcheck.Gate and refuse a second opener while paused.
-process = runpy.run_path(str(Path(__file__).with_name("branch_process.py")))
-interrupt, invoke = process["interrupt"], process["invoke"]
+from harness.process import compare, interrupt, invoke
 
 
 def verified(version, edits=0):
@@ -27,7 +25,7 @@ def check_head(data, commits, size):
     # Each new WAL generation starts at zero. ZHD2 stores the local version
     # and required prefix length after its magic and two 16-byte IDs.
     assert len(data) == 60 and data.startswith(b"ZHD2")
-    process["compare"]("WAL head", struct.unpack_from("<QQ", data, 36), (commits, size))
+    compare("WAL head", struct.unpack_from("<QQ", data, 36), (commits, size))
 
 
 def inspect_wal(db):
@@ -60,8 +58,8 @@ def stale_checkpoint(db, version):
 def short_write(db, frame, version):
     # Cap the actual append just before the second encoded heap row. The
     # writer must observe a short write, with no commit marker or ACK.
-    assert frame.count(b"ZCR1") == 2
-    limit = frame.rindex(b"ZCR1")
+    assert frame.count(b"ZCR2") == 2
+    limit = frame.rindex(b"ZCR2")
     prefix = frame[:limit]
     assert b"wal_only" in prefix and b"CMIT" not in prefix
     manifest, head, wal = db / "current.v3", db / "log2-1/head.v2", db / "log2-1/wal.v2"

@@ -1,14 +1,12 @@
 """Compare named regclass portals across temporary namespace changes."""
 import os
-from pathlib import Path
-import runpy
 import socket
 import sys
 
-probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
-check, command = probe["check"], probe["command"]
-frames = probe["local"]["frames"]
-wire = frames["wire"]
+from harness import wire
+from harness.probe import run
+from harness.sql import check, command
+
 ONE = "SELECT 'x'::regclass::oid AS a"
 PAIR = ONE + ", 'y'::regclass::oid AS b"
 
@@ -36,21 +34,21 @@ def exercise(conn):
         sock.settimeout(5)
 
         def exchange(request, *expected):
-            sock.sendall(request + wire["message"](b"S"))
+            sock.sendall(request + wire.message(b"S"))
             for frame in (*expected, (b"Z", b"T")):
-                check(request, frame, frames["receive"](reader))
+                check(request, frame, wire.receive(reader))
 
         def bind(portal, sql):
-            exchange(wire["parse"](portal, sql) + wire["bind"](portal, portal),
-                     wire["PARSED"], wire["BOUND"])
+            exchange(wire.parse(portal, sql) + wire.bind(portal, portal),
+                     wire.PARSED, wire.BOUND)
 
         def shadow(name):
             sql = f"CREATE TEMP TABLE {name}(k bigint PRIMARY KEY)"
-            exchange(wire["message"](b"Q", wire["string"](sql)), wire["complete"]("CREATE TABLE"), (b"Z", b"T"))
+            exchange(wire.query(sql), wire.complete("CREATE TABLE"), (b"Z", b"T"))
             return origin(conn, name, "INTRANS")
 
         def execute(portal, *oids):
-            exchange(wire["execute"](portal), wire["row"](*oids), wire["complete"]("SELECT 1"))
+            exchange(wire.execute(portal), wire.row(*oids), wire.complete("SELECT 1"))
 
         bind("single", ONE)
         bind("before", PAIR)
@@ -68,4 +66,4 @@ def exercise(conn):
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, readback)
+    run(sys.argv[1], exercise, readback)

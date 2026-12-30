@@ -1,0 +1,149 @@
+namespace transactions
+
+@tag("native")
+test "transaction lookup rejects gaps and completed endpoints" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.abort(b)?
+        for missing in [0u64, b, c + 1, std.u64.MAX] {
+            assert (try e.has_writes(missing)) is .Err(Error.Invalid)
+        }
+        assert !e.has_writes(a)? && !e.has_writes(c)?
+        e.abort(a)?
+        assert (try e.has_writes(a)) is .Err(Error.Invalid)
+        e.abort(c)?
+        assert (try e.has_writes(c)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "reservation maxima follow concurrent aborts and private serial retries across savepoints" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        put(mut e, a, 1, 1)?
+        assert e.reserve_range(a, [3], 2)? == .Some(0)
+        e.end_statement(a)?
+        e.start(b, 1)?
+        assert e.reserve_range(b, [3], 4)? == .Some(2)
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [3], 1)? == .Some(6)
+        for slot in 0..40 {
+            assert e.next_serial(a, 1, [1], [2], slot)? == .Some((slot + 1).to_i64())
+        }
+        assert e.next_serial(a, 1, [1], [2], 3)? == .Some(4)
+        e.end_statement(a)?
+        e.rollback_to(a, "s")?
+        e.abort(b)?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [3], 1)? == .Some(2)
+        assert e.next_serial(a, 1, [1], [2], 3)? == .Some(41)
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(1)
+        assert e.db.latest(0, [2])? == .Some(counter_bytes(41))
+        assert e.db.latest(0, [3])? == .Some(counter_bytes(3))
+    }
+}
+
+@tag("native")
+test "a bound scan sees earlier edits through repeated updates and rollback in both namespaces" {
+    for temporary in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let tx = e.begin(0, .ReadCommitted, false)?
+            e.start_at(tx, 1)?
+            e.use_temporary(tx, temporary)?
+            for k in 0..48 { put(mut e, tx, k.to_u8(), 1)? }
+            e.end_statement(tx)?
+            e.start_at(tx, 1)?
+            e.hold_portal(tx, "early")?
+            e.start_at(tx, 1)?
+            e.use_temporary(tx, temporary)?
+            for n in 2..30 { put(mut e, tx, 20, n.to_u8())? }
+            e.end_statement(tx)?
+            e.savepoint(tx, "s")?
+            e.start_at(tx, 1)?
+            e.use_temporary(tx, temporary)?
+            for n in 30..60 { put(mut e, tx, 20, n.to_u8())? }
+            assert e.lock(tx, [20], .Wait)? is .Locked(_)
+            e.stage(tx, .{ key: [20], value: .None })?
+            e.end_statement(tx)?
+            e.start_at(tx, 1)?
+            e.use_temporary(tx, temporary)?
+            assert e.scan(tx, [20], .Some([21]))?.is_empty()
+            e.end_statement(tx)?
+            e.rollback_to(tx, "s")?
+            e.start_portal_at(tx, 1, "early")?
+            e.use_temporary(tx, temporary)?
+            assert e.scan(tx, [20], .Some([21]))? == [.{ key: [20], value: .Some([1]) }]
+            e.end_statement(tx)?
+            e.start_at(tx, 1)?
+            e.use_temporary(tx, temporary)?
+            assert e.get(tx, [20])? == .Some([29])
+            assert e.scan(tx, [20], .Some([21]))? == [.{ key: [20], value: .Some([29]) }]
+            e.abort(tx)?
+        }
+    }
+}
+
+@tag("native")
+test "overlapping serializable reads preserve gaps, upper bounds and phantoms after rollback" {
+    for key in [2u8, 5, 6, 7, 8, 20] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let a = e.begin(0, .Serializable, false)?
+            let b = e.begin(0, .ReadCommitted, false)?
+            e.savepoint(a, "s")?
+            e.start(a, 1)?
+            assert e.scan(a, [4], .Some([6]))?.is_empty()
+            assert e.scan(a, [2], .Some([5]))?.is_empty()
+            assert e.scan(a, [3], .Some([4]))?.is_empty()
+            assert e.scan(a, [8], .None)?.is_empty()
+            e.end_statement(a)?
+            e.rollback_to(a, "s")?
+            e.start(b, 1)?
+            put(mut e, b, key, 1)?
+            e.end_statement(b)?
+            assert e.commit_tx(b, 2)? == .Published(1)
+            e.start(a, 2)?
+            put(mut e, a, 1, 1)?
+            e.end_statement(a)?
+            if key == 6 || key == 7 { assert e.commit_tx(a, 3)? == .Published(2) }
+            else { assert (try { let _ = e.commit_tx(a, 3)?; false } catch { Error.Serialization => true, _ => ? }) }
+        }
+    }
+}
+
+@tag("native")
+test "portal cleanup reports a missing reader after releasing sibling pins" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let tx = e.begin(0, .ReadCommitted, false)?
+        e.start_at(tx, 1)?
+        let first = e.active[index(e, tx)?].reader
+        e.hold_portal(tx, "first")?
+        e.start_at(tx, 1)?
+        let second = e.active[index(e, tx)?].reader
+        e.hold_portal(tx, "second")?
+        e.db.finish(first)?
+        assert (try { e.abort(tx)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert (try e.db.cut(second)) is .Err(branches.Error.Invalid)
+        e.abort(tx)?
+    }
+}
