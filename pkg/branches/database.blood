@@ -205,26 +205,60 @@ priv fn validate_batch_charge(mut spent: Vec<WorkCharge>, charge: WorkCharge) fa
 
 pub fn Database.observed_time(db: Database) -> u64 { db.observed }
 
-priv fn prepare_batch_frames(mut db: Database, now: u64, writes: [BatchWrite]) -> (Vec<Edit>, Vec<Vec<u8>>)
+priv fn validate_writes(mut db: Database, now: u64, writes: [BatchWrite]) -> u64
     needs { std.sys.Fs, commit.Events } fails { Error } {
     if writes.len() > 1 && !(db.journal is .Local(_)) { fail Error.Invalid }
     start_publication(mut db, now)?
     let base = db.catalog.version
     if base + 1 != db.catalog.times.len() || writes.len() > std.u64.MAX - base { fail Error.Invalid }
+    let spent = db.catalog.spent.clone()
+    for w in writes {
+        if w.changes.is_empty() { fail Error.Invalid }
+        if w.actor is .Some(actor) && !valid_actor(actor) { fail Error.Invalid }
+        let root_i = live_root(db.catalog, w.branch)?
+        if expired(db.catalog.live[root_i], now) { fail Error.Invalid }
+        if w.charge is .Some(charge) { validate_batch_charge(mut spent, charge)? }
+    }
+    base
+}
+
+priv fn build_frame(w: BatchWrite, version: u64, now: u64) -> (Edit, Vec<u8>) fails { Error } {
+    let edit = prepare_batch_write(w)?
+    let data = encode_edit(version, now, edit)?
+    if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
+    (move edit, move data)
+}
+
+priv fn serial_frames(writes: [BatchWrite], base: u64, now: u64) -> (Vec<Edit>, Vec<Vec<u8>>) fails { Error } {
     let edits: Vec<Edit> = Vec.with_capacity(writes.len())
     let frames: Vec<Vec<u8>> = Vec.with_capacity(writes.len())
-    let spent = db.catalog.spent.clone()
-    for idx in 0..writes.len() {
-        let edit = prepare_batch_write(writes[idx])?
-        if sql_actor(edit) is .Some(actor) && !valid_actor(actor) { fail Error.Invalid }
-        let root_i = live_root(db.catalog, writes[idx].branch)?
-        if expired(db.catalog.live[root_i], now) { fail Error.Invalid }
-        if edit is .ChargedWrite { charge, .. } { validate_batch_charge(mut spent, charge)? }
-        let version = base + 1 + idx
-        let data = encode_edit(version, now, edit)?
-        if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
-        frames.push(move data)
+    for i in 0..writes.len() {
+        let (edit, data) = build_frame(writes[i], base + 1 + i, now)?
         edits.push(move edit)
+        frames.push(move data)
+    }
+    (move edits, move frames)
+}
+
+// Do not schedule a task per point write, or for one large transaction
+// surrounded by small ones. Only the local reactor has a bounded chunk.
+priv fn local_frames(writes: [BatchWrite], base: u64, now: u64) -> (Vec<Edit>, Vec<Vec<u8>>)
+    needs { std.tasks.Tasks } fails { Error } {
+    let large = 0u64
+    for w in writes { if w.changes.len() >= 64 { large += 1 } }
+    if large < 2 || std.tasks.Tasks.width() < 2 { return serial_frames(writes, base, now)? }
+    // The workers borrow only immutable input. The join returns records
+    // in assigned version order, before any journal ownership transfer.
+    let results = std.tasks.for_n_bounded(writes.len(), 4) { i =>
+        try build_frame(writes[i], base + 1 + i, now)
+    }
+    let edits: Vec<Edit> = Vec.with_capacity(writes.len())
+    let frames: Vec<Vec<u8>> = Vec.with_capacity(writes.len())
+    for result in move results {
+        match move result {
+            .Ok((edit, data)) => { edits.push(move edit); frames.push(move data) },
+            .Err(err) => fail err,
+        }
     }
     (move edits, move frames)
 }
@@ -238,7 +272,8 @@ priv fn admit_prepared_frames(journal: Journal, frames: [Vec<u8>], reserved: u64
 pub fn Database.can_write_batch(mut db: Database, now: u64, writes: [BatchWrite]) -> bool
     needs { std.sys.Fs, commit.Events } fails { Error } {
     if writes.is_empty() { return true }
-    let (_, frames) = prepare_batch_frames(mut db, now, writes)?
+    let base = validate_writes(mut db, now, writes)?
+    let (_, frames) = serial_frames(writes, base, now)?
     admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines))
 }
 
@@ -247,7 +282,8 @@ pub fn Database.can_write_batch(mut db: Database, now: u64, writes: [BatchWrite]
 pub fn Database.write_batch(mut db: Database, now: u64, writes: [BatchWrite]) -> Vec<u64>
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
     if writes.is_empty() { return [] }
-    let (edits, frames) = prepare_batch_frames(mut db, now, writes)?
+    let base = validate_writes(mut db, now, writes)?
+    let (edits, frames) = serial_frames(writes, base, now)?
     if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) { fail Error.Capacity }
     db.ready = false
     if frames.len() == 1 {
@@ -262,9 +298,10 @@ pub struct PreparedPublication { priv edits: Vec<Edit>, priv base: u64, priv now
 
 pub fn Database.prepare_local(mut db: Database, now: u64, writes: [BatchWrite])
     -> (PreparedPublication, commit.Journal, Vec<Vec<u8>>)
-    needs { std.sys.Fs, commit.Events } fails { Error } {
+    needs { std.sys.Fs, commit.Events, std.tasks.Tasks } fails { Error } {
     if writes.is_empty() || !(db.journal is .Local(_)) { fail .Invalid }
-    let (edits, frames) = prepare_batch_frames(mut db, now, writes)?
+    let base = validate_writes(mut db, now, writes)?
+    let (edits, frames) = local_frames(writes, base, now)?
     if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) { fail .Capacity }
     let publication = PreparedPublication { edits: move edits, base: db.catalog.version, now }
     let log = detach_local(mut db.journal)?
