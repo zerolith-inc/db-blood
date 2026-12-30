@@ -17,7 +17,8 @@ from urllib.parse import quote
 
 import psycopg
 
-from harness.sql import local_dsn, psql
+from harness.process import admin_api as api, zerolith_cli as cli
+from harness.sql import expect_raises, local_dsn, psql
 
 HERE = Path(__file__).resolve().parent
 local = runpy.run_path(str(HERE / "local_process.py"))
@@ -34,44 +35,32 @@ def check_sequence(observed, expected):
     """Check the real sequence first, then lose or transpose one response."""
     check(observed, expected)
     for damaged in (observed[:1] + observed[2:], [observed[1], observed[0], *observed[2:]]):
-        try:
-            check(damaged, expected)
-        except AssertionError:
-            continue
-        raise AssertionError("missing or transposed response accepted")
+        expect_raises(AssertionError, check, damaged, expected)
 
 
-def api(method, path, status, body=None, token=None):
-    with closing(http.client.HTTPConnection("localhost", timeout=5)) as conn:
-        conn.sock = socket.socket(socket.AF_UNIX)
-        conn.sock.settimeout(5)
-        conn.sock.connect(os.environ["ZEROLITH_ADMIN_SOCKET"])
-        payload = json.dumps(body).encode() if body is not None else None
-        headers = {"Content-Type": "application/json"}
-        if token is not None:
-            headers["Authorization"] = f"Bearer {token}"
-        conn.request(method, path, payload, headers)
-        # Keep the socket open locally. HTTPConnection.getresponse can detach
-        # it on Connection: close, hiding trailing bytes and missing EOF.
-        with conn.sock.makefile("rb") as stream:
-            check(stream.readline().split()[:2], [b"HTTP/1.1", str(status).encode()])
-            headers = http.client.parse_headers(stream)
-            check(headers.get_all("Content-Type"), ["application/json"])
-            check(headers.get_all("Connection"), ["close"])
-            raw = stream.read()
-            check(headers.get_all("Content-Length"), [str(len(raw))])
-        return json.loads(raw)
+def operator_state(root):
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    return state
 
 
-def cli(*args, error=None, token=None, executable=None):
-    env = os.environ if token is None else os.environ | {"ZEROLITH_TOKEN": token}
-    result = subprocess.run([executable or sys.argv[1], *args, "--json"], env=env, capture_output=True, timeout=10)
-    if (result.returncode == 0) != (error is None) or result.returncode < 0:
-        raise AssertionError((args, result))
-    body = json.loads(result.stdout)
-    if error:
-        check(body["code"], error)
-    return body
+def directories(root):
+    local["configure"](root)
+    data = root / "db"
+    data.mkdir(mode=0o700)
+    operator_state(root)
+    return data, local["free_port"]()
+
+
+def database_path():
+    return "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+
+
+def check_secrets(data, state, secrets):
+    for secret in secrets:
+        check(all(secret.encode() not in path.read_bytes() for directory in (state, data)
+                  for path in directory.rglob("*") if path.is_file()), True)
 
 
 def long_request_ids(prefix):
@@ -105,16 +94,17 @@ def early_errors(executable, root):
     check(b"ZEROLITH_ADMIN_SOCKET" in diagnostic, True)
     env["ZEROLITH_ADMIN_SOCKET"] = str(root / "absent.sock")
     run(named, 1, dict(code="unavailable", request_id="existing", retry="same_request_id"))
-    run([*create, "--request-id", "job", "--json"], 2, dict(invalid, request_id="job"))
-    run([*named, "--unknown"], 2, dict(invalid, request_id="existing"))
+    show = ["request", "show", "job"]
+    for key, args in (("job", [*create, "--request-id", "job", "--json"]), ("existing", [*named, "--unknown"])):
+        run(args, 2, dict(invalid, request_id=key))
     for args in [
         [*create[:-1], "--request-id=job", "--json"],
         [*create[:-1], "--request-id", "job", "--json"],
-        ["request", "show", "job", "--unknown", "--json"],
-        ["request", "show", "job", "--json", "--from", "main"],
-        ["request", "show", "job", "--json", "--from", "-"],
-        ["--from", "main", "request", "show", "job", "--json"],
-        ["--json", "request", "show", "job", "--unknown"],
+        [*show, "--unknown", "--json"],
+        [*show, "--json", "--from", "main"],
+        [*show, "--json", "--from", "-"],
+        ["--from", "main", *show, "--json"],
+        ["--json", *show, "--unknown"],
     ]:
         run(args, 2, dict(invalid, request_id="job"))
     run(["request", "show", "-", "--json", "--from", "main"], 2, dict(invalid, request_id="-"))
@@ -133,12 +123,12 @@ def early_errors(executable, root):
         [*named, "--request-id=existing"],
         [*named, "--request-id", "other"],
         [*named, "--request-id"],
-        ["request", "show", "job", "--request-id=other", "--json"],
-        ["--request-id=other", "request", "show", "job", "--json"],
-        ["request", "show", "job", "--unknown", "--request-id=other", "--json"],
-        ["request", "show", "job", "--json", "--", "other"],
-        ["request", "show", "job", "other", "--json"],
-        ["request", "show", "job", "-", "--json"],
+        [*show, "--request-id=other", "--json"],
+        ["--request-id=other", *show, "--json"],
+        [*show, "--unknown", "--request-id=other", "--json"],
+        [*show, "--json", "--", "other"],
+        [*show, "other", "--json"],
+        [*show, "-", "--json"],
         ["request", "show", "--unknown", "--json"],
         ["request", "show", "--from", "main", "--json"],
         [*create, "--json", "--", "--request-id=fake"],
@@ -199,12 +189,7 @@ def revoked_view(conn):
 
 
 def historical(executable, root):
-    local["configure"](root)
-    data, state = root / "db", root / "state"
-    for directory in (data, state):
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    port = local["free_port"]()
+    data, port = directories(root)
 
     def connect(name):
         return closing(psycopg.connect(dsn(port, name), autocommit=True))
@@ -364,11 +349,9 @@ def reserved_startups(proc, port):
 
 def list_pages(executable, root):
     local["configure"](root)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"),
-                      ZEROLITH_STATE_DIR=str(root / "state"))
-    (root / "state").mkdir(mode=0o700)
+    operator_state(root)
     with local["running"](executable, root / "db", local["free_port"]()) as (proc, admin):
-        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        base = database_path()
         check(api("GET", base + "/snapshots", 200), {"snapshots": []})
         names = ["\x01" * 254 + str(i) for i in range(3)]
         for kind, key, other in [("branch", "branches", "snapshots"), ("snapshot", "snapshots", "branches")]:
@@ -399,13 +382,8 @@ def list_pages(executable, root):
 
 
 def replay(executable, root):
-    local["configure"](root)
-    data, state = root / "db", root / "state"
-    state.mkdir(mode=0o700)
-    data.mkdir(mode=0o700)
+    data, port = directories(root)
     endpoint = root / "operator.sock"
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(endpoint), ZEROLITH_STATE_DIR=str(state))
-    port = local["free_port"]()
     seed, _, edits = diffs["CASES"]["demo"]
     divergent = diffs["CASES"]["divergent"]
     check((divergent[0], divergent[2]), (seed, edits))
@@ -426,12 +404,12 @@ def replay(executable, root):
         missing(port, "trial")
         sql(port, "main", seed, "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
         base = catalog()["main"]
-        created = cli("branch", "create", "trial", "--from", "main", "--ttl", "3600")
+        create = ("branch", "create", "trial", "--from", "main", "--ttl", "3600")
+        created = cli(*create)
         reserved_startups(proc, port)
         key, original = created["request_id"], created["id"]
         check(created["target"], {"branch_id": original, "dbname": f"branch:{original}"})
-        check(created["source_cut"], base["head"])
-        check(created["source_id"], base["id"])
+        check((created["source_cut"], created["source_id"]), (base["head"], base["id"]))
         check(created["expires_at"] > time.time(), True)
         check(api("GET", prefix + "/requests/" + key, 200), created)
         check(cli("request", "show", key), created)
@@ -456,16 +434,14 @@ def replay(executable, root):
     with local["running"](executable, data, port) as (proc, admin):
         check(api("GET", "/v1/context", 200), ctx)
         check(catalog(), heads)
-        check(cli("branch", "create", "trial", "--from", "main", "--ttl", "3600",
-                  "--request-id", key), created)
+        check(cli(*create, "--request-id", key), created)
         sql(port, "trial", table, trial)
         sql(port, "main", table, main)
         compare("trial", base["head"], base, heads["trial"], "demo")
         for statement, tag in zip(divergent[1], ["UPDATE 1\n", "ALTER TABLE\n"], strict=True):
             sql(port, "main", statement, tag)
         pin = cli("snapshot", "create", "save", "--from", "trial")
-        check(pin["source_cut"], heads["trial"]["head"])
-        check(pin["source_id"], original)
+        check((pin["source_cut"], pin["source_id"]), (heads["trial"]["head"], original))
         check(cli("snapshot", "list")["snapshots"],
               [dict(id=pin["id"], name="save", scope=0, source_cut=pin["source_cut"])])
         leaf = cli("branch", "create", "leaf", "--from", "trial")
@@ -491,8 +467,7 @@ def replay(executable, root):
         finally:
             bound.finish()
         restored = cli("branch", "create", "restored", "--snapshot", str(pin["id"]))
-        check(restored["source_cut"], pin["source_cut"])
-        check(restored["source_id"], pin["id"])
+        check((restored["source_cut"], restored["source_id"]), (pin["source_cut"], pin["id"]))
         check(cli("snapshot", "drop", "save")["id"], pin["id"])
         check(cli("snapshot", "list"), {"snapshots": []})
         sql(port, "restored", table, trial)
@@ -551,9 +526,7 @@ def database_replay(executable, root):
     # Two independent stores share one CLI journal. Equal local IDs and request
     # IDs must still allow different payloads and return the original decisions.
     local["configure"](root)
-    state = root / "state"
-    state.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    state = operator_state(root)
     stores = []
     for name in ("red", "blue"):
         data = root / name
@@ -618,19 +591,16 @@ def activity_settings(conn):
 
 
 def immutable_parent(executable, root):
-    local["configure"](root)
-    data, state, fresh = root / "db", root / "state", root / "fresh"
-    for directory in (data, state, fresh):
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    port = local["free_port"]()
+    data, port = directories(root)
+    state, fresh = root / "state", root / "fresh"
+    fresh.mkdir(mode=0o700)
 
     def create(parent, source):
         return ("branch", "create", "staging", "--parent-id", str(parent),
                 "--from", f"id:{source}", "--request-id", "r")
 
     with local["running"](executable, data, port):
-        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        base = database_path()
         for name in ("A", "source"):
             api("POST", base + "/branches", 201, dict(request_id=name, name=name, source_branch_id=0))
         named = ("branch", "create", "A/staging", "--from", "id:1", "--request-id", "r")
@@ -681,22 +651,33 @@ def refuse(conn, *statements):
     """Every statement fails before it can reveal or change anything."""
     for statement in statements:
         for prepare in (False, True):
-            try:
-                conn.execute(statement, prepare=prepare)
-            except psycopg.Error as error:
-                check((statement, error.sqlstate), (statement, "42501"))
-            else:
-                raise AssertionError(("unexpected success", statement))
+            error = expect_raises(psycopg.Error, conn.execute, statement, prepare=prepare)
+            check((statement, error.sqlstate), (statement, "42501"))
+
+
+def staging_pair(port):
+    sql(port, "main", diffs["CASES"]["demo"][0], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+    cut = str(catalog()["main"]["head"])
+    roots = [cli("branch", "create", name, "--from-template", "main", "--at", cut) for name in ("A", "B")]
+    children = [cli("branch", "create", f"{name}/staging", "--from", name) for name in ("A", "B")]
+    return cut, roots, children
+
+
+def login(port, name, credential):
+    return psycopg.connect(host=local["HOST"], port=port, user=credential["username"],
+                           password=credential["password"], sslmode="disable", connect_timeout=4,
+                           dbname=name, autocommit=True)
+
+
+def refuse_logins(port, credential, *names):
+    for name in names:
+        error = expect_raises(psycopg.OperationalError, lambda name=name: login(port, name, credential).close())
+        check("authentication failed" in str(error), True)
 
 
 def scoped_access(executable, root):
     """Use only the release process to provision both the clients and their data."""
-    local["configure"](root)
-    data, state = root / "db", root / "state"
-    for directory in (data, state):
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    port = local["free_port"]()
+    data, port = directories(root)
     query = "SELECT * FROM items ORDER BY id"
 
     def issue(grant, key, ttl=600):
@@ -713,39 +694,23 @@ def scoped_access(executable, root):
         return dict(receipt, password=password)
 
     def connect(credential, name=None):
-        return psycopg.connect(host=local["HOST"], port=port, user=credential["username"],
-                               password=credential["password"], sslmode="disable", connect_timeout=4,
-                               dbname=name or credential["target"]["dbname"], autocommit=True)
+        return login(port, name or credential["target"]["dbname"], credential)
 
     def refused_command(conn, statement):
         # PQexec drains through EOF and loses the structured FATAL fields.
         conn.pgconn.send_query(statement)
         revoked(local["next_result"](conn, time.monotonic() + 4, "revoked credential"))
 
-    def denied(credential, *names):
-        for name in names:
-            try:
-                conn = connect(credential, name)
-            except psycopg.OperationalError as error:
-                check("authentication failed" in str(error), True)
-            else:
-                conn.close()
-                raise AssertionError(("unexpected admission", name))
-
     with local["running"](executable, data, port):
-        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
-        sql(port, "main", diffs["CASES"]["demo"][0], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
-        cut = str(catalog()["main"]["head"])
-        for name in ("A", "B"):
-            cli("branch", "create", name, "--from-template", "main", "--at", cut)
-        left, right = [cli("branch", "create", f"{name}/staging", "--from", name) for name in ("A", "B")]
+        base = database_path()
+        _, _, (left, right) = staging_pair(port)
         grant = cli("access", "grant", "--branch", "A/staging", "--principal", "dev", "--sql-role", "writer",
                     "--rights", "connect,read,write", "--run-id", "test")
         check(api("GET", base + "/requests/" + grant["request_id"], 200), grant)
         a = issue(grant, "first")
         check(a["target"]["dbname"], left["target"]["dbname"])
-        denied(a, "main", "A", "B/staging", right["target"]["dbname"], "absent",
-               f"history:{left['id']}:{left['head']}")
+        refuse_logins(port, a, "main", "A", "B/staging", right["target"]["dbname"], "absent",
+                      f"history:{left['id']}:{left['head']}")
         # Hidden and absent paths must fail at the same point in negotiation.
         def startup(name):
             params = f"user\0{a['username']}\0database\0{name}\0\0".encode()
@@ -764,7 +729,7 @@ def scoped_access(executable, root):
             pool.execute("DELETE FROM items")
             cli("access", "revoke", "--grant", str(grant["id"]))
             refused_command(pool, b"COMMIT")
-        denied(a, "A/staging")
+        refuse_logins(port, a, "A/staging")
         api("POST", base + "/credentials", 404, dict(request_id="stale", grant_id=grant["id"], ttl_seconds=10))
         sql(port, "A/staging", query, "1|private\n2|keep\n")
         sql(port, "B/staging", query, "1|base\n2|keep\n")
@@ -792,7 +757,7 @@ def scoped_access(executable, root):
             conn.execute("SET search_path TO public")
             check(conn.execute("SELECT current_user, 1").fetchall(), [("reader", 1)])
             conn.execute("DISCARD ALL")
-        denied(b, "A/staging", "main")
+        refuse_logins(port, b, "A/staging", "main")
         limited = cli("access", "grant", "--branch", "B/staging", "--principal", "limited", "--sql-role", "developer",
                       "--rights", "connect,read")
         with closing(connect(issue(limited, "limited"))) as conn:
@@ -814,12 +779,8 @@ def scoped_access(executable, root):
             check(result.error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
             check(result.ntuples, 0)
             with conn.cursor() as cursor:
-                try:
-                    cursor.execute("INSERT INTO items VALUES (5,'prepared') RETURNING id", prepare=True)
-                except psycopg.errors.InsufficientPrivilege:
-                    pass
-                else:
-                    raise AssertionError("prepared INSERT returned a restricted column")
+                expect_raises(psycopg.errors.InsufficientPrivilege, cursor.execute,
+                              "INSERT INTO items VALUES (5,'prepared') RETURNING id", prepare=True)
             refuse(conn, "INSERT INTO items SELECT id FROM items", "INSERT INTO items VALUES (3,'x') ON CONFLICT DO NOTHING",
                    "DECLARE c CURSOR WITH HOLD FOR SELECT * FROM items", "PREPARE q AS SELECT * FROM items",
                    "SELECT relname FROM pg_class", "WITH x AS (SELECT * FROM items) SELECT * FROM x", "DROP INDEX items_label", "SELECT count(*) FROM items")
@@ -844,13 +805,11 @@ def scoped_access(executable, root):
         check(api("POST", base + "/credentials", 201, request), direct)
         api("POST", base + "/credentials", 409, dict(request, ttl_seconds=601))
         check(api("GET", base + "/requests/http", 200), direct)
-        for secret in (password, a["password"], b["password"], snapshot["password"]):
-            check(all(secret.encode() not in path.read_bytes() for directory in (state, data)
-                      for path in directory.rglob("*") if path.is_file()), True)
+        check_secrets(data, root / "state", (password, a["password"], b["password"], snapshot["password"]))
 
     with local["running"](executable, data, port):
-        denied(a, "A/staging")
-        denied(dict(direct, password=password), "B/staging")
+        refuse_logins(port, a, "A/staging")
+        refuse_logins(port, dict(direct, password=password), "B/staging")
         check(cli("request", "show", "http"), direct)
         with closing(connect(b)) as conn:
             check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
@@ -858,24 +817,19 @@ def scoped_access(executable, root):
         with closing(connect(short)) as conn:
             time.sleep(max(0, short["expires_at"] - time.time() + .1))
             refused_command(conn, query.encode())
-        denied(short, "B/staging")
+        refuse_logins(port, short, "B/staging")
         cli("access", "revoke", "--credential", str(short["id"]))
         cli("branch", "drop", "B/staging")
         cli("branch", "create", "B/staging", "--from", "B")
-        denied(b, "B/staging", right["target"]["dbname"])
+        refuse_logins(port, b, "B/staging", right["target"]["dbname"])
         with closing(connect(snapshot)) as conn:
             check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
-        denied(snapshot, "B/staging")
+        refuse_logins(port, snapshot, "B/staging")
 
 
 def restricted_management(executable, root):
     """Manage two customers through the release API and CLI as two principals."""
-    local["configure"](root)
-    data, state = root / "db", root / "state"
-    for directory in (data, state):
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    port = local["free_port"]()
+    data, port = directories(root)
     secrets = []
 
     def allow(principal, target, rights, *options):
@@ -895,11 +849,8 @@ def restricted_management(executable, root):
         cli("branch", "list", error="unauthorized", token=token)
 
     with local["running"](executable, data, port) as (proc, admin):
-        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
-        sql(port, "main", diffs["CASES"]["demo"][0], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
-        cut = str(catalog()["main"]["head"])
-        roots = [cli("branch", "create", name, "--from-template", "main", "--at", cut) for name in ("A", "B")]
-        left, right = [cli("branch", "create", f"{name}/staging", "--from", name) for name in ("A", "B")]
+        base = database_path()
+        cut, roots, (left, right) = staging_pair(port)
         pins = [cli("snapshot", "create", "saved", "--from", f"{name}/staging") for name in ("A", "B")]
         users = []
         for name, branch, pin in zip(("A", "B"), (left, right), pins, strict=True):
@@ -944,9 +895,8 @@ def restricted_management(executable, root):
             check(*[api("GET", f"{base}/view?snapshot_id={item}", 404, token=token) for item in (pin, 999999)])
             check(*[api("DELETE", f"{base}/snapshots/{item}", 404, dict(request_id="hidden"), token=token)
                     for item in (pin, 999999)])
-            cli("branch", "drop", f"id:{hidden}", error="not_found", token=token)
-            cli("branch", "diff", "staging", f"id:{hidden}", error="not_found", token=token)
-            cli("branch", "drop", f"{me['name']}/staging", error="not_found", token=token)
+            for args in (("drop", f"id:{hidden}"), ("diff", "staging", f"id:{hidden}"), ("drop", f"{me['name']}/staging")):
+                cli("branch", *args, error="not_found", token=token)
 
             # Refuse administrator operations before a name or target can matter.
             refused = dict(request_id="refused")
@@ -959,14 +909,14 @@ def restricted_management(executable, root):
             ]:
                 check(api("POST", base + path, 403, refused | body, token=token)["code"], "forbidden")
             api("PATCH", f"{base}/branches/{own}", 403, refused | dict(protected=True), token=token)
-            api("DELETE", f"{base}/grants/{other['grant']}", 403, refused, token=token)
-            api("DELETE", f"{base}/credentials/{other['id']}", 403, refused, token=token)
+            for resource, field in (("grants", "grant"), ("credentials", "id")):
+                api("DELETE", f"{base}/{resource}/{other[field]}", 403, refused, token=token)
             for path in ("/v1/databases", "/v1/imports"):
                 api("POST", path, 403, refused | dict(name="mine"), token=token)
             api("GET", "/v1/requests/refused", 403, token=token)
             cli("database", "create", "mine", error="forbidden", token=token)
-            api("GET", base + "/requests/refused", 404, token=token)
-            api("GET", base + "/requests/hidden", 404, token=token)
+            for request_id in ("refused", "hidden"):
+                api("GET", f"{base}/requests/{request_id}", 404, token=token)
         check(cli("history")["activity"], everything)
 
         a, b = (user["token"] for user in users)
@@ -980,9 +930,8 @@ def restricted_management(executable, root):
         cli("branch", "ttl", "staging", "--clear", token=a)
         path = base + "/history?limit=1"
         cursor = api("GET", path, 200, token=a)["cursor"]
-        api("GET", f"{path}&cursor={cursor}", 404, token=b)
-        api("GET", f"{path}&cursor={cursor}", 404)
-        api("GET", f"{path}&cursor={cursor}", 200, token=a)
+        for token, status in ((b, 404), (None, 404), (a, 200)):
+            api("GET", f"{path}&cursor={cursor}", status, token=token)
         head = next(r["head"] for r in cli("branch", "list", token=a)["branches"])
         exported = cli("branch", "export", "staging", "--at", str(head), "--output", str(root / "view"), token=a)
         check((exported["operation"], exported["id"]), ("export", left["id"]))
@@ -1003,10 +952,9 @@ def restricted_management(executable, root):
         page = api("GET", url, 200, token=a)
         follow = url + "&cursor=" + page["cursor"]
         check(len(api("GET", follow, 200, token=a)["changes"]["left"]), 1)
-        cli("access", "revoke", "--grant", str(both))
-        api("GET", follow, 403, token=a)
-        cli("access", "revoke", "--grant", str(reader))
-        api("GET", follow, 403, token=a)
+        for grant in (both, reader):
+            cli("access", "revoke", "--grant", str(grant))
+            api("GET", follow, 403, token=a)
 
         # An authorized scope manager can name a snapshot in that scope.
         owner = allow("owner", parent, "connect,read,export,manage")
@@ -1053,18 +1001,11 @@ def restricted_management(executable, root):
         check(cli("request", "show", "own", token=a), done[0])
         cli("access", "revoke", "--grant", str(users[0]["grant"]))
         locked_out(a)
-        for secret in secrets:
-            check(all(secret.encode() not in path.read_bytes() for directory in (state, data)
-                      for path in directory.rglob("*") if path.is_file()), True)
+        check_secrets(data, root / "state", secrets)
 
 
 def protected_paths(executable, root):
-    local["configure"](root)
-    data, state = root / "db", root / "state"
-    for directory in (data, state):
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    port = local["free_port"]()
+    data, port = directories(root)
     query = "SELECT * FROM items ORDER BY id"
 
     def conflict(method, branch, key, **options):
@@ -1080,11 +1021,11 @@ def protected_paths(executable, root):
         check(api("GET", f"{base}/requests/{key}", 200), first)
 
     with local["running"](executable, data, port) as (proc, admin):
-        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        base = database_path()
         check(catalog()["main"]["protected"], True)
-        conflict("PATCH", 0, "unprotect-main", protected=False)
-        conflict("PATCH", 0, "expire-main", ttl_seconds=60)
-        conflict("DELETE", 0, "drop-main")
+        for method, key, options in (("PATCH", "unprotect-main", dict(protected=False)),
+                                     ("PATCH", "expire-main", dict(ttl_seconds=60)), ("DELETE", "drop-main", {})):
+            conflict(method, 0, key, **options)
         sql(port, "main", diffs["CASES"]["demo"][0], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
         cut = str(catalog()["main"]["head"])
         template = ("--from-template", "main", "--at", cut)
@@ -1179,12 +1120,7 @@ def protected_paths(executable, root):
 
 
 def activity(executable, root):
-    local["configure"](root)
-    data, state = root / "db", root / "state"
-    for directory in (data, state):
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    port = local["free_port"]()
+    data, port = directories(root)
     create = ("branch", "create", "trial", "--from", "id:0", "--request-id", "original")
     with local["running"](executable, data, port) as (proc, admin):
         ctx = api("GET", "/v1/context", 200)
@@ -1363,13 +1299,7 @@ def large_diff(port, path):
 
 
 def diff_process(executable, root, exercise):
-    local["configure"](root)
-    data = root / "db"
-    (root / "state").mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_STATE_DIR=str(root / "state"))
-    data.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"))
-    port = local["free_port"]()
+    data, port = directories(root)
     with local["running"](executable, data, port) as (proc, admin):
         ctx = api("GET", "/v1/context", 200)
         exercise(port, f"/v1/databases/{ctx['database']}/diff")
@@ -1377,20 +1307,9 @@ def diff_process(executable, root, exercise):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        list_pages(sys.argv[1], Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        database_replay(sys.argv[1], Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        activity(sys.argv[1], Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        immutable_parent(sys.argv[1], Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        protected_paths(sys.argv[1], Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        scoped_access(sys.argv[1], Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        restricted_management(sys.argv[1], Path(tmp))
+    for case in (list_pages, database_replay, activity, immutable_parent, protected_paths, scoped_access, restricted_management):
+        with tempfile.TemporaryDirectory() as tmp:
+            case(sys.argv[1], Path(tmp))
     for exercise in (diff_pages, large_diff):
         with tempfile.TemporaryDirectory() as tmp:
             diff_process(sys.argv[1], Path(tmp), exercise)

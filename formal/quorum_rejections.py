@@ -1,9 +1,7 @@
 """Reject a mispaired SQL peer and retain only completed command results."""
-from contextlib import ExitStack
 import json
 from pathlib import Path
 import runpy
-import tempfile
 
 sql = runpy.run_path(str(Path(__file__).with_name("quorum_sql.py")))
 Member, restart, require, establish, accepted = (
@@ -67,10 +65,7 @@ def batch(stack, root, traffic, cut):
         expected = '{"completed":["BEGIN","UPDATE 1"],"error":"unknown"}'
     sql["query"](one, three, command, expected, cut=cut)
     require(int(three.send("publication")), before + int(cut != "before"))
-    if cut:
-        sql["query"](one, three, sql["SELECT"], "unavailable", 1)
-    else:
-        sql["query"](one, three, sql["SELECT"], sql["PARENT"], 1)
+    sql["query"](one, three, sql["SELECT"], "unavailable" if cut else sql["PARENT"], 1)
     three = restart(stack, root, three, traffic)
     sql["promote"](two, three, 2)
     sql["query"](two, three, sql["SELECT"], sql["PARENT"])
@@ -81,11 +76,6 @@ if __name__ == "__main__":
     failure.parent.mkdir(parents=True, exist_ok=True)
     failure.unlink(missing_ok=True)
     for case, args in ((batch, (None,)), (batch, ("before",)), (batch, ("after",)), (scope, ())):
-        traffic = []
-        try:
-            with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-                case(stack, Path(directory), traffic, *args)
-        except Exception:
-            failure.write_text(json.dumps(dict(case=case.__name__, args=args, traffic=traffic)) + "\n")
-            raise
+        with sql["trial"](failure, case, args=args) as (stack, root, traffic):
+            case(stack, root, traffic, *args)
     print("Replicated SQL: election scope, redirected promise and three batch publication schedules.")

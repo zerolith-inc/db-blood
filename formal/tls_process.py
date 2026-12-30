@@ -20,6 +20,9 @@ import time
 
 import psycopg
 
+from harness.process import wait_until
+from harness.sql import expect_raises
+
 HERE = Path(__file__).resolve().parent
 workspace = runpy.run_path(str(HERE / "local_workspace.py"))
 local, check, api, cli = (workspace[name] for name in ("local", "check", "api", "cli"))
@@ -63,15 +66,16 @@ def serving(executable, data, log, *options, leader=()):
             [*command, *map(str, options)],
             env=local["server_env"](), stdin=subprocess.DEVNULL, stdout=output, stderr=output) as proc:
         try:
-            deadline = time.monotonic() + 15
-            while True:
+            def ready():
                 try:
                     socket.create_connection((HOST, port), timeout=1).close()
-                    break
+                    return True
                 except OSError:
-                    if proc.poll() is not None or time.monotonic() > deadline:
+                    if proc.poll() is not None:
                         raise AssertionError(("server did not start", log.read_text()))
-                    time.sleep(0.02)
+                    return False
+
+            wait_until(ready, timeout=15, interval=.02, failure=lambda: ("server did not start", log.read_text()))
             yield proc, port
             check(proc.poll(), None)
             proc.send_signal(signal.SIGTERM)
@@ -90,13 +94,8 @@ def connect(port, cert=None, **options):
 
 
 def refused(reason, *args, **options):
-    try:
-        conn = connect(*args, **options)
-    except psycopg.OperationalError as error:
-        check((reason, reason in str(error)), (reason, True))
-    else:
-        conn.close()
-        raise AssertionError(("unexpected connection", options))
+    error = expect_raises(psycopg.OperationalError, lambda: connect(*args, **options).close())
+    check((reason, reason in str(error)), (reason, True))
 
 
 def client_checks(port, cert, other):
@@ -259,10 +258,7 @@ def stalled(proc, port, management, cert, token):
             stall(management, hello[:-1])
         check(api("GET", "/v1/context", 200)["principal"], "postgres")
         check(time.monotonic() < deadline, True)
-    deadline = time.monotonic() + 5
-    while descriptors() > before:
-        check(time.monotonic() < deadline, True)
-        time.sleep(0.02)
+    wait_until(lambda: descriptors() <= before, interval=.02, failure="stalled connections retained descriptors")
 
 
 def remote(port, cert, method, path, status, body=None, token=None):
@@ -315,14 +311,15 @@ def remote_management(executable, port, tls, other, user, base):
     check(run(*ttl, token=token)[0], receipt)
     check(run("request", "show", "remote-ttl", token=token)[0], receipt)
     check(run("history", token=token)[0], cli("history", token=token))
-    check(run("branch", "create", "other", "--from", f"id:{user['branch']}", "--request-id", "remote-fork",
-              token=token, status=1)[0]["code"], "forbidden")
-    check(run("database", "create", "mine", token=token, status=1)[0]["code"], "forbidden")
-    check(run("branch", "drop", "id:0", token=token, status=1)[0]["code"], "not_found")
+    for args, code in [
+        (("branch", "create", "other", "--from", f"id:{user['branch']}", "--request-id", "remote-fork"), "forbidden"),
+        (("database", "create", "mine"), "forbidden"), (("branch", "drop", "id:0"), "not_found"),
+    ]:
+        check(run(*args, token=token, status=1)[0]["code"], code)
 
     lost = dict(code="unavailable", retry="retry")
-    check(run("branch", "list", ca=other[0], token=token, status=1)[0], lost)
-    check(run("branch", "list", ca=cert.parent / "absent", token=token, status=1)[0], lost)
+    for ca in (other[0], cert.parent / "absent"):
+        check(run("branch", "list", ca=ca, token=token, status=1)[0], lost)
     # The name resolves to the server, but the certificate covers only its address.
     check(remote_cli(executable, f"https://localhost:{port}", cert, "branch", "list", token=token, status=1)[0], lost)
     check(b"ZEROLITH_TOKEN" in run("branch", "list", status=2)[1], True)

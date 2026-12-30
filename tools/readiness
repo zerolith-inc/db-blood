@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Trace AEL obligations to observations from this invocation only."""
-from collections import Counter
+from collections import Counter, defaultdict
 import csv
 from datetime import datetime, timezone
 import json
@@ -242,11 +242,16 @@ def models_counts(output):
                      ("Rejected ", 16)]:
         hits = sum(line.startswith(label) for line in lines)
         require(hits >= n, f"{label} only {hits}/{n} results")
-    tcp = Counter(line.removeprefix("TLC rejected TcpDecision through ")
-                  for line in lines if line.startswith("TLC rejected TcpDecision through "))
-    for k, floor in [("NoLateDecision", 2), ("BoundRequest", 1), ("SameExchange", 1), ("PublishedBeforeReply", 1),
-                     ("ExactReply", 1), ("ReadFence", 1), ("DurableSuccess", 2)]:
-        require(tcp[k] >= floor, f"missing TcpDecision counterexample {k}: {tcp}")
+    counts = Counter(lines)
+    for model, floors in {
+        "TcpDecision": dict(NoLateDecision=2, BoundRequest=1, SameExchange=1, PublishedBeforeReply=1,
+                            ExactReply=1, ReadFence=1, DurableSuccess=2),
+        "NamedBindings": dict(CanBind=1, Capture=3, Result=4, Independent=1, Closed=1),
+        "PortalView": dict(Snapshot=2, Release=1, Lifetime=1),
+    }.items():
+        for key, floor in floors.items():
+            label = f"TLC rejected {model} through {key}"
+            require(counts[label] >= floor, f"{label} only {counts[label]}/{floor} results")
     outcomes(output, "TLC rejected PeerDecision through ", "NoLateDecision PublishedBeforeReply NoRollback Recovered")
     outcomes(output, "TLC rejected Handoff through ",
              "DistinctVotes DurableFence RejectOld NoAuthority SentOnly Recovered Complete")
@@ -278,18 +283,17 @@ def models_counts(output):
     outcomes(output, "TLC rejected Rebind through ", "NoStalePortal Lifetime Revalidate")
     outcomes(output, "TLC rejected PortalError through ", "Recovery FailureStage SimpleBoundary")
     outcomes(output, "TLC rejected Portals through ", "Movement ScanUse FailedPortal")
-    named = Counter(line.removeprefix("TLC rejected NamedBindings through ")
-                    for line in lines if line.startswith("TLC rejected NamedBindings "))
-    for k, floor in [("CanBind", 1), ("Capture", 3), ("Result", 4), ("Independent", 1), ("Closed", 1)]:
-        require(named[k] >= floor, f"missing NamedBindings counterexample {k}: {named}")
     require('<<"named results", <<1, 1, 1>>, <<1, 2, 2>>>>' in lines,
             "missing NamedBindings results after commit and reprepare")
-    # Snapshot has separate mutations for external commits and private edits.
-    portal_view = Counter(line.removeprefix("TLC rejected PortalView through ")
-                          for line in lines if line.startswith("TLC rejected PortalView "))
-    for k, floor in [("Snapshot", 2), ("Release", 1), ("Lifetime", 1)]:
-        require(portal_view[k] >= floor,
-                f"missing PortalView counterexample {k}: {portal_view}")
+
+
+def schedule_max(output, suite, minimum_runs=1):
+    runs = re.findall(r"^Ran (\d+) tests? in ", output, re.M)
+    passed = re.findall(r"^Ran (\d+) tests? in [^\n]+\n\nOK$", output, re.M)
+    counts = list(map(int, runs))
+    require(len(counts) >= minimum_runs and counts == list(map(int, passed)) and min(counts) >= 1,
+            f"incomplete PostgreSQL schedule {suite}: {counts}")
+    return max(counts)
 
 
 def postgres_counts(output):
@@ -303,10 +307,7 @@ def postgres_counts(output):
         count = len(path.read_text().splitlines())
         require(count and f"{path.name}: matched {count} simple Query messages" in output,
                 f"missing transcript: {path}")
-    all_runs = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", output, re.M)]
-    ok_runs = [int(n) for n in re.findall(r"^Ran (\d+) tests? in [^\n]+\n\nOK$", output, re.M)]
-    require(len(all_runs) >= 5 and all_runs == ok_runs and all(n >= 1 for n in ok_runs),
-            f"incomplete PostgreSQL schedules: {all_runs}")
+    schedule_max(output, "all", minimum_runs=5)
     for suite, floor in [("isolation.py", 27), ("extended.py", 5), ("contention.py", 47),
                          ("portals.py", 20), ("transfer.py", 7)]:
         esc = re.escape(suite)
@@ -315,13 +316,7 @@ def postgres_counts(output):
             output, re.M,
         )
         require(bool(blocks), f"missing PostgreSQL schedule block {suite}")
-        suite_max = 0
-        for block in blocks:
-            block_all = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", block, re.M)]
-            block_ok = [int(n) for n in re.findall(r"^Ran (\d+) tests? in [^\n]+\n\nOK$", block, re.M)]
-            require(bool(block_ok) and block_all == block_ok and all(n >= 1 for n in block_ok),
-                    f"incomplete PostgreSQL schedule {suite}")
-            suite_max = max(suite_max, max(block_ok))
+        suite_max = max(schedule_max(block, suite) for block in blocks)
         require(suite_max >= floor,
                 f"missing or reduced PostgreSQL schedule {suite} (need >= {floor})")
 
@@ -350,12 +345,12 @@ def python_controls():
 def check_history(name, data):
     """Judge the saved events alone. Never trust the writer's own schedule list."""
     schedules = HISTORIES[name]
-    events = data["events"]
-    present = {e["schedule"] for e in events}
-    require(schedules.keys() <= present and None not in present, f"{name}: missing required schedule")
-    for schedule in sorted(present):
+    grouped = defaultdict(list)
+    for event in data["events"]:
+        grouped[event["schedule"]].append(event)
+    require(schedules.keys() <= grouped.keys() and None not in grouped, f"{name}: missing required schedule")
+    for schedule, own in grouped.items():
         positions = schedules.get(schedule, ())
-        own = [e for e in events if e["schedule"] == schedule]
         require(any(e["kind"] != "position" and "returned" in e and "error" not in e for e in own),
                 f"{name} {schedule}: no completed client call")
         pos_events = [e for e in own if e["kind"] == "position"]
@@ -461,16 +456,15 @@ def tcp_witnesses(output):
 def protocol_witnesses(output, *, side="all"):
     raw_lines = output.splitlines()
     required = []
-    ext_servers = ("PostgreSQL 18.7", "Blood") if side == "all" else (
-        ("PostgreSQL 18.7",) if side == "postgres" else ("Blood",))
-    for server in ext_servers:
+    def servers(product):
+        return {"all": ("PostgreSQL 18.7", product), "postgres": ("PostgreSQL 18.7",), "blood": (product,)}[side]
+
+    for server in servers("Blood"):
         required.append(f"{server}: unnamed extended cycles matched.")
         required.append(f"{server}: INSERT RETURNING batches, Close and rollback matched.")
         required.append(f"{server}: named portals, mixed fetches and DDL matched.")
         required.append(f"{server}: unnamed extended controls rejected wrong rows, DataRow and response order.")
-    local_servers = ("PostgreSQL 18.7", "M6 local") if side == "all" else (
-        ("PostgreSQL 18.7",) if side == "postgres" else ("M6 local",))
-    for server in local_servers:
+    for server in servers("M6 local"):
         required.append(f"{server}: pgJDBC startup and standalone application_name changes matched.")
         m = re.findall(rf"^{re.escape(server)}: SET transaction, rollback and batch checked, (\d+) startup mutations rejected\.$",
                        output, re.M)
@@ -613,9 +607,7 @@ def reference_part_witnesses(part, report, output):
         required.extend(protocol_witnesses(output, side="postgres"))
     else:
         raise ValueError(f"unknown reference part: {part}")
-    missing = [s for s in required if s not in output]
-    require(not missing, f"{part}: missing observations {missing}")
-    return list(dict.fromkeys(s.strip() for s in required))
+    return checked_witnesses(part, required, output)
 
 
 def reference_observations(report, logs):
@@ -638,6 +630,10 @@ def witnesses(stage, report, output):
         required.append("PostgreSQL replicas: 3 nodes, 2 acknowledged writes, reads 1, 2, 2 after promotion, stale read 1 rejected.")
         required += ["Apalache " + name + ": counterexample" for name in
                      ("Visibility", "Retention", "Outcome", "Extended")]
+    return checked_witnesses(stage, required, output)
+
+
+def checked_witnesses(stage, required, output):
     missing = [s for s in required if s not in output]
     require(not missing, f"{stage}: missing observations {missing}")
     return list(dict.fromkeys(s.strip() for s in required))
@@ -693,14 +689,39 @@ def ci_plan():
     return runpy.run_path(".github/scripts/ci_plan.py")
 
 
+STAGES = ("reference", "stress", "independent")
+
+
+def start_report(mode, suites, **fields):
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
+    report = dict(started=datetime.now(timezone.utc).isoformat(), mode=mode, product="pending",
+                  revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                  dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
+                  suites=suites, **fields)
+    save(report)
+    report.update(inventory())
+    save(report)
+    return report
+
+
+def finish_report(report, failures, collect):
+    if collect and os.environ.get("CHECKS_RESULT") != "success":
+        failures.append("verification group failed or skipped")
+    if report["suites"]["rust-reference"] == "failed":
+        failures.append("rust-reference failed")
+    if failures:
+        report["failure"] = "; ".join(failures)
+        save(report)
+        raise ValueError(report["failure"])
+    save(report)
+
+
 def run_incremental(groups_csv):
     planner = ci_plan()
     valid_groups = planner["ALL_GROUPS"]
     selected = [g.strip() for g in groups_csv.split(",") if g.strip()]
     require(selected and len(selected) == len(set(selected)) and set(selected) <= set(valid_groups),
             f"invalid incremental verification groups: {groups_csv!r}")
-    REPORT.parent.mkdir(parents=True, exist_ok=True)
-    stages = ("reference", "stress", "independent")
     rust_env = os.environ.get("RUST_RESULT", "")
     rust_status = {
         "success": "passed",
@@ -708,17 +729,10 @@ def run_incremental(groups_csv):
         "cancelled": "failed",
         "skipped": "skipped_unchanged",
     }.get(rust_env, "not_run")
-    suites = dict.fromkeys(stages, "skipped_unchanged")
+    suites = dict.fromkeys(STAGES, "skipped_unchanged")
     suites["soak"] = "not_run"
     suites["rust-reference"] = rust_status
-    report = dict(started=datetime.now(timezone.utc).isoformat(), mode="incremental",
-                  selected_groups=selected, product="pending",
-                  revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                  dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
-                  suites=suites)
-    save(report)
-    report.update(inventory())
-    save(report)
+    report = start_report("incremental", suites, selected_groups=selected)
     failures = []
     revision = report["revision"]
     parts = planner["stages"](selected)
@@ -729,74 +743,41 @@ def run_incremental(groups_csv):
         except Exception as error:
             failures.append(f"{part}: {error}")
 
-    ref_parts = planner["STAGE_GROUPS"]["reference"]
-    selected_ref = [p for p in ref_parts if p in selected]
-    if selected_ref:
+    for stage, group in planner["STAGE_GROUPS"].items():
+        active = [part for part in group if part in parts]
+        if not active:
+            continue
         try:
-            obs = reference_observations(report, {part: logs[part] for part in selected_ref})
-            for case in report["invariants"].values():
-                if invariant_part(case) in selected_ref:
-                    case["reference"] = "observed"
-            report.setdefault("observations", {})["reference"] = obs
-            report["suites"]["reference"] = "passed" if len(selected_ref) == len(ref_parts) else "passed_partial"
+            if missing := [part for part in active if part not in logs]:
+                raise ValueError(f"missing logs for {missing}" if stage == "reference" else f"missing log for {missing[0]}")
+            if stage == "reference":
+                obs = reference_observations(report, {part: logs[part] for part in active})
+                for case in report["invariants"].values():
+                    if invariant_part(case) in active:
+                        case["reference"] = "observed"
+            elif stage == "stress":
+                obs = []
+                for part in active:
+                    token = "Blood " + part.removeprefix("stress-") + ":"
+                    require(token in logs[part], f"{part}: missing observation {token}")
+                    obs.append(token)
+            else:
+                obs = witnesses(stage, report, logs[stage])
+            report.setdefault("observations", {})[stage] = obs
+            suites[stage] = "passed" if len(active) == len(group) else "passed_partial"
         except Exception as error:
-            report["suites"]["reference"] = "failed"
-            failures.append(f"reference: {error}")
-
-    all_stress = planner["STAGE_GROUPS"]["stress"]
-    stress_parts = [p for p in all_stress if p in parts]
-    if stress_parts:
-        try:
-            obs = []
-            for part in stress_parts:
-                if part not in logs:
-                    raise ValueError(f"missing log for {part}")
-                token = "Blood " + part.removeprefix("stress-") + ":"
-                require(token in logs[part], f"{part}: missing observation {token}")
-                obs.append(token)
-            report.setdefault("observations", {})["stress"] = obs
-            report["suites"]["stress"] = "passed" if len(stress_parts) == len(all_stress) else "passed_partial"
-        except Exception as error:
-            report["suites"]["stress"] = "failed"
-            failures.append(f"stress: {error}")
-
-    if "independent" in selected:
-        try:
-            if "independent" not in logs:
-                raise ValueError("missing log for independent")
-            report.setdefault("observations", {})["independent"] = witnesses(
-                "independent", report, logs["independent"])
-            report["suites"]["independent"] = "passed"
-        except Exception as error:
-            report["suites"]["independent"] = "failed"
-            failures.append(f"independent: {error}")
-
-    if os.environ.get("CHECKS_RESULT") != "success":
-        failures.append("verification group failed or skipped")
-    if rust_status == "failed":
-        failures.append("rust-reference failed")
-    if failures:
-        report["failure"] = "; ".join(failures)
-        save(report)
-        raise ValueError(report["failure"])
-    save(report)
+            suites[stage] = "failed"
+            failures.append(f"{stage}: {error}")
+    finish_report(report, failures, collect=True)
     print(f"Incremental evidence recorded in {REPORT} for groups: {', '.join(selected)}.")
 
 
 def run(mode, *, collect=False):
-    REPORT.parent.mkdir(parents=True, exist_ok=True)
-    stages = ("reference", "stress", "independent")
-    report = dict(started=datetime.now(timezone.utc).isoformat(), mode=mode, product="pending",
-                  revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                  dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
-                  suites=dict.fromkeys((*stages, "soak", "rust-reference"), "not_run"))
-    save(report)
-    report.update(inventory())
-    save(report)
+    report = start_report(mode, dict.fromkeys((*STAGES, "soak", "rust-reference"), "not_run"))
     if mode == "inventory":
         return
     failures = []
-    for stage in stages if mode == "all" else stages[:1]:
+    for stage in STAGES if mode == "all" else STAGES[:1]:
         if collect and stage == "independent" and not REPORT.with_name("ci-independent.log").exists():
             # The extended job stops before independent checks if stress fails.
             failures.append("independent checks did not run")
@@ -824,12 +805,7 @@ def run(mode, *, collect=False):
             continue
         report["suites"][stage] = "passed"
         save(report)
-    if collect and os.environ.get("CHECKS_RESULT") != "success":
-        failures.append("verification group failed or skipped")
-    if failures:
-        report["failure"] = "; ".join(failures)
-        save(report)
-        raise ValueError(report["failure"])
+    finish_report(report, failures, collect)
     print(f"Reference evidence recorded in {REPORT}. Product acceptance pending.")
 
 

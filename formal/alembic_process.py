@@ -13,7 +13,7 @@ from alembic.operations import Operations
 from harness import local
 from harness.orm import SOURCE
 from harness.reference import clear_pg_env
-from harness.sql import check, local_dsn, query
+from harness.sql import check, expect_raises, local_dsn, query
 
 DDL = json.loads((SOURCE / "sqlalchemy.jsonl").read_text().splitlines()[10])
 DJANGO = json.loads((SOURCE / "django.jsonl").read_text().splitlines()[1])
@@ -131,20 +131,18 @@ def main(executable=None):
         root = Path(tmp)
         local.configure(root)
         port = local.free_port()
+        dsn = local_dsn(local.HOST, port)
         with local.postgres_reference(root, port):
-            with psycopg.connect(local_dsn("127.0.0.1", port), autocommit=True) as conn:
+            with psycopg.connect(dsn, autocommit=True) as conn:
                 django_create(conn)
             migrate(port)
-            with psycopg.connect(local_dsn("127.0.0.1", port), autocommit=True) as conn:
+            with psycopg.connect(dsn, autocommit=True) as conn:
                 exercise(conn)
-                try:
-                    query(conn, "INSERT INTO authors VALUES(3,'ivy')", [duplicate("authors", "authors_pkey")])
-                except AssertionError as error:
-                    check("detected wrong constraint", [duplicate("authors", "authors_name_key")],
-                          error.args[0][2]["results"])
-                else:
-                    raise AssertionError("missed constraint mutation")
-            with psycopg.connect(local_dsn("127.0.0.1", port), autocommit=True) as conn:
+                error = expect_raises(AssertionError, query, conn, "INSERT INTO authors VALUES(3,'ivy')",
+                                      [duplicate("authors", "authors_pkey")])
+                check("detected wrong constraint", [duplicate("authors", "authors_name_key")],
+                      error.args[0][2]["results"])
+            with psycopg.connect(dsn, autocommit=True) as conn:
                 readback(conn)
         print("PostgreSQL 18.7 matched Alembic and rejected a swapped constraint name.", flush=True)
         if executable is None:

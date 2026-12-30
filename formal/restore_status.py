@@ -9,11 +9,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from threading import Event
 
 from harness.local import free_port
-from harness.process import compare
+from harness.process import compare, rclone_s3, wait_until
+from harness.sql import expect_raises
 
 server = runpy.run_path(str(Path(__file__).with_name("single_server.py")))
 local, s3, endpoint = server["local"], server["s3"], server["endpoint"]
@@ -130,11 +130,7 @@ def upload_health(root, port):
             for directory in (data, data / "db.v2"):
                 fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    pass
-                else:
-                    raise AssertionError(("lost writer lock", directory))
+                    expect_raises(BlockingIOError, fcntl.flock, fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:
                     os.close(fd)
             if n == 4:
@@ -174,16 +170,15 @@ def sql(root, port):
 
     def published(position):
         digest = sha256(wal.read_bytes()).digest()
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            if selector.exists():
-                record = selector.read_bytes()
-                if record[108:140] == digest:
-                    compare("publication", int.from_bytes(record[28:36], "little"), position)
-                    compare("token", sha256(record[:-32]).digest(), record[-32:])
-                    return record
-            time.sleep(.02)
-        raise AssertionError(("missing publication", position))
+
+        def matching():
+            record = selector.read_bytes() if selector.exists() else b""
+            return record if record[108:140] == digest else None
+
+        record = wait_until(matching, timeout=8, interval=.02, failure=("missing publication", position))
+        compare("publication", int.from_bytes(record[28:36], "little"), position)
+        compare("token", sha256(record[:-32]).digest(), record[-32:])
+        return record
 
     with server["running"](data, port) as (_, conn):
         database = (data / "identity.v2").read_bytes()[5:21].hex()
@@ -354,7 +349,7 @@ if __name__ == "__main__":
         local["configure"](base)
         root = base / "case"
         (root / "store/zdb").mkdir(parents=True)
-        with s3["server"](root, writable=True) as (port, _):
+        with rclone_s3(root, writable=True) as (port, _):
             upload_health(root, port)
             sql(root, port)
             checkpoint(root, port)

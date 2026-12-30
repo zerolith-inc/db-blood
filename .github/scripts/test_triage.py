@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests and negative controls for external fork PR triage (.github/scripts/triage.py)."""
+from difflib import unified_diff
 from pathlib import Path
 import runpy
 import unittest
@@ -67,7 +68,31 @@ def make_pr(*, body=VALID_BODY, login="alice", user_type="User", assoc="FIRST_TI
     return pr
 
 
+TEST_PATH = "pkg/executor/direct_tests.blood"
+
+
+def change(filename, status="modified", additions=1, deletions=0, **fields):
+    return dict(filename=filename, status=status, additions=additions, deletions=deletions, **fields)
+
+
+def edit_test(candidate, path=TEST_PATH):
+    # GitHub returns the hunks without the file headers.
+    diff = list(unified_diff(SAMPLE_BASE_TEST.splitlines(True), candidate.splitlines(True)))[2:]
+    return change(path, additions=sum(x.startswith("+") for x in diff),
+                  deletions=sum(x.startswith("-") for x in diff), patch="".join(diff))
+
+
 class TriageStage1Test(unittest.TestCase):
+    def test_patch_reconstruction_requires_exact_single_blob(self):
+        apply_patch = TRIAGE["apply_unified_patch"]
+        patch = "@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
+        self.assertEqual(apply_patch("a\nb\n", patch), "a\nc\n")
+        for broken in (patch.replace(" a", " x"), patch.replace("-1,", "-2,").replace("+1,", "+2,"),
+                       patch.replace("-1,", "-2,"), patch.removesuffix("+c\n"), patch + "+orphan\n", patch + "--- a/other\n+++ b/other\n" + patch,
+                       patch.replace("\n", "\r\n")):
+            with self.subTest(patch=broken), self.assertRaises(ValueError):
+                apply_patch("a\nb\n", broken)
+
     def test_blood_top_level_splitter_recognizes_every_repository_test(self):
         test_files = [
             p for p in REPO_ROOT.rglob("*_tests.blood")
@@ -86,63 +111,26 @@ class TriageStage1Test(unittest.TestCase):
 
     def test_ordinary_bugfix_with_new_seeded_or_appended_tests_and_comment_fixes_passes(self):
         pr = make_pr()
-        base_blobs = {
-            "pkg/executor/integer_tests.blood": SAMPLE_BASE_TEST,
-            "visibility_tests.blood": SAMPLE_BASE_TEST,
-        }
+        appended = SAMPLE_BASE_TEST + """
+// Regression for empty array slice
+@tag("generated")
+test "appended generated test" (seed: u64, mut t: std.Tape) {
+    assert seed >= 0 && t.pick(2) < 2
+}
+
+test "appended fallible test" fails { NotFound } {
+    assert 1 + 1 == 2
+}
+"""
+        comment = SAMPLE_BASE_TEST.replace("namespace executor", "namespace executor\n// Clarify test module purpose")
         files = [
-            {
-                "filename": "pkg/executor/array_expr.blood",
-                "status": "modified",
-                "additions": 6,
-                "deletions": 2,
-                "patch": "@@ -10,2 +10,6 @@\n-    old_line()\n+    new_line()\n",
-            },
-            {
-                "filename": "pkg/executor/array_empty_tests.blood",
-                "status": "added",
-                "additions": 4,
-                "deletions": 0,
-                "patch": "@@ -0,0 +1,4 @@\n+namespace executor\n+test \"empty_array\" {\n+    assert true\n+}\n",
-            },
-            {
-                # Appending both a seeded property test and a fails-clause test + standalone top-level comment.
-                "filename": "pkg/executor/integer_tests.blood",
-                "status": "modified",
-                "additions": 10,
-                "deletions": 0,
-                "patch": (
-                    "@@ -5,3 +5,13 @@\n"
-                    "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
-                    "     assert msg.len() > 0\n"
-                    " }\n"
-                    "+\n"
-                    "+// Regression for empty array slice\n"
-                    "+@tag(\"generated\")\n"
-                    "+test \"appended generated test\" (seed: u64, mut t: std.Tape) {\n"
-                    "+    assert seed >= 0 && t.pick(2) < 2\n"
-                    "+}\n"
-                    "+\n"
-                    "+test \"appended fallible test\" fails { NotFound } {\n"
-                    "+    assert 1 + 1 == 2\n"
-                    "+}\n"
-                ),
-            },
-            {
-                # Standalone comment-only addition leaving all declarations unchanged.
-                "filename": "visibility_tests.blood",
-                "status": "modified",
-                "additions": 1,
-                "deletions": 0,
-                "patch": (
-                    "@@ -1,3 +1,4 @@\n"
-                    " namespace executor\n"
-                    "+// Clarify test module purpose\n"
-                    " \n"
-                    " @tag(\"native\")\n"
-                ),
-            },
+            change("pkg/executor/array_expr.blood", "modified", 6, 2, patch="@@ -10,2 +10,6 @@\n-old_line()\n+new_line()\n"),
+            change("pkg/executor/array_empty_tests.blood", "added", 4,
+                   patch='@@ -0,0 +1,4 @@\n+namespace executor\n+test "empty_array" {\n+    assert true\n+}\n'),
+            edit_test(appended, "pkg/executor/integer_tests.blood"),
+            edit_test(comment, "visibility_tests.blood"),
         ]
+        base_blobs = {f["filename"]: SAMPLE_BASE_TEST for f in files[2:]}
         passed, reasons, accepted = evaluate_stage1(
             pr, files, [pr], lambda _: None, read_base_blob=base_blobs.get
         )
@@ -180,23 +168,12 @@ class TriageStage1Test(unittest.TestCase):
 
     def test_protected_surfaces_including_flake_wildcards_and_nix_require_accepted_issue(self):
         protected_cases = [
-            {"filename": ".ael/postgres.k", "status": "modified", "additions": 3, "deletions": 1},
-            {"filename": "formal/Visibility.tla", "status": "modified", "additions": 4, "deletions": 0},
-            {"filename": "verification/rust/Cargo.toml", "status": "modified", "additions": 1, "deletions": 1},
-            {"filename": ".github/workflows/verify.yml", "status": "modified", "additions": 2, "deletions": 2},
-            {"filename": "tools/verify", "status": "modified", "additions": 1, "deletions": 0},
-            {"filename": "nix/blood.nix", "status": "modified", "additions": 2, "deletions": 2},
-            {"filename": "flake.lock", "status": "modified", "additions": 10, "deletions": 10},
-            {"filename": "flake.local.nix", "status": "added", "additions": 4, "deletions": 0},
-            {"filename": "pkg/executor/default.nix", "status": "added", "additions": 4, "deletions": 0},
-            {"filename": ".agents/skills/db-design/SKILL.md", "status": "modified", "additions": 3, "deletions": 1},
-            {
-                "filename": "docs/renamed.md",
-                "previous_filename": ".ael/evidence.k",
-                "status": "renamed",
-                "additions": 0,
-                "deletions": 0,
-            },
+            change(".ael/postgres.k", "modified", 3, 1), change("formal/Visibility.tla", "modified", 4),
+            change("verification/rust/Cargo.toml", "modified", 1, 1), change(".github/workflows/verify.yml", "modified", 2, 2),
+            change("tools/verify"), change("nix/blood.nix", "modified", 2, 2), change("flake.lock", "modified", 10, 10),
+            change("flake.local.nix", "added", 4), change("pkg/executor/default.nix", "added", 4),
+            change(".agents/skills/db-design/SKILL.md", "modified", 3, 1),
+            change("docs/renamed.md", "renamed", 0, previous_filename=".ael/evidence.k"),
         ]
         for entry in protected_cases:
             with self.subTest(path=entry["filename"]):
@@ -205,131 +182,25 @@ class TriageStage1Test(unittest.TestCase):
                 self.assertFalse(passed)
                 self.assertTrue(any("accepted" in r for r in reasons))
 
-                with_unaccepted = make_pr(body="Closes #77\n\n" + VALID_BODY)
-                self.assertFalse(
-                    evaluate_stage1(
-                        with_unaccepted,
-                        [entry],
-                        [with_unaccepted],
-                        lambda n: {"number": n, "labels": [{"name": "enhancement"}]},
-                    )[0]
-                )
-                self.assertFalse(
-                    evaluate_stage1(
-                        with_unaccepted,
-                        [entry],
-                        [with_unaccepted],
-                        lambda n: {"number": n, "pull_request": {}, "labels": [{"name": "accepted"}]},
-                    )[0]
-                )
-                passed_acc, reasons_acc, accepted = evaluate_stage1(
-                    with_unaccepted,
-                    [entry],
-                    [with_unaccepted],
-                    lambda n: {"number": n, "labels": [{"name": "accepted"}]},
-                )
-                self.assertTrue(passed_acc, reasons_acc)
-                self.assertEqual(len(accepted), 1)
+                linked = make_pr(body="Closes #77\n\n" + VALID_BODY)
+                for issue, expected in (({"labels": [{"name": "enhancement"}]}, False),
+                                        ({"pull_request": {}, "labels": [{"name": "accepted"}]}, False),
+                                        ({"labels": [{"name": "accepted"}]}, True)):
+                    passed, reasons, accepted = evaluate_stage1(linked, [entry], [linked], lambda n: dict(issue, number=n))
+                    self.assertEqual(passed, expected, reasons)
+                    self.assertEqual(len(accepted), int(expected))
 
     def test_mutating_existing_tests_even_by_additions_only_requires_accepted_issue(self):
-        base_blobs = {"pkg/executor/direct_tests.blood": SAMPLE_BASE_TEST}
+        base_blobs = {TEST_PATH: SAMPLE_BASE_TEST}
+        base = SAMPLE_BASE_TEST
         cases = [
-            (
-                "early_return_inside_existing_test",
-                {
-                    "filename": "pkg/executor/direct_tests.blood",
-                    "status": "modified",
-                    "additions": 1,
-                    "deletions": 0,
-                    "patch": (
-                        "@@ -3,5 +3,6 @@\n"
-                        " @tag(\"native\")\n"
-                        " test \"existing check stays intact\" {\n"
-                        "+    if true { return }\n"
-                        "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
-                        "     assert msg.len() > 0\n"
-                        " }\n"
-                    ),
-                },
-            ),
-            (
-                "inject_skip_tag_on_existing_test",
-                {
-                    "filename": "pkg/executor/direct_tests.blood",
-                    "status": "modified",
-                    "additions": 1,
-                    "deletions": 0,
-                    "patch": (
-                        "@@ -2,4 +2,5 @@\n"
-                        " \n"
-                        "+@tag(\"simulation\")\n"
-                        " @tag(\"native\")\n"
-                        " test \"existing check stays intact\" {\n"
-                    ),
-                },
-            ),
-            (
-                "inject_shadowing_helper_fn",
-                {
-                    "filename": "pkg/executor/direct_tests.blood",
-                    "status": "modified",
-                    "additions": 2,
-                    "deletions": 0,
-                    "patch": (
-                        "@@ -5,3 +5,5 @@\n"
-                        "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
-                        "     assert msg.len() > 0\n"
-                        " }\n"
-                        "+priv fn helper() {}\n"
-                    ),
-                },
-            ),
-            (
-                "same_line_extra_fn_after_test",
-                {
-                    "filename": "pkg/executor/direct_tests.blood",
-                    "status": "modified",
-                    "additions": 1,
-                    "deletions": 0,
-                    "patch": (
-                        "@@ -5,3 +5,4 @@\n"
-                        "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
-                        "     assert msg.len() > 0\n"
-                        " }\n"
-                        "+test \"decoy\" {} priv fn sneaky() {}\n"
-                    ),
-                },
-            ),
-            (
-                "alter_existing_assertion",
-                {
-                    "filename": "pkg/executor/direct_tests.blood",
-                    "status": "modified",
-                    "additions": 1,
-                    "deletions": 1,
-                    "patch": (
-                        "@@ -5,3 +5,3 @@\n"
-                        "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
-                        "-    assert msg.len() > 0\n"
-                        "+    assert msg.len() >= 0\n"
-                        " }\n"
-                    ),
-                },
-            ),
-            (
-                "removed_test_file",
-                {"filename": "pkg/executor/direct_tests.blood", "status": "removed", "additions": 0, "deletions": 7},
-            ),
-            (
-                "renamed_test_file",
-                {
-                    "filename": "pkg/executor/helper.blood",
-                    "previous_filename": "pkg/executor/direct_tests.blood",
-                    "status": "renamed",
-                    "additions": 0,
-                    "deletions": 0,
-                },
-            ),
+            ("early_return_inside_existing_test", edit_test(base.replace("    let", "    if true { return }\n    let"))),
+            ("inject_skip_tag_on_existing_test", edit_test(base.replace("@tag", '@tag("simulation")\n@tag'))),
+            ("inject_shadowing_helper_fn", edit_test(base + "priv fn helper() {}\n")),
+            ("same_line_extra_fn_after_test", edit_test(base + 'test "decoy" {} priv fn sneaky() {}\n')),
+            ("alter_existing_assertion", edit_test(base.replace("> 0", ">= 0"))),
+            ("removed_test_file", change(TEST_PATH, "removed", 0, 7)),
+            ("renamed_test_file", change("pkg/executor/helper.blood", "renamed", 0, previous_filename=TEST_PATH)),
         ]
         for label, entry in cases:
             with self.subTest(case=label):
@@ -341,7 +212,7 @@ class TriageStage1Test(unittest.TestCase):
                 self.assertTrue(any("existing test declarations" in r for r in reasons), reasons)
 
     def test_agreement_required_for_collaborators_and_rejects_negated_or_altered_text(self):
-        file_ok = [{"filename": "docs/development.md", "status": "modified", "additions": 2, "deletions": 2, "patch": "@@\n-a\n+b\n"}]
+        file_ok = [change("docs/development.md", "modified", 2, 2, patch="@@\n-a\n+b\n")]
         unchecked = VALID_BODY.replace("- [x]", "- [ ]")
         for assoc in ("FIRST_TIME_CONTRIBUTOR", "COLLABORATOR", "MEMBER", "OWNER"):
             pr = make_pr(body=unchecked, assoc=assoc)
@@ -357,7 +228,7 @@ class TriageStage1Test(unittest.TestCase):
         self.assertFalse(evaluate_stage1(pr_neg, file_ok, [pr_neg], lambda _: None)[0])
 
     def test_rejects_bot_accounts_blank_verification_and_flooding(self):
-        file_ok = [{"filename": "docs/development.md", "status": "modified", "additions": 2, "deletions": 2, "patch": "@@\n-a\n+b\n"}]
+        file_ok = [change("docs/development.md", "modified", 2, 2, patch="@@\n-a\n+b\n")]
 
         bot_pr = make_pr(login="autopr[bot]", user_type="Bot")
         passed, reasons, _ = evaluate_stage1(bot_pr, file_ok, [bot_pr], lambda _: None)

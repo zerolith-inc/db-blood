@@ -151,16 +151,11 @@ def publication(fault):
             uncovered = {k for k, r in LOCAL.items() if r.position > END[selected]}
             expect("local WAL retained", uncovered, {"w5"} if complete else {"w3", "w4", "w5"})
     objects = OLD | staged
-    for suffix in [("w4",), ("w3",), ("w3", "w3", "w4"), ("w4", "w3"), ("w3", "w4", "w5")]:
-        invalid = objects | LOCAL | {"A": replace(objects["A"], suffix=suffix)}
-        expect(f"WAL {suffix}", publish(invalid, "G", "A", fault), "G")
-        expect("invalid replay", restore(invalid, "A", fault), None)
-        expect("uncertain WAL", sweep(invalid, {"G"}, ["A"], fault), invalid)
-    tentative = objects | {"w4": replace(objects["w4"], committed=False)}
-    expect("uncommitted", publish(tentative, "G", "A", fault), "G")
-    expect("tentative replay", restore(tentative, "A", fault), None)
+    suffixes = [("w4",), ("w3",), ("w3", "w3", "w4"), ("w4", "w3"), ("w3", "w4", "w5")]
     anchor = objects["A"]
-    for case, changes in [
+    invalid_wal = [(f"WAL {suffix}", LOCAL | {"A": replace(anchor, suffix=suffix)}) for suffix in suffixes]
+    for case, changes in invalid_wal + [
+        ("uncommitted", {"w4": replace(objects["w4"], committed=False)}),
         ("false coverage", {"A": replace(anchor, covered=3, suffix=("w4",))}),
         ("wrong directory", {"A": replace(anchor, directory="dirG")}),
         ("wrong catalog", {"A": replace(anchor, catalog="catalogG")}),

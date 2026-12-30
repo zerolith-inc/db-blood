@@ -1,5 +1,6 @@
 """Run with nix develop .#review -c python3 -I .github/scripts/test_review.py from the repo root."""
-from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import runpy
@@ -10,11 +11,22 @@ from unittest.mock import patch
 review = runpy.run_path(".github/scripts/review.py")
 
 
+@contextmanager
+def local_gateway(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with patch.dict(review["run_model"].__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
+                yield
+        finally:
+            server.shutdown()
+
+
 class ReviewTest(unittest.TestCase):
     def test_app_server_preserves_review_input(self):
         # Capture the real App Server request before inference. The default tool
         # output budget silently elides the middle of large ExternalMessages.
-        run_model = review["run_model"]
         assess = review["assess"]
         sent = []
 
@@ -27,15 +39,8 @@ class ReviewTest(unittest.TestCase):
         for patch_text in ("変更" * 160000, "x" * 990000):
             sent.clear()
             inputs = {"head": review["git"]("rev-parse", "HEAD"), "patch": patch_text}
-            with HTTPServer(("127.0.0.1", 0), Capture) as server:
-                url = f"http://127.0.0.1:{server.server_port}/v1"
-                Thread(target=server.serve_forever, daemon=True).start()
-                try:
-                    with patch.dict(run_model.__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
-                        with self.assertRaises(RuntimeError):
-                            assess("Check transport", inputs)
-                finally:
-                    server.shutdown()
+            with local_gateway(Capture), self.assertRaises(RuntimeError):
+                assess("Check transport", inputs)
             self.assertEqual(sent, [json.dumps(inputs, ensure_ascii=False)])
         with self.assertRaisesRegex(ValueError, "Review input too large"):
             assess("Check char bound", {"head": "abc", "patch": "x" * 1_100_000})
@@ -82,14 +87,8 @@ class ReviewTest(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(stream)
 
-            with ThreadingHTTPServer(("127.0.0.1", 0), MockGateway) as server:
-                url = f"http://127.0.0.1:{server.server_port}/v1"
-                Thread(target=server.serve_forever, daemon=True).start()
-                try:
-                    with patch.dict(run_model.__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
-                        result = run_model(model, effort, "Check lookup retention", head, payload, head)
-                finally:
-                    server.shutdown()
+            with local_gateway(MockGateway):
+                result = run_model(model, effort, "Check lookup retention", head, payload, head)
             return result, kept_per_request
 
         verdict, kept = run_with_reported_tokens(270_000)
@@ -119,9 +118,8 @@ class ReviewTest(unittest.TestCase):
         }
         compacted, payload = compact(inputs, 500)
         self.assertLessEqual(len(payload.encode()), 500)
-        self.assertEqual(compacted["contracts"]["docs/milestones.md"], "m")
-        self.assertEqual(compacted["contracts"][".ael/phase1.k"], "p")
-        self.assertEqual(compacted["contracts"][".ael/evidence.k"], "base_evidence")
+        for path, expected in (("docs/milestones.md", "m"), (".ael/phase1.k", "p"), (".ael/evidence.k", "base_evidence")):
+            self.assertEqual(compacted["contracts"][path], expected)
         self.assertIn("read_source", compacted["contracts"][".ael/control.k"])
 
     def test_safety_block_falls_back_through_configured_models_only_on_safety_errors(self):

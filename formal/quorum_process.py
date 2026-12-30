@@ -1,5 +1,5 @@
 """Relay local replica traffic for the four Handoff schedules."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from harness.sql import expect_raises
 
 check = runpy.run_path(str(Path(__file__).with_name("negative") / "handoff.py"))["check"]
 
@@ -488,12 +489,8 @@ def decision_epoch(stack, root, operation, epoch, traffic):
     require(two.send("publication"), "null")
     channel, = root.glob("decision-*")
     with channel.open() as fd:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            traffic.append(dict(locked=channel.name))
-        else:
-            raise AssertionError("leader released its decision lock")
+        expect_raises(BlockingIOError, fcntl.flock, fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        traffic.append(dict(locked=channel.name))
     reply = two.send(request)
     if epoch == 2:
         denied(reply)
@@ -680,99 +677,66 @@ def malformed_reply(stack, root, fault, traffic):
     require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
 
 
+@contextmanager
+def schedule_run(active, traffic, key, **details):
+    active.clear()
+    active.update(schedule=key, **details)
+    traffic[key] = []
+    with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+        yield stack, Path(root), traffic[key]
+
+
 if __name__ == "__main__":
     target = Path("target/evidence/quorum-process.json")
     failure = target.with_name("quorum-process-failure.json")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.unlink(missing_ok=True)
     failure.unlink(missing_ok=True)
-    runs, traffic = {}, {}
+    runs, traffic, active = {}, {}, {}
+
+    def run(key, case, *, directory=None, **options):
+        with schedule_run(active, traffic, key) as (stack, root, events):
+            case(stack, root / (directory or key), traffic=events, **options)
+
     try:
         for sync in ("one", "two"):
             for reply in ("drop", "deliver"):
                 key = f"{sync}-{reply}"
-                active = dict(schedule=key, sync=sync, reply=reply)
-                runs[key], traffic[key] = [], []
-                with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                    schedule(stack, Path(root), sync, reply, runs[key], traffic[key])
+                runs[key] = []
+                with schedule_run(active, traffic, key, sync=sync, reply=reply) as (stack, root, events):
+                    schedule(stack, root, sync, reply, runs[key], events)
                     active["case"] = "lost-publication"
-                    lost_publication(stack, Path(root) / "lost", sync == "two", reply == "drop", traffic[key])
+                    lost_publication(stack, root / "lost", sync == "two", reply == "drop", events)
                     active["case"] = "orphan-request"
-                    orphan_request(stack, Path(root) / "orphan", "fresh" if sync == "one" else "publish",
-                                   reply == "drop", traffic[key])
+                    orphan_request(stack, root / "orphan", "fresh" if sync == "one" else "publish", reply == "drop", events)
         for operation in ("fresh", "publish"):
-            key = f"owner-exit-{operation}"
-            active = dict(schedule=key)
-            traffic[key] = []
-            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                orphan_request(stack, Path(root) / key, operation, True, traffic[key], paused=True)
-        active = dict(schedule="inconsistent-probe")
-        traffic["inconsistent-probe"] = []
-        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-            inconsistent_probe(stack, Path(root) / "probe", traffic["inconsistent-probe"])
-        active = dict(schedule="duplicate-decision")
-        traffic["duplicate-decision"] = []
-        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-            duplicate_decision(stack, Path(root) / "duplicate", traffic["duplicate-decision"])
-        active = dict(schedule="replaced-decision")
-        traffic["replaced-decision"] = []
-        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-            duplicate_decision(stack, Path(root) / "replaced", traffic["replaced-decision"], replaced=True)
+            run(f"owner-exit-{operation}", orphan_request, operation=operation, crash=True, paused=True)
+        run("inconsistent-probe", inconsistent_probe, directory="probe")
+        run("duplicate-decision", duplicate_decision, directory="duplicate")
+        run("replaced-decision", duplicate_decision, directory="replaced", replaced=True)
         for replaced in (False, True):
-            key = "withdrawn-replaced" if replaced else "withdrawn"
-            active = dict(schedule=key)
-            traffic[key] = []
-            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                withdrawn_decision(stack, Path(root) / key, traffic[key], replaced)
-        active = dict(schedule="large-history")
-        traffic["large-history"] = []
-        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-            large_history(stack, Path(root) / "large", traffic["large-history"])
+            run("withdrawn-replaced" if replaced else "withdrawn", withdrawn_decision, replaced=replaced)
+        run("large-history", large_history, directory="large")
         for key, after_sync in (("preflight-head", False), ("failed-head", True)):
-            active = dict(schedule=key)
-            traffic[key] = []
-            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                failed_head(stack, Path(root) / key, traffic[key], after_sync=after_sync)
+            run(key, failed_head, after_sync=after_sync)
         for operation in ("publish", "fresh"):
             for epoch in (1, 2):
-                key = f"decision-{operation}-epoch-{epoch}"
-                active = dict(schedule=key)
-                traffic[key] = []
-                with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                    decision_epoch(stack, Path(root) / key, operation, epoch, traffic[key])
+                run(f"decision-{operation}-epoch-{epoch}", decision_epoch, operation=operation, epoch=epoch)
         for field in ("fresh", "challenge", "id", "epoch", "publish", "entries", "database"):
-            key = f"mismatch-{field}"
-            active = dict(schedule=key)
-            traffic[key] = []
-            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                mismatched_decision(stack, Path(root) / key, field, traffic[key])
+            run(f"mismatch-{field}", mismatched_decision, field=field)
         for fault in ("invalid", "truncated", "missing-id", "id-type", "extra-field", "non-utf8"):
-            key = f"malformed-{fault}"
-            active = dict(schedule=key)
-            traffic[key] = []
-            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                malformed_reply(stack, Path(root) / key, fault, traffic[key])
+            run(f"malformed-{fault}", malformed_reply, fault=fault)
         for command in (b"", b"\xff\n", b"decide not-json\n"):
             active = dict(schedule="invalid-command", command=command.hex())
             with tempfile.TemporaryDirectory() as root:
                 invalid_command(root, command)
         for publish in (True, False):
             key = "publication-io" if publish else "fresh-io"
-            active = dict(schedule=key)
-            traffic[key] = []
-            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                decision_io(stack, Path(root) / key, traffic[key], publish)
-            key += "-cleanup-mismatch"
-            active = dict(schedule=key)
-            traffic[key] = []
-            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                decision_io(stack, Path(root) / key, traffic[key], publish, cleanup=True)
+            run(key, decision_io, publish=publish)
+            run(key + "-cleanup-mismatch", decision_io, publish=publish, cleanup=True)
             for blocked in (False, True):
                 key = ("publish" if publish else "fresh") + ("-cleanup-blocked" if blocked else "-cleanup-control")
-                active = dict(schedule=key)
-                traffic[key] = []
-                with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                    completed_cleanup(stack, Path(root) / key, traffic[key], publish, blocked)
+                run(key, completed_cleanup, publish=publish, blocked=blocked)
         active = dict(schedule="check")
         check(runs)
     except Exception as error:

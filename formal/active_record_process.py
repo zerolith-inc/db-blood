@@ -10,7 +10,7 @@ from pathlib import Path
 import psycopg
 
 from harness import local
-from harness.sql import check, command, local_dsn
+from harness.sql import check, command, expect_raises, local_dsn
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "postgres" / "orm" / "active_record.jsonl"
@@ -122,13 +122,8 @@ def main(arg):
             startup(port)
             wrong = [(fields, rows.copy()) for fields, rows in expected]
             wrong[2][1].popitem()
-            try:
-                compare(expected, wrong)
-            except AssertionError as error:
-                if error.args[0][:2] != ("rows", 2):
-                    raise
-            else:
-                raise AssertionError("missing type escaped comparison")
+            error = expect_raises(AssertionError, compare, expected, wrong)
+            check("missing type", ("rows", 2), error.args[0][:2])
             print("PostgreSQL 18.7 and Active Record 7.2.3 startup matched, missing type rejected.", flush=True)
         with local.running(arg, root / "db", port) as (_, conn):
             compare(expected, observe(conn))

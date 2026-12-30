@@ -1,6 +1,4 @@
 """Compare ordinary integer columns on PostgreSQL 18.7 and a restarted Blood server."""
-import os
-import socket
 import sys
 from struct import pack
 
@@ -47,6 +45,11 @@ def readback(conn):
           values(meta, [(b"atttypid", 26, 4, 0), (b"typname", 19, 64, 0), (b"format_type", 25, -1, 0)]))
 
 
+def sync(pg, request, *expected, ready=b"I"):
+    with wire.WireSession.borrowed(pg) as session:
+        session.sync(request, *expected, status=ready)
+
+
 def update_plans(conn, index_statistics=False, *, reopened=False):
     pg = conn.pgconn
     bound, closed = wire.BOUND, wire.CLOSED
@@ -63,11 +66,7 @@ def update_plans(conn, index_statistics=False, *, reopened=False):
             request += wire.close(b"S", name)
         if execute:
             request += wire.execute("")
-        with socket.socket(fileno=os.dup(pg.socket)) as sock, sock.makefile("rb") as reader:
-            sock.settimeout(5)
-            sock.sendall(request + wire.message(b"S"))
-            for frame in (*expected, (b"Z", ready)):
-                check((name, args), frame, wire.receive(reader))
+        sync(pg, request, *expected, ready=ready)
 
     def warm(name, args, count=5):
         for _ in range(count):
@@ -79,13 +78,15 @@ def update_plans(conn, index_statistics=False, *, reopened=False):
         cycle("", [bad, absent], *((bound, miss) if generic else (overflow,)))
 
     if reopened:
-        check_size("populated", True)
-        check_size("rolled", True)
-        check_size("altered", False)
+        for table, generic in [("populated", True), ("rolled", True), ("altered", False)]:
+            check_size(table, generic)
         return
 
-    command(conn, "CREATE TABLE planned(i int, b bigint)", "CREATE TABLE")
-    command(conn, "INSERT INTO planned VALUES(1,1)", "INSERT 0 1")
+    def seed(table):
+        command(conn, f"CREATE TABLE {table}(i int, b bigint)", "CREATE TABLE")
+        command(conn, f"INSERT INTO {table} VALUES(1,1)", "INSERT 0 1")
+
+    seed("planned")
     prepare("reuse")
     cycle("reuse", [bad, absent], overflow)
     warm("reuse", [b"1", absent], 4)
@@ -105,10 +106,9 @@ def update_plans(conn, index_statistics=False, *, reopened=False):
     # scan. More full scans eventually make the generic plan worthwhile.
     prepare("mixed")
     cycle("mixed", [b"1", None], bound, miss)
-    warm("mixed", [b"1", absent], 4)
-    cycle("mixed", [bad, absent], overflow)
-    warm("mixed", [b"1", absent], 3)
-    cycle("mixed", [bad, absent], bound, miss)
+    for scans, expected in [(4, (overflow,)), (3, (bound, miss))]:
+        warm("mixed", [b"1", absent], scans)
+        cycle("mixed", [bad, absent], *expected)
 
     hit = wire.complete("UPDATE 1")
     for predicate, initial, expected in [(b" WHERE b=999", miss, (bound, miss)),
@@ -160,14 +160,12 @@ def update_plans(conn, index_statistics=False, *, reopened=False):
         warm(name, [b"1", absent], scans)
     cycle("failed", [bad, absent], overflow)
     command(conn, "ALTER TABLE planned ADD COLUMN note text", "ALTER TABLE")
-    cycle("first", [bad, absent], bound, miss)
-    cycle("costed", [bad, absent], overflow)
-    cycle("failed", [bad, absent], overflow)
+    for name, expected in [("first", (bound, miss)), ("costed", (overflow,)), ("failed", (overflow,))]:
+        cycle(name, [bad, absent], *expected)
     result = command(conn, "SELECT i FROM planned", "SELECT 1")
     check("failed casts left the row intact", [[b"1"]], values(result, [(b"i", 23, 4, 0)]))
 
-    command(conn, "CREATE TABLE populated(i int, b bigint)", "CREATE TABLE")
-    command(conn, "INSERT INTO populated VALUES(1,1)", "INSERT 0 1")
+    seed("populated")
     prepare("old", b"UPDATE populated SET i=$1 WHERE b=$2")
     warm("old", [b"1", None], 6)
     command(conn, "CREATE INDEX populated_b ON populated(b)", "CREATE INDEX")
@@ -180,8 +178,7 @@ def update_plans(conn, index_statistics=False, *, reopened=False):
     # An in-place pg_class update outlives the index. An uncommitted
     # replacement of the table definition takes its estimate with it.
     for table in ("rolled", "altered"):
-        command(conn, f"CREATE TABLE {table}(i int, b bigint)", "CREATE TABLE")
-        command(conn, f"INSERT INTO {table} VALUES(1,1)", "INSERT 0 1")
+        seed(table)
         command(conn, "BEGIN", "BEGIN", state="INTRANS")
         if table == "altered":
             command(conn, f"ALTER TABLE {table} ADD note text", "ALTER TABLE", state="INTRANS")
@@ -236,15 +233,10 @@ def exercise(conn, index_statistics=False):
     check("numeric Parse", pq.ExecStatus.COMMAND_OK,
           pg.prepare(b"numeric", sql.format(HI+1).encode()).status)
     # Bind alone must reject the numeric assignment, even with no matching row.
-    with socket.socket(fileno=os.dup(pg.socket)) as sock, sock.makefile("rb") as reader:
-        sock.settimeout(5)
-        sock.sendall(wire.bind("", "numeric") + wire.message(b"S"))
-        check("numeric at Bind", (b"E", [b"C22003"]), wire.receive(reader))
-        check("recovered", (b"Z", b"I"), wire.receive(reader))
-    command(conn, f"INSERT INTO books VALUES(8,1),(9,{LO-1})", "22003")
-    command(conn, "INSERT INTO books VALUES(8,2147483648),(9,'oops')", "22P02")
-    command(conn, "INSERT INTO books VALUES(NULL,1)", "23502")
-    command(conn, "INSERT INTO books VALUES(10,'-0x80000000')", "INSERT 0 1")
+    sync(pg, wire.bind("", "numeric"), (b"E", [b"C22003"]))
+    for rows, tag in [(f"(8,1),(9,{LO-1})", "22003"), ("(8,2147483648),(9,'oops')", "22P02"),
+                      ("(NULL,1)", "23502"), ("(10,'-0x80000000')", "INSERT 0 1")]:
+        command(conn, f"INSERT INTO books VALUES{rows}", tag)
     command(conn, "UPDATE books SET id=$1 WHERE id=$2", "UPDATE 1", params=[b"11", pack(">i", 10)],
             types=[0, 23], formats=[0, 1])
     result = command(conn, "DELETE FROM books WHERE id=$1 RETURNING author_id", "DELETE 1", params=[b"11"])
