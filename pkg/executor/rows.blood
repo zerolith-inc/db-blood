@@ -12,6 +12,60 @@ priv fn column(table: catalog.Table, name: str, position: i32) -> u64 fails { Di
     found ?? fail Diagnostic { code: "42703", position }
 }
 
+// A single unfiltered heap projection can retain native values until
+// INSERT assignment or the requested NO SCROLL page. Use the ordinary
+// binder for aliases, stars, privileges and the result descriptor.
+priv struct DirectProjection { table: catalog.Table, fields: Vec<Field>, slots: Vec<u64>, needed: Vec<bool> }
+
+priv fn direct_projection(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
+    mut cache: SchemaCache) -> Option<DirectProjection> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if sources.len != 1 || sources[0].temporary ||
+        (try parser.value_fields(query, ["targetList","fromClause","op","limitOption"])) is .Err(_) { return .None }
+    let .Ok(from) = try query.get("fromClause") else { return .None }
+    if from.len() != 1 { return .None }
+    let .Ok(var) = try { from.at(0)?.get("RangeVar")? } else { return .None }
+    let .Ok(targets) = try query.get("targetList") else { return .None }
+    for i in 0..targets.len() {
+        if (try { targets.at(i)?.get("ResTarget")?.get("val")?.get("ColumnRef")? }) is .Err(_) { return .None }
+    }
+    let (heap, input) = open_heap(mut e, s, sources[0], mut cache)?
+    if heap.access.enabled || !heap.table.view.is_empty() { return .None }
+    let aliases: Set<str> = Set.new()
+    let bound: Option<CatalogRows> = try {
+        let named = named_source(move input, var, mut aliases)?
+        catalog_project(.{}, move named, query, true)?
+    }
+    let .Some(output) = move bound else { return .None }
+    let fields: Vec<Field> = []
+    let slots: Vec<u64> = []
+    let needed = Vec.filled(heap.table.columns.len(), false)
+    for i in 0..output.columns.len() {
+        let .Input(pos) = output.bindings[i].op else { return .None }
+        if pos >= needed.len() || custom_field(heap.table.columns[pos]) { return .None }
+        needed[pos] = true
+        slots.push(pos)
+        fields.push(output.columns[i].field.clone())
+    }
+    .Some(.{ table: move heap.table, fields, slots, needed })
+}
+
+// Resolve a batch of named writes once, retaining ambiguous-column errors.
+priv fn write_slots(table: catalog.Table) -> Map<str, u64> {
+    let slots: Map<str, u64> = Map.new()
+    for i in 0..table.columns.len() {
+        let name = table.columns[i].name
+        let pos = if slots.contains(name) { std.u64.MAX } else { i }
+        slots.insert(name.clone(), pos)
+    }
+    slots
+}
+
+priv fn write_slot(slots: Map<str, u64>, name: str, position: i32) -> u64 fails { Diagnostic } {
+    let pos = slots.lookup(name) ?? fail Diagnostic { code: "42703", position }
+    if pos == std.u64.MAX { fail Diagnostic { code: "42702", position, message: "column reference \"$name\" is ambiguous" } }
+    pos
+}
+
 // Unquoted constants keep their wider type through analysis. Assignment
 // overflow is folded at planning time, while comparison never narrows them.
 priv fn numeric_overflow(kind: keys.Kind, value: parser.Literal) -> bool {
@@ -267,6 +321,33 @@ priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool fails { Diagnos
         },
         .NullTest(pos, is_null) => (values[pos] is .Null) == is_null,
     }
+}
+
+// Only discard candidates when the whole conjunction is total. This
+// excludes volatile calls, arithmetic and casts that can raise errors.
+priv fn write_access(table: catalog.Table, indexes: [WriteIndex], condition: Scalar) -> (RowFilter, Path) {
+    if !catalog_ready(condition, table.columns.len()) { return (.All, .Heap) }
+    let choice: (RowFilter, Path) = (.All, .Heap)
+    for expr in condition.args {
+        if !(expr.op is .Compare(op) && op == "=") { continue }
+        let term: Option<BoundTerm> = try probe_term(table, expr)
+        let .Some(probe) = move term else { continue }
+        if probe.folded_null { return (.Never, .Heap) }
+        let slot = probe.slot
+        let field = table.columns[slot]
+        let oid = if custom_field(field) { field_oid(field) } else { 0u64 }
+        if field.primary && table.primary_tail.is_empty() {
+            return (.Column(slot, oid, probe.values[0].clone(), .Equal), .Heap)
+        }
+        for item in indexes {
+            let idx = item.index
+            if idx.column != slot || idx.lower || !idx.predicate.is_empty() { continue }
+            let path = if item.primary { Path.Heap } else { Path.Index(idx.name.clone()) }
+            choice = (.Column(slot, oid, probe.values[0].clone(), .Equal), move path)
+            break
+        }
+    }
+    choice
 }
 
 priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant, access: RowAccess = .{}, command: str = "select", forced_heap: bool = false)
@@ -609,7 +690,7 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output needs { std.sy
     let binary = fetch.formats.contains(1)
     let typed: Vec<TypedRow> = []
     let last: Vec<u64> = []
-    if binary && fetch.next < end {
+    if fetch.next < end {
         let first = if fetch.order.is_empty() { fetch.next } else { fetch.order[fetch.next] }
         last = Vec.filled(fetch.data[first].values.len(), 0u64)
         for i in 0..fetch.sources.len() { last[fetch.sources[i]] = i }
@@ -632,10 +713,13 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output needs { std.sy
             typed.push(typed_row(fetch, fields, move values, last)?)
             continue
         }
-        let cells: Vec<Option<str>> = []
+        let cells: Vec<Option<str>> = Vec.with_capacity(fetch.sources.len())
         for pos in fetch.sources {
             let oid = if cells.len() < fields.len() { fields[cells.len()].oid } else { 0u64 }
-            cells.push(text_cell(oid, values[pos], fetch.time_zone)?)
+            if last[pos] == cells.len() && values[pos] is .Text(_) && plain_text(oid, fetch.time_zone) {
+                let .Text(text) = std.mem.replace(mut values[pos], .Null) else { fail catalog.Error.Corrupt }
+                cells.push(.Some(move text))
+            } else { cells.push(text_cell(oid, values[pos], fetch.time_zone)?) }
         }
         rows.push(move cells)
     }

@@ -1057,7 +1057,9 @@ priv fn output_fields(output: Output) -> Option<[Field]> {
 // literal or IN list. All catalog lookups and permissions run again.
 priv fn cache_statement_syntax(mut s: Session, mut batch: Pending, waiting: bool) {
     if !batch.nested && !waiting && (batch.phase == .Simple || batch.phase == .Execute) && batch.sql.len() <= 4096 &&
-        batch.statements.len() == 1 && (batch.statements[0].statement is .Select { .. } || batch.statements[0].statement is .Catalog(_)) {
+        batch.statements.len() == 1 && (batch.statements[0].statement is .Select { .. } || batch.statements[0].statement is .Catalog(_) ||
+            batch.statements[0].statement is .Insert { .. } || batch.statements[0].statement is .Update { .. } ||
+            batch.statements[0].statement is .Delete { .. }) {
         let source: Option<str> = if batch.phase == .Execute { .Some(batch.statement.clone()) } else { .None }
         s.syntax = .Some(.{ source, sql: std.mem.replace(mut batch.sql, ""), statements: std.mem.replace(mut batch.statements, []) })
     }
@@ -1512,19 +1514,31 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if s.cursors.contains(name) || s.portals.contains(name) { fail Diagnostic { code: "42P03" } }
                 let .Some(sources) = read_sources(mut e, s, query, .Simple, mut batch.binding)? else { fail transactions.Error.Waiting }
                 e.start_at(s.tx, now)?
-                let fetch = Fetch { until: s.until, time_zone: session_zone(s), defer_errors: !hold }
-                let result = catalog_query(mut e, s, query, sources, false, mut batch.params, mut fetch, Map.new(), batch.path is .Some(.Heap))?
-                e.end_statement(s.tx)?
-                let .Rows { fields, rows, .. } = move result else { fail Diagnostic { code: "0A000" } }
-                s.cursors.insert(name.clone(), .{ fields, rows, depth: s.saved_settings.len(), hold, binary: (options & 1) != 0,
-                    scroll: (options & 4) == 0, error: move fetch.late_error })
+                let forward = if !hold && (options & 4) != 0 && !historical {
+                    forward_cursor(mut e, s, query, sources, mut batch.params, (options & 1) != 0)?
+                } else { Option<SqlCursor>.None }
+                if move forward is .Some(cursor) {
+                    e.hold_portal(s.tx, cursor_reader(name))?
+                    s.cursors.insert(name.clone(), move cursor)
+                } else {
+                    let fetch = Fetch { until: s.until, time_zone: session_zone(s), defer_errors: !hold }
+                    let result = catalog_query(mut e, s, query, sources, false, mut batch.params, mut fetch, Map.new(), batch.path is .Some(.Heap))?
+                    e.end_statement(s.tx)?
+                    let .Rows { fields, rows, .. } = move result else { fail Diagnostic { code: "0A000" } }
+                    s.cursors.insert(name.clone(), .{ fields, rows, depth: s.saved_settings.len(), hold, binary: (options & 1) != 0,
+                        scroll: (options & 4) == 0, error: move fetch.late_error })
+                }
                 .Some(.Command("DECLARE CURSOR"))
             } else if stmt is .FetchCursor(name, direction, count, moving) {
-                .Some(cursor_fetch(mut s, name, direction, count, moving, batch.phase)?)
+                .Some(cursor_fetch(mut s, mut e, now, name, direction, count, moving, batch.phase)?)
             } else if stmt is .CloseCursor(name) {
                 if name is .Some(id) {
-                    if s.cursors.remove(id).is_none() { fail Diagnostic { code: "34000" } }
-                } else { s.cursors.clear() }
+                    let .Some(cursor) = s.cursors.remove(id) else { fail Diagnostic { code: "34000" } }
+                    if cursor.scan.is_some() { e.close_portal(s.tx, cursor_reader(id))? }
+                } else {
+                    for id in s.cursors.keys() { e.close_portal(s.tx, cursor_reader(id))? }
+                    s.cursors.clear()
+                }
                 .Some(.Command("CLOSE CURSOR"))
             } else if stmt is .Prepare(id, query) {
                 let plan = prepare_sql(mut e,s,now,id,query,located.at,batch.sql,mut results)?
@@ -1544,7 +1558,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                             let refs = References { mode: s.settings.refs.mode }
                             let output = execute_sql(mut e,s,now,prepared,located.at.execute_into,mut params,mut batch,
                                 mut command_started,mut refs,mut results)?
-                            for event in move refs.pending { s.settings.refs.pending.push(move event) }
+                            append_pending(mut s.settings.refs, move refs)
                             if output.is_some() && !analyzing(batch.phase) {
                                 let plan = s.prepared.remove(id) ?? fail catalog.Error.Corrupt
                                 count_sql_plan(mut plan)
@@ -1589,7 +1603,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 let refs = References { mode: s.settings.refs.mode }
                 let result = execute_one(mut e, s, now, plan.statement, plan.at, .None, .Simple, "",
                     mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started, mut refs, mut results)?
-                for event in move refs.pending { s.settings.refs.pending.push(move event) }
+                append_pending(mut s.settings.refs, move refs)
                 if move result is .Some(rows) { .Some(copy_output(format, move rows)?) } else { .None }
             } else if changes_relations(stmt) {
                 change_relations(mut e, s, now, stmt, mut results)?
@@ -1610,7 +1624,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 defer { s.decoded = std.mem.replace(mut batch.params.decoded, .{}) }
                 let result = execute_one(mut e, s, now, resolved, located.at, batch.path, if stmt is .Copy { .. } || stmt is .CopyFile { .. } { .Simple } else { batch.phase }, batch.portal,
                     mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started, mut refs, mut results)?
-                for event in move refs.pending { s.settings.refs.pending.push(move event) }
+                append_pending(mut s.settings.refs, move refs)
                 result
             }
             }?
@@ -1667,10 +1681,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 (for item in results { if !(item is .Command(_)) { break false } } else { true }) {
                 batch.deferred_tags = std.mem.replace(mut results, [])
             }
-            // Transfer a pending COPY without cloning all its decoded rows.
+            // Keep decoded COPY inputs and suspended locking scans across waits.
             let input = std.mem.replace(mut batch.fetch.input, .None)
             let file_input = std.mem.replace(mut batch.fetch.file_input, .None)
+            let candidates = std.mem.replace(mut batch.fetch.candidates, [])
             let retry = batch.clone()
+            retry.fetch.candidates = move candidates
             retry.fetch.input = move input
             retry.fetch.file_input = move file_input
             s.pending = .Some(move retry)
