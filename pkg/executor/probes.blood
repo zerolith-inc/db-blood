@@ -200,9 +200,8 @@ priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
         if primary_prefix(mut e,tx,table,primary,terms,limit,reverse)? is .Some(rows) { return .Some(move rows) }
     }
     let .Some((idx, equality)) = selected_secondary_index(mut e, tx, table, terms, mut cache)? else { return .None }
-    if equality && idx.unique && !idx.deferrable {
-        let slots: Vec<u64> = [idx.column]
-        for pos in idx.tail { slots.push(pos) }
+    let slots = unique_slots(idx)
+    if equality && !slots.is_empty() {
         if point_rows(mut e, tx, table, idx.name, slots, terms)? is .Some(rows) { return .Some(move rows) }
     }
     .Some(bounded_entries(mut e, tx, table, idx.column, .Some(idx.name), terms, limit, reverse)?)
@@ -328,7 +327,6 @@ priv fn ordered_prefix(query: std.json.Value, table: catalog.Table, terms: [Boun
     let targets = query.get("targetList")?
     for i in 0..targets.len() {
         let target = targets.at(i)?.get("ResTarget")?
-        if (try target.get("name")) is .Ok(_) { fail NotFound {} }
         let _ = target.get("val")?.get("ColumnRef")?
     }
     let sort = query.get("sortClause")?
@@ -354,6 +352,19 @@ priv fn ordered_key(query: std.json.Value, table: catalog.Table, terms: [BoundTe
     if fields.len() == 0 { fail NotFound {} }
     let name = attribute(fields.at(fields.len()-1)?.get("String")?, "sval")?
     let slot = column(table, name, 0)?
+    if fields.len() == 1 {
+        let targets = query.get("targetList")?
+        for i in 0..targets.len() {
+            let target = targets.at(i)?.get("ResTarget")?
+            if (try attribute(target, "name")) is .Ok(alias) && alias == name {
+                let ref_fields = target.get("val")?.get("ColumnRef")?.get("fields")?
+                if ref_fields.len() == 0 ||
+                    attribute(ref_fields.at(ref_fields.len() - 1)?.get("String")?, "sval")? != name {
+                    fail NotFound {}
+                }
+            }
+        }
+    }
     if !terms.is_empty() && terms[0].slot != slot { fail NotFound {} }
     let col = table.columns[slot]
     let nullable = !col.primary && !(col.required && col.validated)
@@ -376,59 +387,15 @@ priv fn ordered_probe(mut e: transactions.Engine, tx: u64, query: std.json.Value
 }
 
 // Composite primary keys put all type tags before the comparison tuple.
-// Derive that prefix through the catalog codec, then bound the longest
-// equality prefix and the first range column with the normal tuple codec.
+// Share the typed prefix and bound intersection with fast_select.
 priv fn primary_prefix(mut e: transactions.Engine, tx: u64, table: catalog.Table,
     primary: [u64], terms: [BoundTerm], limit: u64 = std.u64.MAX, reverse: bool = false)
     -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
-    let columns: Vec<keys.Column> = []
-    let kinds: Vec<keys.Kind> = []
-    let empty: Vec<keys.Value> = []
-    let leading: Vec<keys.Value> = []
-    for slot in primary {
-        let kind = table.columns[slot].kind
-        columns.push(.{ kind })
-        kinds.push(kind)
-        empty.push(.Null)
-    }
-    for slot in primary {
-        let value = for term in terms {
-            if term.slot == slot && term.op == "=" && term.values.len() == 1 { break term.values[0].clone() }
-        } else { break }
-        leading.push(move value)
-    }
-    if leading.len() == primary.len { return .None }
-    let next = primary[leading.len()]
-    if leading.is_empty() && !(for term in terms { if term.slot == next && term.op != "=" { break true } } else { false }) {
-        return .None
-    }
-    let prefix = catalog.composite(table.name, kinds, empty)?
-    let .Ok(suffix) = try keys.encode(columns,empty) else { fail catalog.Error.Corrupt }
-    prefix.truncate(prefix.len()-suffix.len())
-    let .Ok(range) = try keys.group(columns, leading) else { fail catalog.Error.Corrupt }
-    let lo = range.lower
-    let hi = range.upper
-    for term in terms {
-        if term.slot != next || term.op == "=" { continue }
-        if term.values.is_empty() { return .Some(.{}) }
-        let parts = leading.clone()
-        parts.push(term.values[0].clone())
-        let .Ok(group) = try keys.group(columns, parts) else { fail catalog.Error.Corrupt }
-        let bound = if term.op == ">" || term.op == "<=" { group.upper ?? fail catalog.Error.Corrupt } else { group.lower }
-        if term.op == ">" || term.op == ">=" {
-            if bound.cmp(lo) is .Greater { lo = move bound }
-        } else if !(hi is .Some(end) && !(bound.cmp(end) is .Less)) { hi = .Some(move bound) }
-    }
-    let lower = prefix.clone()
-    lower.push_bytes(lo)
-    let upper = if hi is .Some(end) {
-        let key = prefix.clone()
-        key.push_bytes(end)
-        key
-    } else { catalog.primary_group(table.name)?.upper ?? fail catalog.Error.Corrupt }
-    if !(lower.cmp(upper) is .Less) { return .Some(.{}) }
-    let entries = if limit == std.u64.MAX { e.scan(tx, lower, .Some(upper))? }
-        else { e.scan_bounded(tx, lower, .Some(upper), limit, reverse)? }
+    let .Some((_, span)) = primary_prefix_span(table, primary, terms)? else { return .None }
+    let upper = span.upper ?? (catalog.primary_group(table.name)?.upper ?? fail catalog.Error.Corrupt)
+    if !(span.lower.cmp(upper) is .Less) { return .Some(.{}) }
+    let entries = if limit == std.u64.MAX { e.scan(tx, span.lower, .Some(upper))? }
+        else { e.scan_bounded(tx, span.lower, .Some(upper), limit, reverse)? }
     .Some(.{ kind: .Mapping, entries: move entries })
 }
 

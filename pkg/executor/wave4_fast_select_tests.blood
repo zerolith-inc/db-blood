@@ -218,7 +218,9 @@ test "single key ranges keep the same cut across RLS refills and portal suspensi
         let page = typed_query(mut s,mut e,sql,stmt.clone())?
         assert page is .Rows { rows, .. } && rows == [[.Some("5")]]
         let spans = e.take_scans()
-        assert spans.len() == 2 && spans[1].lower.cmp(spans[0].lower) is .Greater && spans[0].upper == spans[1].upper
+        let def_span = catalog.definitions("t")?
+        assert spans.len() == 3 && spans[0].lower == def_span.lower &&
+            spans[2].lower.cmp(spans[1].lower) is .Greater && spans[1].upper == spans[2].upper
         assert page == typed_query(mut s,mut e,sql,move stmt,.{ values: [] },true)?
         let query = r"SELECT id FROM t WHERE id>1 AND g=$1 ORDER BY id DESC LIMIT 2"
         assert s.parse_live(mut e,query,[23],"q")?.results[0] is .Rows { .. }
@@ -261,5 +263,66 @@ test "hash groups retain residual predicates and impossible predicates still val
             assert result is .Failure(err) && err.code == code
             assert e.take_scans().is_empty()
         }
+    }
+}
+
+@tag("native")
+test "portal generic NULL binds, out-of-range filters, cross-type Parse OIDs and PK-range index ranking match PostgreSQL" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE g(k bigint PRIMARY KEY, a int, c smallint); CREATE INDEX g_a ON g(a); INSERT INTO g VALUES(1,10,1),(2,20,2),(3,30,3)")?
+
+        // 1. Secondary index matching ORDER BY + range outranks an unordered primary-key range.
+        e.trace_scans()
+        let ranked = s.query_live(mut e, "SELECT k FROM g WHERE k > 0 AND a > 10 ORDER BY a LIMIT 1")?
+        assert ranked.results[0] is .Rows { rows: r1, path: .Index("g_a"), .. } && r1 == [[.Some("2")]]
+        let spans = e.take_scans()
+        assert !spans.is_empty() && spans[spans.len() - 1].lower != catalog.primary_group("g")?.lower
+
+        // 2. Generic plan transition after 5 custom binds retains g_a and table lock when binding NULL on the 6th bind.
+        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE a = $1", [], "gen_q")?
+        for _ in 0..5 {
+            let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49, 48]) }] }, "gen_q", "")?
+            let _ = s.execute_live(mut e, 0, "")?
+        }
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .None }] }, "gen_q", "held_null")?
+        assert s.query_live(mut e, "DROP INDEX g_a")?.results == [.Failure(.{ code: "55006" })]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        // 3. Out-of-range comparisons hold table and matched secondary-index locks on open portals.
+        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.parse_live(mut e, "SELECT k FROM g WHERE c = 70000", [], "oor_tbl")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "oor_tbl", "p_tbl")?
+        assert s.query_live(mut e, "ALTER TABLE g ADD COLUMN z int")?.results == [.Failure(.{ code: "55006" })]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.parse_live(mut e, "SELECT k FROM g WHERE a = 10 AND c = 70000", [], "oor_idx")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "oor_idx", "p_idx")?
+        assert s.query_live(mut e, "DROP INDEX g_a")?.results == [.Failure(.{ code: "55006" })]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        // 4. Explicit cross-type wire Parse OIDs (numeric 1700, float8 701, smallint = numeric).
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE k < $1 ORDER BY k", [1700], "num_lt")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([51]) }] }, "num_lt", "p_lt")?
+        assert s.execute_live(mut e, 0, "p_lt")?.results[0] is .Rows { rows: r_lt, .. } && r_lt == [[.Some("1")], [.Some("2")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE a <> $1 AND k > $2 ORDER BY k", [701, 23], "flt_and")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 2, values: [
+            .{ format: 0, bytes: .Some([50, 48, 46, 48]) },
+            .{ format: 0, bytes: .Some([48]) },
+        ] }, "flt_and", "p_flt")?
+        assert s.execute_live(mut e, 0, "p_flt")?.results[0] is .Rows { rows: r_flt, .. } && r_flt == [[.Some("1")], [.Some("3")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE c = $1 ORDER BY k", [1700], "sm_num")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([50]) }] }, "sm_num", "p_sm")?
+        assert s.execute_live(mut e, 0, "p_sm")?.results[0] is .Rows { rows: r_sm, .. } && r_sm == [[.Some("2")]]
+        let _ = s.sync_live(mut e)?
     }
 }

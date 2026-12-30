@@ -182,17 +182,21 @@ priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
     stmt: parser.Statement, filter: PredicatePlan, mut params: Parameters) -> Binding
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if stmt is .Insert { .. } { return .Insert(schema.columns.len()) }
-    if stmt is .Select { predicate, conjuncts, excluded, .. } {
+    if stmt is .Select { predicate, conjuncts, .. } {
         let parameter = (predicate is .Some(first) && parameterized(first)) ||
             (for term in conjuncts { if parameterized(term) { break true } } else { false })
-        let empty = excluded || filter.scan is .Never
-        let path = if empty { Path.Heap }
-            else { select_path(mut e, tx, schema, select_terms(filter.scan), filter.sort, mut params.decoded)? }
+        let path = select_path(mut e, tx, schema, filter.plan_terms, filter.sort, mut params.decoded)?
         if parameter {
             let size = relation_size(mut e, tx, schema)?
-            let generic = generic_scan(mut params.history, schema, mut path, size, predicate, empty, false)
-            if !generic && empty { return .NoRows }
-        } else if empty { return .NoRows }
+            let active = if predicate is .Some(first) && !(first.value is .Null) { Option<parser.Comparison>.Some(first.clone()) }
+                else {
+                    for term in conjuncts {
+                        if parameterized(term) || !(term.value is .Null) { break Option<parser.Comparison>.Some(term.clone()) }
+                    } else { predicate.clone() }
+                }
+            let generic = generic_scan(mut params.history, schema, mut path, size, active, filter.null_folded, false)
+            if !generic && filter.null_folded { return .NoRows }
+        } else if filter.null_folded { return .NoRows }
         return .Scan { table: schema.name.clone(), path }
     }
     let predicate = match stmt {
@@ -330,12 +334,14 @@ priv fn conjunct_location(at: parser.Locations, i: u64) -> parser.TermLocation {
 
 priv struct PredicatePlan {
     scan: RowFilter = .All, sort: SortKey = .Constant,
+    plan_terms: Vec<BoundTerm> = [], null_folded: bool = false,
     oid: Option<u32> = .None, overflow: bool = false, tuple_attribute: bool = false,
 }
 
 // Defer system-attribute execution errors until ORDER BY and lock targets
 // have resolved. An empty intersection does not short-circuit analysis.
-priv fn append_filter(mut plan: PredicatePlan, mut rows: Vec<RowFilter>, move filter: Filter) {
+priv fn append_filter(table: catalog.Table, comp: Option<parser.Comparison>, mut plan: PredicatePlan,
+    mut rows: Vec<RowFilter>, move filter: Filter) {
     match move filter {
         .TableOid(id) => {
             if plan.oid is .Some(previous) && previous != id { plan.scan = .Never }
@@ -344,8 +350,25 @@ priv fn append_filter(mut plan: PredicatePlan, mut rows: Vec<RowFilter>, move fi
         .OidOverflow => plan.overflow = true,
         .TupleAttribute => plan.tuple_attribute = true,
         .Rows(row) => {
+            if row is .Column(slot, _, .Null, op) {
+                plan.null_folded = true
+                plan.scan = .Never
+                if comp is .Some(c) && parameterized(c) && bound_operator(op) is .Some(sym) {
+                    plan.plan_terms.push(.{ slot, op: sym, values: [] })
+                }
+                return
+            }
+            if row is .Never {
+                plan.scan = .Never
+                if comp is .Some(c) && parameterized(c) && bound_operator(c.op) is .Some(sym) {
+                    if (try column(table, c.column, 0)) is .Ok(slot) {
+                        plan.plan_terms.push(.{ slot, op: sym, values: [] })
+                    }
+                }
+                return
+            }
+            add_select_terms(row, mut plan.plan_terms)
             if row is .All || plan.scan is .Never { return }
-            if row is .Never || row is .Column(_, _, .Null, _) { plan.scan = .Never; return }
             rows.push(move row)
         },
     }
@@ -358,11 +381,12 @@ priv fn analyze_select(table: catalog.Table, targets: [parser.ResultTarget], pre
     let projection = result_sources(table, targets, true)?
     let filter = PredicatePlan {}
     let rows: Vec<RowFilter> = []
-    append_filter(mut filter, mut rows, analyze_filter(table, predicate, at, mut params)?)
+    append_filter(table, predicate, mut filter, mut rows, analyze_filter(table, predicate, at, mut params)?)
     for i in 0..conjuncts.len() {
         let location = conjunct_location(at, i)
         let term_at = parser.Locations { filter: location.filter, comparison: location.comparison, operand: location.operand, values: [] }
-        append_filter(mut filter, mut rows, analyze_filter(table, .Some(conjuncts[i].clone()), term_at, mut params)?)
+        let comp = Option<parser.Comparison>.Some(conjuncts[i].clone())
+        append_filter(table, comp, mut filter, mut rows, analyze_filter(table, comp, term_at, mut params)?)
     }
     if !(filter.scan is .Never) && !rows.is_empty() {
         filter.scan = if rows.len() == 1 { rows.pop() ?? .All } else { .And(move rows) }

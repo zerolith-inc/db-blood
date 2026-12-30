@@ -196,16 +196,15 @@ priv fn single_filter(pos: u64, field: catalog.Field, operand: parser.Literal, o
         return decimal_integer_filter(pos, kind, field.stored_oid == 21, raw, op, at, location)?
     }
     if field.stored_oid == 21 {
-        if operand is .Parameter(index) {
-            let oid = infer_parameter(mut params, index, 21, location)?
-            if oid != 0 && !catalog_integer(oid.to_u64()) { fail Diagnostic { code: "42883", position: at.comparison } }
-            if params.values.is_empty() { return .Column(pos, 0, .Null, op) }
-            let n = match params.values[index-1] {
-                .Null => return .Column(pos, 0, .Null, op),
-                .Int4(number) => number.to_i64(),
-                .Bigint(number) => number,
-                _ => fail Diagnostic { code: "42883", position: at.comparison },
+        if operand is .Parameter(_) {
+            let (source, value) = typed_operand(operand, mut params, 21, location, at.comparison)?
+            if source != 705 && !numeric_type(source) { fail Diagnostic { code: "42883", position: at.comparison } }
+            let .Some(text) = value else { return .Column(pos, 0, .Null, op) }
+            if source == 1700 || source == 700 || source == 701 {
+                let raw = if source == 700 { widen_real(text)? } else if source == 701 { float_value(text, 701, location)? } else { text }
+                return decimal_integer_filter(pos, kind, true, raw, op, at, location)?
             }
+            let n = std.num.parse_i64(text) ?? fail Diagnostic { code: "42883", position: at.comparison }
             if n < -32768 || n > 32767 { return outside_range(pos, kind, n < 0, op) }
             return literal_filter(pos, kind, .Integer(n), op, at, location)?
         }
@@ -276,10 +275,9 @@ priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool fails { Diagnos
     }
 }
 
-priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant, access: RowAccess = .{}, command: str = "select", forced_heap: bool = false)
+priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, access: RowAccess = .{}, command: str = "select", forced_heap: bool = false)
     -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let (rows, _) = read_records(mut e, tx, table, filter, path, order, access, command, .None, std.u64.MAX, false, false, forced_heap)?
-    rows
+    read_records(mut e, tx, table, filter, path, access, command, .None, std.u64.MAX, false, forced_heap)?
 }
 
 priv fn policy_columns(expr: Scalar, mut needed: Vec<bool>) {
@@ -317,20 +315,20 @@ priv fn select_columns(table: catalog.Table, sources: [u64], scan: RowFilter, so
 }
 
 priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path,
-    order: SortKey, access: RowAccess, command: str, move candidates: Option<Candidates> = .None,
-    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false, forced_heap: bool = false, projection: Option<[bool]> = .None)
-    -> (Vec<Record>, u64) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if filter is .Never { return ([],0) }
+    access: RowAccess, command: str, move candidates: Option<Candidates> = .None,
+    limit: u64 = std.u64.MAX, reverse: bool = false, forced_heap: bool = false, projection: Option<[bool]> = .None)
+    -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if filter is .Never { return [] }
     if !table.view.is_empty() {
         if command != "select" { fail Diagnostic { code: "0A000" } }
-        return view_rows(mut e,tx,table,filter,access,limit,counting)?
+        return view_rows(mut e, tx, table, filter, access, limit, false)?.0
     }
     let input = if candidates is .Some(rows) { move rows }
-        else { row_candidates(mut e, tx, table, filter, path, order, forced_heap)? }
+        else { row_candidates(mut e, tx, table, filter, path, forced_heap)? }
     if reverse { input.entries.reverse() }
     let out: Vec<Record> = []
-    let count = decode_candidates(mut e, tx, table, filter, access, command, move input, limit, counting, projection, mut out)?
-    (move out, count)
+    let _ = decode_candidates(mut e, tx, table, filter, access, command, move input, limit, false, projection, mut out)?
+    move out
 }
 
 priv fn decode_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter,
@@ -366,7 +364,7 @@ priv fn bound_operator(op: parser.Operator) -> Option<str> {
 }
 
 priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter,
-    path: Path, order: SortKey, forced_heap: bool = false) -> Candidates fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    path: Path, forced_heap: bool = false) -> Candidates fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if path is .Heap {
         if !forced_heap {
             let cache = SchemaCache {}
@@ -391,31 +389,20 @@ priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table
     let key = catalog.definition(table.name, name)?
     let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
     let idx = catalog.read_index(table, key, bytes)?
-    if filter is .Column(pos, _, target, op) && pos == idx.column {
-        if target is .Null { return .{} }
-        if op is .Equal {
-            let kind = table.columns[pos].kind
-            if idx.unique && !idx.deferrable && idx.tail.is_empty() && !idx.lower && idx.predicate.is_empty() {
-                return point_candidate(mut e, tx, catalog.primary(name, kind, target)?)?
-            }
-            let group = catalog.index_group(table.name, name, kind, target)?
-            return .{ kind: .Posting, entries: e.scan(tx, group.lower, group.upper)? }
+    let .Column(pos, _, target, op) = filter else { fail Diagnostic { code: "0A000" } }
+    if pos != idx.column { fail Diagnostic { code: "0A000" } }
+    if target is .Null { return .{} }
+    if op is .Equal {
+        let kind = table.columns[pos].kind
+        if idx.unique && !idx.deferrable && idx.tail.is_empty() && !idx.lower && idx.predicate.is_empty() {
+            return point_candidate(mut e, tx, catalog.primary(name, kind, target)?)?
         }
-        let .Some(symbol) = bound_operator(op) else { fail Diagnostic { code: "0A000" } }
-        let terms = [BoundTerm { slot: pos, op: symbol, values: [target.clone()] }]
-        return bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
+        let group = catalog.index_group(table.name, name, kind, target)?
+        return .{ kind: .Posting, entries: e.scan(tx, group.lower, group.upper)? }
     }
-    if filter is .Any(pos, _, values, _, _) && pos == idx.column {
-        if values.is_empty() { return .{} }
-        let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
-        if idx.unique && !idx.deferrable && idx.tail.is_empty() {
-            if point_rows(mut e, tx, table, name, [pos], terms)? is .Some(rows) { return rows }
-        }
-        return bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
-    }
-    if !(filter is .All && order is .Column(pos) && pos == idx.column) { fail Diagnostic { code: "0A000" } }
-    let group = catalog.postings(table.name, name, table.columns[idx.column].kind)?
-    .{ kind: .Posting, entries: e.scan(tx, group.lower, group.upper)? }
+    let .Some(symbol) = bound_operator(op) else { fail Diagnostic { code: "0A000" } }
+    let terms = [BoundTerm { slot: pos, op: symbol, values: [target.clone()] }]
+    bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
 }
 
 priv struct Tuple { key: Vec<u8>, index: u64 }
@@ -544,14 +531,14 @@ priv fn count_rows(mut fetch: Fetch, size: u64, path: Path, label: str) -> Outpu
 priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess, stmt: parser.Statement,
     plan: Plan, binding: Binding, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch) -> Output
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let .Select { targets, predicate, conjuncts, excluded, order, descending, page, count, .. } = stmt
+    let .Select { targets, predicate, conjuncts, order, descending, page, count, .. } = stmt
         else { fail Diagnostic { code: "XX000" } }
     let (projection, filter) = analyze_select(table, targets, predicate, conjuncts, order, at, mut params)?
     let oid = if origins || filter.oid.is_some() { object_id(mut e, tx, table.name)? } else { 0u32 }
     if filter.overflow { fail Diagnostic { code: "22003" } }
     if filter.tuple_attribute { fail Diagnostic { code: "0A000" } }
     let sort = filter.sort
-    let scan = if excluded || binding is .NoRows || (filter.oid is .Some(id) && id != oid) { RowFilter.Never } else { move filter.scan }
+    let scan = if binding is .NoRows || (filter.oid is .Some(id) && id != oid) { RowFilter.Never } else { move filter.scan }
     let sources = move projection.sources
     let fields = row_fields(table, if origins { oid } else { 0u32 }, sources, targets)
     // SQL LIMIT bounds the entire result, independently of each Execute

@@ -41,13 +41,37 @@ priv fn unique_slots(idx: catalog.Index) -> Vec<u64> {
     slots
 }
 
+priv fn primary_prefix_rank(primary: [u64], terms: [BoundTerm], sort: SortKey) -> u64 {
+    if primary.is_empty() { return 0 }
+    let leading = 0u64
+    for slot in primary {
+        let .Some(i) = equality_term(terms, slot) else { break }
+        if terms[i].values.len() != 1 { break }
+        leading += 1
+    }
+    let next = primary[std.num.min(leading, primary.len() - 1)]
+    let matches_order = sort is .Column(pos) && (pos == primary[0] || (leading > 0 && pos == next))
+    if leading > 0 { return if matches_order { 5u64 } else { 3u64 } }
+    if (for term in terms { if term.slot == primary[0] && term.op != "=" { break true } } else { false }) {
+        return if matches_order { 4u64 } else { 2u64 }
+    }
+    if sort is .Column(pos) && pos == primary[0] { 1u64 } else { 0u64 }
+}
+
 priv fn select_path(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm],
     sort: SortKey, mut cache: SchemaCache) -> Path fails { transactions.Error, branches.Error, catalog.Error } {
     if !table.view.is_empty() || (terms.is_empty() && !(sort is .Column(_))) { return .Heap }
     let primary = catalog.primary_columns(table)?
-    if full_equality(primary, terms) || has_primary_prefix(primary, terms) { return .Heap }
+    if full_equality(primary, terms) { return .Heap }
     let selected = Path.Heap
-    let best = 0u64
+    let best = primary_prefix_rank(primary, terms, sort)
+    let can_improve = if best >= 4 {
+        for term in terms { if term.op == "=" && !primary.contains(term.slot) { break true } } else { false }
+    } else if best == 3 {
+        (for term in terms { if !primary.contains(term.slot) { break true } } else { false }) ||
+            (sort is .Column(pos) && !primary.contains(pos))
+    } else { true }
+    if !can_improve { return .Heap }
     for idx in read_indexes(mut e, tx, table, mut cache)? {
         if idx.lower || !idx.predicate.is_empty() { continue }
         let equality = equality_term(terms, idx.column).is_some()
@@ -120,20 +144,18 @@ priv struct SelectInput {
 
 // All type tags precede the tuple. Strip the encoded NULL placeholders
 // from a valid mapping to recover the typed prefix, then append key parts.
-priv fn primary_input(table: catalog.Table, slots: [u64], terms: [BoundTerm], sort: SortKey) -> SelectInput
+priv fn primary_prefix_span(table: catalog.Table, slots: [u64], terms: [BoundTerm]) -> Option<(u64, keys.Group)>
     fails { catalog.Error } {
-    let ordered = sort is .Column(slot) && slot == slots[0]
     let leading: Vec<keys.Value> = []
     for slot in slots {
         let .Some(i) = equality_term(terms, slot) else { break }
         if terms[i].values.len() != 1 { break }
         leading.push(terms[i].values[0].clone())
     }
+    if leading.len() == slots.len() { return .None }
     let next = slots[leading.len()]
-    if sort is .Column(slot) && slot == next { ordered = true }
     if leading.is_empty() && !(for term in terms { if term.slot == next && term.op != "=" { break true } } else { false }) {
-        if ordered { return .{ kind: .Mapping, ordered, spans: [catalog.primary_group(table.name)?] } }
-        return .{ spans: [catalog.heap_group(table.name)?] }
+        return .None
     }
     let kinds: Vec<keys.Kind> = []
     let columns: Vec<keys.Column> = []
@@ -152,12 +174,26 @@ priv fn primary_input(table: catalog.Table, slots: [u64], terms: [BoundTerm], so
     let span = keys.prefix_group(key.clone())
     for term in terms {
         if term.slot != next || term.op == "=" { continue }
-        let .Ok(part) = try keys.encode([columns[leading.len()]], term.values) else { fail catalog.Error.Corrupt }
+        if term.values.is_empty() {
+            return .Some((leading.len(), .{ lower: [1], upper: .Some([0]) }))
+        }
+        let .Ok(part) = try keys.encode([columns[leading.len()]], [term.values[0].clone()]) else { fail catalog.Error.Corrupt }
         let bound = key.clone()
         bound.push_bytes(part)
         intersect_bound(mut span, term.op, keys.prefix_group(move bound))?
     }
-    .{ kind: .Mapping, ordered, spans: [move span] }
+    .Some((leading.len(), move span))
+}
+
+priv fn primary_input(table: catalog.Table, slots: [u64], terms: [BoundTerm], sort: SortKey) -> SelectInput
+    fails { catalog.Error } {
+    let ordered = sort is .Column(slot) && slot == slots[0]
+    if primary_prefix_span(table, slots, terms)? is .Some((leading_len, span)) {
+        if sort is .Column(slot) && slot == slots[leading_len] { ordered = true }
+        return .{ kind: .Mapping, ordered, spans: [move span] }
+    }
+    if ordered { return .{ kind: .Mapping, ordered, spans: [catalog.primary_group(table.name)?] } }
+    .{ spans: [catalog.heap_group(table.name)?] }
 }
 
 priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm],
