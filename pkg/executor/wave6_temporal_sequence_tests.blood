@@ -80,3 +80,94 @@ test "owned sequences follow the table lifetime and expose the column dependency
         assert s.query(mut e,4,"SELECT to_regclass('counters')")?.results[0] is .Rows { rows: missing, .. } && missing == [[.None]]
     }
 }
+
+@tag("native")
+test "ALTER SEQUENCE RESTART invalidates cached reservations in other sessions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("cross_cache")?
+        let e = open_engine("cross_cache", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e, 1, "CREATE SEQUENCE shared_s CACHE 3")?.results == [.Command("CREATE SEQUENCE")]
+        assert a.query(mut e, 2, "SELECT nextval('shared_s')")?.results[0] is .Rows { rows: r1, .. } && r1 == [[.Some("1")]]
+        let restart = b.query(mut e, 3, "ALTER SEQUENCE shared_s RESTART WITH 2; SELECT nextval('shared_s')")?
+        assert restart.results[1] is .Rows { rows: r2, .. } && r2 == [[.Some("2")]]
+        assert a.query(mut e, 4, "SELECT nextval('shared_s')")?.results[0] is .Rows { rows: r5, .. } && r5 == [[.Some("5")]]
+    }
+}
+
+@tag("native")
+test "UNLOGGED sequence advances survive clean close and reset after an unclean crash" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("unlogged_seq")?
+        {
+            let e = open_engine("unlogged_seq", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let setup = "CREATE UNLOGGED SEQUENCE u START 10; SELECT nextval('u'); SELECT nextval('u'); CREATE SEQUENCE conv START 20; SELECT nextval('conv'); SELECT nextval('conv'); CREATE SEQUENCE dur START 30; SELECT nextval('dur'); SELECT nextval('dur')"
+            assert s.query(mut e, 1, setup)?.results.len() == 9
+        }
+        {
+            let e = open_engine("unlogged_seq", .Recover)?
+            defer transactions.Engine.abort_for_crash(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 2, "SELECT last_value, is_called FROM u")?.results[0] is .Rows { rows: clean_u, .. } &&
+                clean_u == [[.Some("11"), .Some("t")]]
+            assert s.query(mut e, 3, "SELECT nextval('u')")?.results[0] is .Rows { rows: next_u, .. } &&
+                next_u == [[.Some("12")]]
+            assert s.query(mut e, 4, "ALTER SEQUENCE conv SET UNLOGGED; SELECT nextval('conv')")?.results[1] is .Rows { rows: next_conv, .. } &&
+                next_conv == [[.Some("22")]]
+        }
+        std.sim.Disk.crash(0)
+        let e = open_engine("unlogged_seq", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 5, "SELECT last_value, is_called FROM u")?.results[0] is .Rows { rows: reset_u, .. } &&
+            reset_u == [[.Some("10"), .Some("f")]]
+        let after_crash = s.query(mut e, 6, "SELECT nextval('u'); SELECT nextval('conv'); SELECT nextval('dur')")?
+        assert after_crash.results[0] is .Rows { rows: cu, .. } && cu == [[.Some("10")]]
+        assert after_crash.results[1] is .Rows { rows: cconv, .. } && cconv == [[.Some("22")]]
+        assert after_crash.results[2] is .Rows { rows: cdur, .. } && cdur == [[.Some("32")]]
+    }
+}
+
+@tag("native")
+test "DEFAULT nextval binds by sequence OID across rename and shares session cache and lastval" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("oid_default")?
+        let e = open_engine("oid_default", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE SEQUENCE tickets CACHE 3; CREATE TABLE orders(id bigint DEFAULT nextval('tickets'), dyn bigint DEFAULT nextval('tickets'::text)); SELECT nextval('tickets')"
+        assert s.query(mut e, 1, setup)?.results[2] is .Rows { rows: d1, .. } && d1 == [[.Some("1")]]
+        let renamed = "ALTER SEQUENCE tickets RENAME TO issued; CREATE SEQUENCE tickets START 100; INSERT INTO orders DEFAULT VALUES RETURNING id, dyn"
+        assert s.query(mut e, 2, renamed)?.results[2] is .Rows { rows: ins, .. } && ins == [[.Some("2"), .Some("100")]]
+        assert s.query(mut e, 3, "SELECT nextval('issued')")?.results[0] is .Rows { rows: d3, .. } && d3 == [[.Some("3")]]
+        assert s.query(mut e, 4, "CREATE TABLE items(id bigint DEFAULT nextval('issued')); INSERT INTO items DEFAULT VALUES RETURNING id")?.results[1] is .Rows { rows: d4, .. } &&
+            d4 == [[.Some("4")]]
+        let lv = s.query(mut e, 5, "SELECT lastval(); SELECT currval('issued')")?
+        assert lv.results[0] is .Rows { rows: lv0, .. } && lv0 == [[.Some("4")]]
+        assert lv.results[1] is .Rows { rows: cv0, .. } && cv0 == [[.Some("4")]]
+        let defs = s.query(mut e, 6, "SELECT column_default FROM information_schema.columns WHERE table_name = 'orders' ORDER BY ordinal_position")?
+        assert defs.results[0] is .Rows { rows: def_rows, .. } &&
+            def_rows == [[.Some("nextval('issued'::regclass)")], [.Some("nextval(('tickets'::text)::regclass)")]]
+        assert s.query(mut e, 7, "DROP SEQUENCE issued")?.results[0] is .Failure(dep) && dep.code == "2BP01"
+        assert s.query(mut e, 8, "DROP SEQUENCE issued CASCADE")?.results == [.Command("DROP SEQUENCE")]
+        assert s.query(mut e, 9, "INSERT INTO items DEFAULT VALUES RETURNING id")?.results[0] is .Rows { rows: cleared, .. } &&
+            cleared == [[.None]]
+    }
+}
+
+@tag("native")
+test "deeply nested BETWEEN SYMMETRIC evaluates linear bound nodes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("between_sym")?
+        let e = open_engine("between_sym", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let expr = "true"
+        for _ in 0..14 { expr = "($expr BETWEEN SYMMETRIC true AND false)" }
+        assert s.query(mut e, 1, "SELECT $expr")?.results[0] is .Rows { rows, .. } && rows == [[.Some("t")]]
+    }
+}

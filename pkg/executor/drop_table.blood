@@ -231,16 +231,28 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
                 }
                 let _ = row_access(mut e, s, table, "owner", false, space.is_empty(), 0)?
             } else if cmd.tag == "DROP SEQUENCE" {
-                if e.get(tx, catalog.sequence_key(name)?)?.is_none() { fail Diagnostic { code: "42809" } }
+                let seq_bytes = e.get(tx, catalog.sequence_key(name)?)? ?? fail Diagnostic { code: "42809" }
                 if !temporary && current_user(s) != login_name(s) && !catalog.owns(catalog.authorization(e.get(tx,catalog.authorization_key())?)?,current_user(s),name) { fail Diagnostic { code: "42501" } }
+                let seq_oid = decode_sequence(seq_bytes)?.oid
                 if !cmd.cascade {
                     for table in all_tables(mut e,tx)? {
                         for pos in 0..table.columns.len() {
-                            let raw = table.columns[pos].default_expr
-                            if !raw.is_empty() && (try nextval_default(raw)) is .Ok((target,true)) && regclass_part(target)? == name {
+                            if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, name)? {
                                 fail sequence_dependency(table,pos,input,cmd.targets.len()>1)
                             }
                         }
+                    }
+                    if !temporary && e.temporary_visible(tx, catalog.temporary_namespace())? {
+                        e.use_temporary(tx, true)?
+                        for table in all_tables(mut e, tx)? {
+                            for pos in 0..table.columns.len() {
+                                if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, name)? {
+                                    e.use_temporary(tx, false)?
+                                    fail sequence_dependency(table,pos,input,cmd.targets.len()>1)
+                                }
+                            }
+                        }
+                        e.use_temporary(tx, false)?
                     }
                 }
             } else {
@@ -265,9 +277,69 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
 
 priv fn remove_sequence(mut e: transactions.Engine, tx: u64, name: str)
     fails { catalog.Error, transactions.Error, branches.Error } {
+    if !e.temporary_selected(tx)? && e.get(tx, catalog.sequence_key(name)?)? is .Some(bytes) {
+        if (try decode_sequence(bytes)) is .Ok(seq) && seq.unlogged {
+            e.clear_unlogged_sequence(tx, catalog.unlogged_sequence_key(seq.oid, seq.generation))?
+        }
+    }
     put(mut e, tx, catalog.sequence_key(name)?, .None)?
     put(mut e, tx, catalog.table_key(name)?, .None)?
     put(mut e, tx, catalog.relation_oid(name)?, .None)?
+}
+
+priv fn clear_sequence_default_dependents(mut e: transactions.Engine, s: Session, tx: u64,
+    seq_oid: u32, seq_name: str, target_temporary: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let group = catalog.tables()
+    if !target_temporary {
+        e.use_temporary(tx, false)?
+        for entry in e.reference_rows(tx, group.lower, group.upper)? {
+            let bytes = entry.value ?? fail catalog.Error.Corrupt
+            if bytes.is_empty() { continue }
+            let preview = catalog.decode(bytes)?
+            let hit = for pos in 0..preview.columns.len() {
+                if default_depends_on_sequence(preview.columns[pos].default_expr, seq_oid, seq_name)? { break true }
+            } else { false }
+            if !hit { continue }
+            e.reference_lock(tx, entry.key, .TableAccessExclusive)?
+            let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
+            if current.is_empty() { continue }
+            let table = catalog.decode(current)?
+            if in_use(s, table.name, false) { fail Diagnostic { code: "55006" } }
+            let changed = false
+            for pos in 0..table.columns.len() {
+                if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, seq_name)? {
+                    table.columns[pos].default_expr = ""
+                    changed = true
+                }
+            }
+            if changed {
+                let _ = reserve_table_definition(mut e, tx, table, .None)?
+                put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+            }
+        }
+    }
+    if e.temporary_visible(tx, catalog.temporary_namespace())? {
+        e.use_temporary(tx, true)?
+        for entry in e.scan(tx, group.lower, group.upper)? {
+            let bytes = entry.value ?? { e.use_temporary(tx, target_temporary)?; fail catalog.Error.Corrupt }
+            if bytes.is_empty() { continue }
+            let table = catalog.decode(bytes)?
+            let changed = false
+            for pos in 0..table.columns.len() {
+                if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, seq_name)? {
+                    if in_use(s, table.name, true) { e.use_temporary(tx, target_temporary)?; fail Diagnostic { code: "55006" } }
+                    table.columns[pos].default_expr = ""
+                    changed = true
+                }
+            }
+            if changed {
+                let _ = reserve_table_definition(mut e, tx, table, .None)?
+                put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+            }
+        }
+    }
+    e.use_temporary(tx, target_temporary)?
 }
 
 // A dependent view disappears. A referencing table survives and loses
@@ -362,6 +434,10 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
             } else if cmd.tag == "DROP SEQUENCE" {
                 for (owner, seq_name) in owned { drop_owned_sequence(mut e, s, owner, seq_name, temporary, cmd.cascade,cmd.targets.len()>1)? }
                 for name in names {
+                    if cmd.cascade && e.get(tx, catalog.sequence_key(name)?)? is .Some(seq_bytes) {
+                        let seq_oid = decode_sequence(seq_bytes)?.oid
+                        clear_sequence_default_dependents(mut e, s, tx, seq_oid, name, temporary)?
+                    }
                     remove_sequence(mut e,tx,name)?
                     change_sequence_acl(mut e,tx,name,.None)?
                 }

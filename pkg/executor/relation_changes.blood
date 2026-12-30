@@ -58,6 +58,7 @@ priv fn resolve_name(mut e: transactions.Engine, s: Session, schema: str, table:
 
 priv fn check_truncate(mut e: transactions.Engine, s: Session, table: catalog.Table)
     needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if e.temporary_selected(s.tx)? { return }
     let user = current_user(s)
     if user == "postgres" { return }
     let state = catalog.authorization(e.lock_catalog(s.tx, catalog.authorization_key())?)?
@@ -99,16 +100,25 @@ priv fn relation_scope(mut e: transactions.Engine, s: Session, stmt: parser.Stat
             add_dependents(scope.tables, mut scope.locks, false)
         },
         .Truncate { tables, cascade } => {
+            let edges = catalog.inheritance(e.get(tx, catalog.inheritance_key())?)?
             for (schema, table) in tables {
                 let name = resolve_name(mut e, s, schema, table)?
                 let .Some(target) = named_table(scope.tables, name) else { fail Diagnostic { code: "42809" } }
                 if !target.view.is_empty() { fail Diagnostic { code: "42809" } }
                 check_truncate(mut e, s, target)?
-                add_name(mut scope.locks, name)
-                if !e.temporary_selected(tx)? {
-                    for edge in catalog.inheritance(e.get(tx,catalog.inheritance_key())?)? {
-                        if edge.parent == name { add_name(mut scope.locks,edge.child) }
+                let queue = [name].to_vec()
+                let idx = 0u64
+                while idx < queue.len() {
+                    let cur = queue[idx].clone()
+                    add_name(mut scope.locks, cur)
+                    for edge in edges {
+                        if edge.parent != cur || queue.contains(edge.child) { continue }
+                        let .Some(child_table) = named_table(scope.tables, edge.child) else { continue }
+                        if !child_table.view.is_empty() { continue }
+                        check_truncate(mut e, s, child_table)?
+                        queue.push(edge.child.clone())
                     }
+                    idx += 1
                 }
             }
             let related = scope.locks.clone()
@@ -185,19 +195,29 @@ priv fn change_relations(mut e: transactions.Engine, s: Session, now: u64, stmt:
         .RenameSchema(old, new) => rename_schema(mut e, s, scope, old, new)?,
         .DropSchema { names, missing_ok, cascade } => skipped = drop_schemas(mut e, s, scope, names, missing_ok, cascade)?,
         .Truncate { .. } => {
+            let truncated_oids: Vec<u32> = []
             for name in scope.locks {
                 let table = named_table(scope.tables, name) ?? fail catalog.Error.Corrupt
                 truncate_table(mut e, tx, table)?
-                if !temporary && e.temporary_visible(tx,catalog.inheritance_key())? {
-                    let id = object_id(mut e,tx,name)?
-                    e.use_temporary(tx,true)?
-                    for edge in catalog.inheritance(e.get(tx,catalog.inheritance_key())?)? {
-                        if edge.parent_oid != id { continue }
-                        let child = read_schema(mut e,tx,edge.child,catalog.table_key(edge.child)?,0)?
-                        truncate_table(mut e,tx,child)?
+                if !temporary { truncated_oids.push(object_id(mut e, tx, name)?) }
+            }
+            if !temporary && e.temporary_visible(tx, catalog.inheritance_key())? {
+                e.use_temporary(tx, true)?
+                let temp_edges = catalog.inheritance(e.get(tx, catalog.inheritance_key())?)?
+                let k = 0u64
+                while k < truncated_oids.len() {
+                    let pid = truncated_oids[k]
+                    for edge in temp_edges {
+                        if edge.parent_oid != pid || truncated_oids.contains(edge.child_oid) { continue }
+                        if e.get(tx, catalog.table_key(edge.child)?)? is .Some(bytes) && !bytes.is_empty() {
+                            let child = decode_table_schema(edge.child, bytes)?
+                            truncate_table(mut e, tx, child)?
+                            truncated_oids.push(edge.child_oid)
+                        }
                     }
-                    e.use_temporary(tx,false)?
+                    k += 1
                 }
+                e.use_temporary(tx, false)?
             }
         },
         _ => fail catalog.Error.Invalid,
