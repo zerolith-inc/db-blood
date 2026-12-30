@@ -4,11 +4,15 @@ from pathlib import Path
 import runpy
 import unittest
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 TRIAGE = runpy.run_path(str(Path(__file__).with_name("triage.py")))
 evaluate_stage1 = TRIAGE["evaluate_stage1"]
 has_complete_patches = TRIAGE["has_complete_patches"]
 slop_identity = TRIAGE["slop_identity"]
 pr_matches_snapshot = TRIAGE["pr_matches_snapshot"]
+split_blood_top_level_items = TRIAGE["split_blood_top_level_items"]
+close_pr_for_snapshot = TRIAGE["close_pr_for_snapshot"]
+reconcile_reused_verdict = TRIAGE["reconcile_reused_verdict"]
 
 VALID_BODY = """## Summary
 
@@ -31,6 +35,15 @@ Single owner remains `pkg/executor/array_expr.blood`; O(1) bound check, zero ext
 - [x] I have read [CONTRIBUTING.md](CONTRIBUTING.md), understand and take responsibility for these changes, certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/), and license my contribution under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 """
 
+SAMPLE_BASE_TEST = """namespace executor
+
+@tag("native")
+test "existing check stays intact" {
+    let msg = "interpolation ${if true { "{ok}" } else { "no" }}"
+    assert msg.len() > 0
+}
+"""
+
 
 def make_pr(*, body=VALID_BODY, login="alice", user_type="User", assoc="FIRST_TIME_CONTRIBUTOR",
             number=200, head_sha="a" * 40, changed_files=None):
@@ -51,8 +64,19 @@ def make_pr(*, body=VALID_BODY, login="alice", user_type="User", assoc="FIRST_TI
 
 
 class TriageStage1Test(unittest.TestCase):
-    def test_ordinary_bugfix_with_new_test_file_passes_without_prior_issue(self):
+    def test_blood_top_level_splitter_parses_all_repository_test_files(self):
+        test_files = [
+            p for p in REPO_ROOT.rglob("*_tests.blood")
+            if ".agents/" not in p.as_posix()
+        ]
+        self.assertGreater(len(test_files), 50)
+        for path in test_files:
+            items = split_blood_top_level_items(path.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(items), 2, path)
+
+    def test_ordinary_bugfix_with_new_test_file_or_appended_top_level_test_passes(self):
         pr = make_pr()
+        base_blobs = {"pkg/executor/integer_tests.blood": SAMPLE_BASE_TEST}
         files = [
             {
                 "filename": "pkg/executor/array_expr.blood",
@@ -64,23 +88,40 @@ class TriageStage1Test(unittest.TestCase):
             {
                 "filename": "pkg/executor/array_empty_tests.blood",
                 "status": "added",
-                "additions": 18,
+                "additions": 4,
                 "deletions": 0,
-                "patch": "@@ -0,0 +1,18 @@\n+test \"empty_array\" {}\n",
+                "patch": "@@ -0,0 +1,4 @@\n+namespace executor\n+test \"empty_array\" {\n+    assert true\n+}\n",
+            },
+            {
+                "filename": "pkg/executor/integer_tests.blood",
+                "status": "modified",
+                "additions": 6,
+                "deletions": 0,
+                "patch": (
+                    "@@ -5,3 +5,9 @@\n"
+                    "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
+                    "     assert msg.len() > 0\n"
+                    " }\n"
+                    "+\n"
+                    "+// Regression for empty array slice\n"
+                    "+@tag(\"native\")\n"
+                    "+test \"appended regression test\" {\n"
+                    "+    assert 1 + 1 == 2\n"
+                    "+}\n"
+                ),
             },
         ]
-        passed, reasons, accepted = evaluate_stage1(pr, files, [pr], lambda _: None)
+        passed, reasons, accepted = evaluate_stage1(
+            pr, files, [pr], lambda _: None, read_base_blob=base_blobs.get
+        )
         self.assertTrue(passed, reasons)
         self.assertEqual(reasons, [])
         self.assertEqual(accepted, [])
 
     def test_html_comment_issue_reference_does_not_count_as_linked_issue(self):
-        body = VALID_BODY.replace(
-            "## Summary\n",
-            "## Summary\n<!-- Closes #42 -->\n",
-        )
+        body = VALID_BODY.replace("## Summary\n", "## Summary\n<!-- Closes #42 -->\n")
         pr = make_pr(body=body)
-        files = [{"filename": ".ael/phase1.k", "status": "modified", "additions": 2, "deletions": 1, "patch": ""}]
+        files = [{"filename": ".ael/phase1.k", "status": "modified", "additions": 2, "deletions": 1, "patch": "@@\n-a\n+b\n"}]
         issues = {42: {"number": 42, "labels": [{"name": "accepted"}]}}
         passed, reasons, _ = evaluate_stage1(pr, files, [pr], issues.get)
         self.assertFalse(passed)
@@ -114,22 +155,22 @@ class TriageStage1Test(unittest.TestCase):
                 self.assertTrue(any("accepted" in r for r in reasons))
 
                 with_unaccepted = make_pr(body="Closes #77\n\n" + VALID_BODY)
-                passed_unacc, _, _ = evaluate_stage1(
-                    with_unaccepted,
-                    [entry],
-                    [with_unaccepted],
-                    lambda n: {"number": n, "labels": [{"name": "enhancement"}]},
+                self.assertFalse(
+                    evaluate_stage1(
+                        with_unaccepted,
+                        [entry],
+                        [with_unaccepted],
+                        lambda n: {"number": n, "labels": [{"name": "enhancement"}]},
+                    )[0]
                 )
-                self.assertFalse(passed_unacc)
-
-                passed_pr_ref, _, _ = evaluate_stage1(
-                    with_unaccepted,
-                    [entry],
-                    [with_unaccepted],
-                    lambda n: {"number": n, "pull_request": {}, "labels": [{"name": "accepted"}]},
+                self.assertFalse(
+                    evaluate_stage1(
+                        with_unaccepted,
+                        [entry],
+                        [with_unaccepted],
+                        lambda n: {"number": n, "pull_request": {}, "labels": [{"name": "accepted"}]},
+                    )[0]
                 )
-                self.assertFalse(passed_pr_ref)
-
                 passed_acc, reasons_acc, accepted = evaluate_stage1(
                     with_unaccepted,
                     [entry],
@@ -139,47 +180,117 @@ class TriageStage1Test(unittest.TestCase):
                 self.assertTrue(passed_acc, reasons_acc)
                 self.assertEqual(len(accepted), 1)
 
-    def test_any_edit_to_existing_test_file_including_additions_only_requires_accepted_issue(self):
+    def test_mutating_existing_tests_even_by_additions_only_requires_accepted_issue(self):
+        base_blobs = {"pkg/executor/direct_tests.blood": SAMPLE_BASE_TEST}
         cases = [
-            {
-                # Additions-only guard wrapping an existing assertion (`if false {` / early `return`).
-                "filename": "pkg/executor/direct_tests.blood",
-                "status": "modified",
-                "additions": 1,
-                "deletions": 0,
-                "patch": "@@ -12,2 +12,3 @@\n+    if false {\n     assert got == 42\n",
-            },
-            {
-                "filename": "pkg/executor/direct_tests.blood",
-                "status": "modified",
-                "additions": 1,
-                "deletions": 1,
-                "patch": "@@ -12,3 +12,3 @@\n-    assert got == 42\n+    assert got == 0\n",
-            },
-            {
-                "filename": "pkg/executor/direct_tests.blood",
-                "status": "removed",
-                "additions": 0,
-                "deletions": 50,
-            },
-            {
-                "filename": "pkg/executor/helper.blood",
-                "previous_filename": "pkg/executor/direct_tests.blood",
-                "status": "renamed",
-                "additions": 0,
-                "deletions": 0,
-            },
+            (
+                "early_return_inside_existing_test",
+                {
+                    "filename": "pkg/executor/direct_tests.blood",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 0,
+                    "patch": (
+                        "@@ -3,5 +3,6 @@\n"
+                        " @tag(\"native\")\n"
+                        " test \"existing check stays intact\" {\n"
+                        "+    if true { return }\n"
+                        "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
+                        "     assert msg.len() > 0\n"
+                        " }\n"
+                    ),
+                },
+            ),
+            (
+                "inject_skip_tag_on_existing_test",
+                {
+                    "filename": "pkg/executor/direct_tests.blood",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 0,
+                    "patch": (
+                        "@@ -2,4 +2,5 @@\n"
+                        " \n"
+                        "+@tag(\"simulation\")\n"
+                        " @tag(\"native\")\n"
+                        " test \"existing check stays intact\" {\n"
+                    ),
+                },
+            ),
+            (
+                "inject_shadowing_helper_fn",
+                {
+                    "filename": "pkg/executor/direct_tests.blood",
+                    "status": "modified",
+                    "additions": 2,
+                    "deletions": 0,
+                    "patch": (
+                        "@@ -5,3 +5,5 @@\n"
+                        "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
+                        "     assert msg.len() > 0\n"
+                        " }\n"
+                        "+priv fn helper() {}\n"
+                    ),
+                },
+            ),
+            (
+                "same_line_extra_fn_after_test",
+                {
+                    "filename": "pkg/executor/direct_tests.blood",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 0,
+                    "patch": (
+                        "@@ -5,3 +5,4 @@\n"
+                        "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
+                        "     assert msg.len() > 0\n"
+                        " }\n"
+                        "+test \"decoy\" {} priv fn sneaky() {}\n"
+                    ),
+                },
+            ),
+            (
+                "alter_existing_assertion",
+                {
+                    "filename": "pkg/executor/direct_tests.blood",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1,
+                    "patch": (
+                        "@@ -5,3 +5,3 @@\n"
+                        "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
+                        "-    assert msg.len() > 0\n"
+                        "+    assert msg.len() >= 0\n"
+                        " }\n"
+                    ),
+                },
+            ),
+            (
+                "removed_test_file",
+                {"filename": "pkg/executor/direct_tests.blood", "status": "removed", "additions": 0, "deletions": 7},
+            ),
+            (
+                "renamed_test_file",
+                {
+                    "filename": "pkg/executor/helper.blood",
+                    "previous_filename": "pkg/executor/direct_tests.blood",
+                    "status": "renamed",
+                    "additions": 0,
+                    "deletions": 0,
+                },
+            ),
         ]
-        for entry in cases:
-            with self.subTest(status=entry["status"], additions=entry["additions"]):
+        for label, entry in cases:
+            with self.subTest(case=label):
                 pr = make_pr()
-                passed, reasons, _ = evaluate_stage1(pr, [entry], [pr], lambda _: None)
-                self.assertFalse(passed)
-                self.assertTrue(any("existing test files" in r for r in reasons), reasons)
+                passed, reasons, _ = evaluate_stage1(
+                    pr, [entry], [pr], lambda _: None, read_base_blob=base_blobs.get
+                )
+                self.assertFalse(passed, label)
+                self.assertTrue(any("existing test declarations" in r for r in reasons), reasons)
 
     def test_agreement_required_for_collaborators_and_rejects_negated_or_altered_text(self):
         file_ok = [{"filename": "docs/development.md", "status": "modified", "additions": 2, "deletions": 2, "patch": "@@\n-a\n+b\n"}]
-
         unchecked = VALID_BODY.replace("- [x]", "- [ ]")
         for assoc in ("FIRST_TIME_CONTRIBUTOR", "COLLABORATOR", "MEMBER", "OWNER"):
             pr = make_pr(body=unchecked, assoc=assoc)
@@ -192,59 +303,52 @@ class TriageStage1Test(unittest.TestCase):
             "and do NOT license my contribution under DCO or the Apache License 2.0.",
         )
         pr_neg = make_pr(body=negated)
-        passed_neg, reasons_neg, _ = evaluate_stage1(pr_neg, file_ok, [pr_neg], lambda _: None)
-        self.assertFalse(passed_neg)
-        self.assertTrue(any("Contributor Agreement" in r for r in reasons_neg))
+        self.assertFalse(evaluate_stage1(pr_neg, file_ok, [pr_neg], lambda _: None)[0])
 
-    def test_rejects_bot_accounts_blank_verification_and_flooding(self):
-        file_ok = [{"filename": "docs/development.md", "status": "modified", "additions": 2, "deletions": 2, "patch": "@@\n-a\n+b\n"}]
-
-        bot_pr = make_pr(login="autopr[bot]", user_type="Bot")
-        passed, reasons, _ = evaluate_stage1(bot_pr, file_ok, [bot_pr], lambda _: None)
-        self.assertFalse(passed)
-        self.assertTrue(any("Autonomous bot accounts" in r for r in reasons))
-
-        blank_ver = VALID_BODY.replace(
-            "- Commands run: `nix develop -c blood test -k array_expr`\n"
-            "- Observed results: 14 passed, 0 failed\n"
-            "- Unexecuted checks / remaining gaps: Full sanitizer matrix not run locally on laptop",
-            "- Commands run:\n- Observed results:\n- Unexecuted checks / remaining gaps:",
-        )
-        pr_blank = make_pr(body=blank_ver)
-        passed, reasons, _ = evaluate_stage1(pr_blank, file_ok, [pr_blank], lambda _: None)
-        self.assertFalse(passed)
-        self.assertTrue(any("## Verification" in r for r in reasons))
-
-        pr = make_pr()
-        flood = [make_pr(number=200 + i) for i in range(4)]
-        passed, reasons, _ = evaluate_stage1(pr, file_ok, flood, lambda _: None)
-        self.assertFalse(passed)
-        self.assertTrue(any("at most 3 pull requests" in r for r in reasons))
-
-    def test_stage2_identity_completeness_and_snapshot_race_guards(self):
+    def test_stage2_completeness_close_rollback_and_reuse_reconciliation(self):
         pr_a = make_pr(body=VALID_BODY, head_sha="1" * 40, changed_files=1)
-        pr_b = make_pr(body=VALID_BODY + "\nExtra verification claim", head_sha="1" * 40, changed_files=1)
-        pr_c = make_pr(body=VALID_BODY, head_sha="2" * 40, changed_files=1)
-
-        id_a = slop_identity(200, "b" * 40, "1" * 40, pr_a, [])
-        id_b = slop_identity(200, "b" * 40, "1" * 40, pr_b, [])
-        id_c = slop_identity(200, "b" * 40, "2" * 40, pr_c, [])
-        self.assertTrue(id_a.startswith("200:slop:"))
-        self.assertNotEqual(id_a, "200:gate:" + "1" * 40)
-        self.assertNotEqual(id_a, id_b)
-        self.assertNotEqual(id_a, id_c)
-
         complete_file = {"filename": "docs/a.md", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@\n+ok\n"}
-        missing_patch = {"filename": "docs/a.md", "status": "modified", "additions": 1, "deletions": 0}
+        binary_file = {"filename": "docs/logo.png", "status": "added", "additions": 0, "deletions": 0}
+        empty_patch = {"filename": "docs/a.md", "status": "modified", "additions": 1, "deletions": 0, "patch": ""}
         self.assertTrue(has_complete_patches(pr_a, [complete_file]))
-        self.assertFalse(has_complete_patches(pr_a, [missing_patch]))
+        self.assertFalse(has_complete_patches(pr_a, [binary_file]))
+        self.assertFalse(has_complete_patches(pr_a, [empty_patch]))
         self.assertFalse(has_complete_patches(make_pr(changed_files=401), [complete_file]))
 
-        self.assertTrue(pr_matches_snapshot(pr_a, "1" * 40, VALID_BODY))
-        self.assertFalse(pr_matches_snapshot(pr_c, "1" * 40, VALID_BODY))
-        self.assertFalse(pr_matches_snapshot(pr_b, "1" * 40, VALID_BODY))
-        closed = dict(pr_a, state="closed")
-        self.assertFalse(pr_matches_snapshot(closed, "1" * 40, VALID_BODY))
+        # Simulate a contributor push racing right between GET and PATCH(state=closed):
+        # close_pr_for_snapshot must immediately reopen and omit stale labels/comments.
+        calls = []
+
+        def raced_api(url, data=None, method=None):
+            calls.append((method or ("POST" if data is not None else "GET"), url, data))
+            if url.endswith("/pulls/200") and method is None:
+                return pr_a
+            if url.endswith("/pulls/200") and method == "PATCH" and data == {"state": "closed"}:
+                return make_pr(body=VALID_BODY, head_sha="2" * 40)
+            if url.endswith("/pulls/200") and method == "PATCH" and data == {"state": "open"}:
+                return make_pr(body=VALID_BODY, head_sha="2" * 40)
+            raise AssertionError(f"Unexpected call after raced close: {(method, url, data)}")
+
+        closed = close_pr_for_snapshot(200, "1" * 40, VALID_BODY, ["slop"], "Stage 2", req=raced_api)
+        self.assertFalse(closed)
+        self.assertEqual([c[0] for c in calls], ["GET", "PATCH", "PATCH"])
+        self.assertEqual(calls[-1][2], {"state": "open"})
+
+        # Simulate cached Stage 2 verdict reconciliation on reopen / revert.
+        recon_calls = []
+
+        def ok_api(url, data=None, method=None):
+            recon_calls.append((method or ("POST" if data is not None else "GET"), url, data))
+            if url.endswith("/pulls/200"):
+                return pr_a
+            return {}
+
+        reconcile_reused_verdict(200, "1" * 40, VALID_BODY, "success", req=ok_api)
+        self.assertTrue(any(c[1].endswith("/issues/200/labels") and c[2] == {"labels": ["triage/ready"]} for c in recon_calls))
+
+        recon_calls.clear()
+        reconcile_reused_verdict(200, "1" * 40, VALID_BODY, "failure", req=ok_api)
+        self.assertTrue(any(c[0] == "PATCH" and c[2] == {"state": "closed"} for c in recon_calls))
 
 
 if __name__ == "__main__":

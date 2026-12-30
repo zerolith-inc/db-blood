@@ -39,6 +39,23 @@ PROTECTED_EXACT = frozenset({
     "workspace.blood",
     "package.blood",
 })
+BLOOD_TOP_STARTERS = frozenset({
+    "namespace",
+    "pub",
+    "priv",
+    "fn",
+    "test",
+    "struct",
+    "linear",
+    "enum",
+    "const",
+    "type",
+    "trait",
+    "service",
+    "impl",
+    "use",
+    "extern",
+})
 CANONICAL_AGREEMENT = (
     "i have read contributing.md, understand and take responsibility for these changes, "
     "certify the developer certificate of origin 1.1, and license my contribution under the apache license 2.0."
@@ -119,6 +136,16 @@ def git(*args):
     return subprocess.check_output(["git", *args]).decode("utf-8", errors="replace").rstrip("\n")
 
 
+def git_blob_exact(revision, path):
+    if not path or Path(path).is_absolute() or ".." in Path(path).parts:
+        return None
+    try:
+        raw = subprocess.check_output(["git", "cat-file", "blob", f"{revision}:{path}"])
+        return raw.decode("utf-8")
+    except (subprocess.CalledProcessError, UnicodeDecodeError):
+        return None
+
+
 def strip_html_comments(text):
     return re.sub(r"<!--.*?-->", "", text or "", flags=re.S)
 
@@ -144,13 +171,397 @@ def is_test_blood_path(path):
     return name.endswith("_tests.blood") or name == "tests.blood"
 
 
-def touches_existing_test_file(file_entry):
+def apply_unified_patch(base_text, patch):
+    """Apply a unified diff patch to base_text, failing closed on any context mismatch."""
+    if "\r" in base_text or "\r" in patch:
+        raise ValueError("CR line endings unsupported in patch reconstruction")
+    if base_text == "":
+        base_lines, base_trailing_nl = [], True
+    else:
+        base_trailing_nl = base_text.endswith("\n")
+        parts = base_text.split("\n")
+        base_lines = parts[:-1] if base_trailing_nl else parts
+
+    patch_lines = patch.split("\n")
+    if patch_lines and patch_lines[-1] == "":
+        patch_lines = patch_lines[:-1]
+    if not patch_lines:
+        raise ValueError("Empty patch")
+
+    out_lines = []
+    cursor = 0
+    cand_trailing_nl = base_trailing_nl
+    p_idx = 0
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+    while p_idx < len(patch_lines):
+        header = hunk_re.match(patch_lines[p_idx])
+        if not header:
+            raise ValueError(f"Expected hunk header, got: {patch_lines[p_idx]!r}")
+        old_start = int(header.group(1))
+        old_count = int(header.group(2)) if header.group(2) is not None else 1
+        new_count = int(header.group(4)) if header.group(4) is not None else 1
+        p_idx += 1
+
+        target_idx = 0 if (old_start == 0 and old_count == 0) else old_start - 1
+        if target_idx < cursor or target_idx > len(base_lines):
+            raise ValueError("Out-of-bounds hunk start")
+        out_lines.extend(base_lines[cursor:target_idx])
+        cursor = target_idx
+
+        seen_old = 0
+        seen_new = 0
+        last_op = ""
+        while seen_old < old_count or seen_new < new_count:
+            if p_idx >= len(patch_lines):
+                raise ValueError("Truncated hunk")
+            pline = patch_lines[p_idx]
+            p_idx += 1
+            if pline.startswith("\\"):
+                if last_op == "-":
+                    if base_trailing_nl or cursor != len(base_lines):
+                        raise ValueError("Unexpected no-newline marker on base")
+                elif last_op in ("+", " "):
+                    cand_trailing_nl = False
+                else:
+                    raise ValueError("Dangling no-newline marker")
+                continue
+            if not pline:
+                raise ValueError("Malformed empty hunk line")
+            op, content = pline[0], pline[1:]
+            if op == " ":
+                if seen_old >= old_count or seen_new >= new_count or cursor >= len(base_lines):
+                    raise ValueError("Context line overflow")
+                if base_lines[cursor] != content:
+                    raise ValueError("Context line mismatch")
+                out_lines.append(content)
+                cursor += 1
+                seen_old += 1
+                seen_new += 1
+                cand_trailing_nl = True
+                last_op = " "
+            elif op == "-":
+                if seen_old >= old_count or cursor >= len(base_lines):
+                    raise ValueError("Delete line overflow")
+                if base_lines[cursor] != content:
+                    raise ValueError("Delete line mismatch")
+                cursor += 1
+                seen_old += 1
+                last_op = "-"
+            elif op == "+":
+                if seen_new >= new_count:
+                    raise ValueError("Add line overflow")
+                out_lines.append(content)
+                seen_new += 1
+                cand_trailing_nl = True
+                last_op = "+"
+            else:
+                raise ValueError(f"Unsupported diff prefix: {op!r}")
+
+        if p_idx < len(patch_lines) and patch_lines[p_idx].startswith("\\"):
+            p_idx += 1
+            if last_op == "-":
+                if base_trailing_nl or cursor != len(base_lines):
+                    raise ValueError("Unexpected trailing no-newline marker on base")
+            elif last_op in ("+", " "):
+                cand_trailing_nl = False
+
+    if cursor < len(base_lines):
+        out_lines.extend(base_lines[cursor:])
+        cand_trailing_nl = base_trailing_nl
+
+    if not out_lines:
+        return ""
+    return "\n".join(out_lines) + ("\n" if cand_trailing_nl else "")
+
+
+def _skip_blood_token(src, i):
+    """Advance past one Blood comment, string (including ${...}), raw string, or char literal."""
+    n = len(src)
+    if src.startswith("/*", i):
+        raise ValueError("Block comments are invalid in Blood")
+    if src.startswith("//", i):
+        nl = src.find("\n", i + 2)
+        return n if nl < 0 else nl
+    if src[i] == "r" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+        j = i + 1
+        while j < n and src[j] == "#":
+            j += 1
+        if j < n and src[j] == '"':
+            closing = '"' + ("#" * (j - i - 1))
+            end = src.find(closing, j + 1)
+            if end < 0:
+                raise ValueError("Unclosed raw string")
+            return end + len(closing)
+    if src.startswith('"""', i):
+        return _skip_blood_string(src, i + 3, '"""')
+    if src[i] == '"':
+        return _skip_blood_string(src, i + 1, '"')
+    if src[i] == "'":
+        j = i + 1
+        if j >= n:
+            raise ValueError("Unclosed char literal")
+        if src[j] == "\\":
+            j += 2
+        else:
+            j += 1
+        end = src.find("'", j - 1) if j - 1 < n and src[j - 1] == "'" else src.find("'", j)
+        if end < 0 or "\n" in src[i:end]:
+            raise ValueError("Unclosed char literal")
+        return end + 1
+    return None
+
+
+def _skip_blood_string(src, i, delim):
+    n = len(src)
+    while i < n:
+        if src.startswith(delim, i):
+            return i + len(delim)
+        ch = src[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("Trailing backslash in string")
+            i += 2
+            continue
+        if src.startswith("${", i):
+            i = _skip_blood_interpolation(src, i + 2)
+            continue
+        i += 1
+    raise ValueError("Unclosed string literal")
+
+
+def _skip_blood_interpolation(src, i):
+    n = len(src)
+    depth = 1
+    while i < n and depth > 0:
+        jumped = _skip_blood_token(src, i)
+        if jumped is not None:
+            i = jumped
+            continue
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    raise ValueError("Unclosed string interpolation")
+
+
+def _next_top_token(src, i):
+    n = len(src)
+    while i < n:
+        if src[i] in " \t\r\n":
+            i += 1
+            continue
+        if src.startswith("//", i):
+            nl = src.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        break
+    if i >= n:
+        return None
+    if src[i] == "@":
+        return "@"
+    m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", src[i:])
+    return m.group(0) if m else src[i]
+
+
+def split_blood_top_level_items(src):
+    """Split a Blood source file into top-level declarations, keeping @attributes attached."""
+    n = len(src)
+    i = 0
+    items = []
+    while i < n:
+        while i < n:
+            if src[i] in " \t\r\n":
+                i += 1
+                continue
+            if src.startswith("//", i):
+                nl = src.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            break
+        if i >= n:
+            break
+
+        start = i
+        brace = paren = bracket = 0
+        saw_decl_keyword = False
+        at_line_start = True
+
+        while i < n:
+            jumped = _skip_blood_token(src, i)
+            if jumped is not None:
+                at_line_start = False
+                i = jumped
+                continue
+            ch = src[i]
+            if brace == 0 and paren == 0 and bracket == 0 and at_line_start and ch not in " \t\r\n@":
+                m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", src[i:])
+                if m and m.group(0) in BLOOD_TOP_STARTERS:
+                    saw_decl_keyword = True
+            if ch == "{":
+                brace += 1
+                at_line_start = False
+                i += 1
+            elif ch == "}":
+                brace -= 1
+                if brace < 0:
+                    raise ValueError("Unbalanced '}'")
+                at_line_start = False
+                i += 1
+            elif ch == "(":
+                paren += 1
+                at_line_start = False
+                i += 1
+            elif ch == ")":
+                paren -= 1
+                if paren < 0:
+                    raise ValueError("Unbalanced ')'")
+                at_line_start = False
+                i += 1
+            elif ch == "[":
+                bracket += 1
+                at_line_start = False
+                i += 1
+            elif ch == "]":
+                bracket -= 1
+                if bracket < 0:
+                    raise ValueError("Unbalanced ']'")
+                at_line_start = False
+                i += 1
+            elif ch == "\n":
+                i += 1
+                at_line_start = True
+                if brace == 0 and paren == 0 and bracket == 0 and saw_decl_keyword:
+                    nxt = _next_top_token(src, i)
+                    if nxt is None or nxt == "@" or nxt in BLOOD_TOP_STARTERS:
+                        break
+            else:
+                if ch not in " \t\r":
+                    at_line_start = False
+                i += 1
+
+        if brace != 0 or paren != 0 or bracket != 0 or not saw_decl_keyword:
+            raise ValueError("Incomplete or unbalanced top-level Blood item")
+        items.append(src[start:i].strip())
+    return items
+
+
+def _extract_test_item_name(item):
+    """Return the test name string if `item` is a standalone `test \"...\" { ... }` declaration, else None."""
+    n = len(item)
+    i = 0
+    while i < n:
+        if item[i] in " \t\r\n":
+            i += 1
+            continue
+        if item.startswith("//", i):
+            nl = item.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if item[i] == "@":
+            i += 1
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_.]*", item[i:])
+            if not m:
+                return None
+            i += m.end()
+            while i < n and item[i] in " \t":
+                i += 1
+            if i < n and item[i] == "(":
+                depth = 1
+                i += 1
+                while i < n and depth > 0:
+                    jumped = _skip_blood_token(item, i)
+                    if jumped is not None:
+                        i = jumped
+                        continue
+                    if item[i] == "(":
+                        depth += 1
+                    elif item[i] == ")":
+                        depth -= 1
+                    i += 1
+                if depth != 0:
+                    return None
+            continue
+        break
+    if not item.startswith("test", i) or (i + 4 < n and (item[i + 4].isalnum() or item[i + 4] == "_")):
+        return None
+    i += 4
+    while i < n and item[i] in " \t\r\n":
+        i += 1
+    if i >= n or not item.endswith("}"):
+        return None
+    end_lit = _skip_blood_token(item, i)
+    if end_lit is None or item[i] not in ('"', "r"):
+        return None
+    name_literal = item[i:end_lit]
+    j = end_lit
+    while j < n and item[j] in " \t\r\n":
+        j += 1
+    if j >= n or item[j] != "{":
+        return None
+    depth = 0
+    k = j
+    while k < n:
+        jumped = _skip_blood_token(item, k)
+        if jumped is not None:
+            k = jumped
+            continue
+        if item[k] == "{":
+            depth += 1
+        elif item[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return name_literal if k == n - 1 else None
+        k += 1
+    return None
+
+
+def modifies_existing_tests(file_entry, read_base_blob=None):
+    """Return False only for new test files or edits to existing test files that leave every
+    existing top-level item byte-for-byte intact and insert only new `test` declarations."""
     filename = file_entry.get("filename") or ""
     prev = file_entry.get("previous_filename") or ""
     if not (is_test_blood_path(filename) or is_test_blood_path(prev)):
         return False
     status = file_entry.get("status") or ""
-    return not (status == "added" and not prev)
+    if status == "added" and not prev:
+        return False
+    if status != "modified" or prev or read_base_blob is None:
+        return True
+    patch = file_entry.get("patch")
+    if not isinstance(patch, str) or not patch.strip():
+        return True
+    base_text = read_base_blob(filename)
+    if base_text is None:
+        return True
+    try:
+        cand_text = apply_unified_patch(base_text, patch)
+        base_items = split_blood_top_level_items(base_text)
+        cand_items = split_blood_top_level_items(cand_text)
+    except ValueError:
+        return True
+
+    existing_names = {
+        nm for nm in (_extract_test_item_name(it) for it in base_items) if nm is not None
+    }
+    bi = 0
+    added = []
+    for item in cand_items:
+        if bi < len(base_items) and item == base_items[bi]:
+            bi += 1
+        else:
+            added.append(item)
+    if bi != len(base_items) or not added:
+        return True
+    for item in added:
+        name = _extract_test_item_name(item)
+        if name is None or name in existing_names:
+            return True
+        existing_names.add(name)
+    return False
 
 
 def extract_issue_numbers(body):
@@ -171,7 +582,6 @@ def extract_issue_numbers(body):
 
 
 def normalize_agreement_line(line):
-    # Replace markdown links `[label](target)` with `label` and collapse whitespace.
     unlinked = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
     unquoted = unlinked.replace("`", "")
     return " ".join(unquoted.strip().lower().split())
@@ -211,7 +621,7 @@ def extract_verification_content(body):
     return "\n".join(kept).strip()
 
 
-def evaluate_stage1(pr, files, open_prs, resolve_issue):
+def evaluate_stage1(pr, files, open_prs, resolve_issue, read_base_blob=None):
     """Pure deterministic Stage-1 check. Returns (passed, reasons, linked_accepted_issues)."""
     reasons = []
     user = pr.get("user") or {}
@@ -255,7 +665,7 @@ def evaluate_stage1(pr, files, open_prs, resolve_issue):
         total_lines += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
         if is_protected_path(fname) or is_protected_path(prev):
             protected_touched.append(fname or prev)
-        elif touches_existing_test_file(f):
+        elif modifies_existing_tests(f, read_base_blob):
             test_rewrites.append(fname or prev)
 
     expected_file_count = int(pr.get("changed_files") or len(files))
@@ -282,7 +692,7 @@ def evaluate_stage1(pr, files, open_prs, resolve_issue):
         if test_rewrites:
             sample = ", ".join(f"`{p}`" for p in test_rewrites[:5])
             extra = f" (+{len(test_rewrites) - 5} more)" if len(test_rewrites) > 5 else ""
-            details.append(f"existing test files ({sample}{extra}; place new unapproved regression tests in a new `*_tests.blood` file)")
+            details.append(f"existing test declarations ({sample}{extra})")
         if oversized:
             details.append(f"large scope ({effective_file_count} files, {total_lines} changed lines)")
         reasons.append(
@@ -296,14 +706,12 @@ def evaluate_stage1(pr, files, open_prs, resolve_issue):
 
 
 def has_complete_patches(pr, files):
+    if not files:
+        return False
     expected = pr.get("changed_files")
     if isinstance(expected, int) and len(files) != expected:
         return False
-    for f in files:
-        changed = int(f.get("additions") or 0) + int(f.get("deletions") or 0)
-        if changed > 0 and not isinstance(f.get("patch"), str):
-            return False
-    return True
+    return all(isinstance(f.get("patch"), str) and bool(f["patch"].strip()) for f in files)
 
 
 def slop_identity(number, base_sha, head_sha, pr, accepted_issues):
@@ -350,17 +758,43 @@ def ensure_label(name):
             raise
 
 
-def apply_labels_and_close(number, reasons, stage_label):
-    ensure_label("triage/closed")
-    for stale in ("triage%2Fready", "triage%2Fmanual"):
+def set_triage_label(number, target_label, *, req=api_request):
+    """Set at most one mutually exclusive `triage/*` label on the PR (or clear all when None)."""
+    if target_label is not None:
+        color, description = LABELS[target_label]
         try:
-            api_request(f"{API}/issues/{number}/labels/{stale}", method="DELETE")
+            req(f"{API}/labels", {"name": target_label, "color": color, "description": description})
+        except urllib.error.HTTPError as exc:
+            if exc.code != 422:
+                raise
+    for label_name in LABELS:
+        if label_name == target_label:
+            continue
+        encoded = label_name.replace("/", "%2F")
+        try:
+            req(f"{API}/issues/{number}/labels/{encoded}", method="DELETE")
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
-    api_request(f"{API}/issues/{number}/labels", {"labels": ["triage/closed"]})
-    api_request(f"{API}/issues/{number}/comments", {"body": format_rejection_comment(stage_label, reasons)})
-    api_request(f"{API}/pulls/{number}", {"state": "closed"}, method="PATCH")
+    if target_label is not None:
+        req(f"{API}/issues/{number}/labels", {"labels": [target_label]})
+
+
+def close_pr_for_snapshot(number, expected_head, expected_body, reasons, stage_label, *, req=api_request):
+    """Close the PR only for the reviewed snapshot; immediately reopen if a new push raced the close."""
+    if not pr_matches_snapshot(req(f"{API}/pulls/{number}"), expected_head, expected_body):
+        return False
+    closed_pr = req(f"{API}/pulls/{number}", {"state": "closed"}, method="PATCH")
+    if (
+        ((closed_pr.get("head") or {}).get("repo") or {}).get("full_name") == REPO
+        or (closed_pr.get("head") or {}).get("sha") != expected_head
+        or (closed_pr.get("body") or "") != expected_body
+    ):
+        req(f"{API}/pulls/{number}", {"state": "open"}, method="PATCH")
+        return False
+    set_triage_label(number, "triage/closed", req=req)
+    req(f"{API}/issues/{number}/comments", {"body": format_rejection_comment(stage_label, reasons)})
+    return True
 
 
 def fetch_pr_files(number):
@@ -468,6 +902,49 @@ def count_prior_slop_runs(pr_number):
     )
 
 
+def find_matching_slop_run(runs, check_name, slop_id):
+    for run in runs:
+        if (
+            run.get("name") == check_name
+            and run.get("external_id") == slop_id
+            and run.get("status") == "completed"
+            and run.get("conclusion") in ("success", "failure", "neutral")
+        ):
+            return run
+    return None
+
+
+def label_pr_for_snapshot(number, expected_head, expected_body, target_label, *, req=api_request):
+    """Apply target_label only while the PR stays at the reviewed snapshot; clear if raced."""
+    if not pr_matches_snapshot(req(f"{API}/pulls/{number}"), expected_head, expected_body):
+        return False
+    set_triage_label(number, target_label, req=req)
+    if target_label is not None and not pr_matches_snapshot(
+        req(f"{API}/pulls/{number}"), expected_head, expected_body
+    ):
+        set_triage_label(number, None, req=req)
+        return False
+    return True
+
+
+def reconcile_reused_verdict(number, head_sha, snapshot_body, conclusion, *, req=api_request):
+    if conclusion == "failure":
+        close_pr_for_snapshot(
+            number,
+            head_sha,
+            snapshot_body,
+            [
+                "This exact commit and PR description were previously rejected by Stage 2 quality triage. "
+                "Push a fix or update the PR description before reopening."
+            ],
+            "Stage 2 quality check",
+            req=req,
+        )
+        return
+    target = "triage/ready" if conclusion == "success" else "triage/manual"
+    label_pr_for_snapshot(number, head_sha, snapshot_body, target, req=req)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("gate", "slop"), required=True)
@@ -490,6 +967,11 @@ def main(argv=None):
         print("Superseded revision")
         return 0
 
+    base_sha = (
+        git("merge-base", pr["base"]["sha"], "HEAD")
+        if (pr.get("base") or {}).get("sha")
+        else git("rev-parse", "HEAD")
+    )
     check_name = f"triage/fork · PR #{number}"
     gate_id = f"{number}:gate:{head_sha}"
     files = fetch_pr_files(number)
@@ -503,33 +985,42 @@ def main(argv=None):
             raise
 
     open_prs = api_request(f"{API}/pulls?state=open&per_page=100")
-    passed, reasons, accepted_issues = evaluate_stage1(pr, files, open_prs, resolve_issue)
+    passed, reasons, accepted_issues = evaluate_stage1(
+        pr,
+        files,
+        open_prs,
+        resolve_issue,
+        read_base_blob=lambda path: git_blob_exact(base_sha, path),
+    )
 
     if args.stage == "gate":
         if not passed:
-            if not pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
-                write_github_output(args.github_output, "passed", "false")
-                print("Superseded revision or edited body during Stage 1")
-                return 0
-            apply_labels_and_close(number, reasons, "Stage 1 structural gate")
-            post_check_run(
-                check_name,
-                head_sha,
-                "failure",
-                "Closed by Stage 1 structural & protected-surface gate",
-                "\n".join(f"- {r}" for r in reasons),
-                external_id=gate_id,
-            )
+            if close_pr_for_snapshot(number, head_sha, snapshot_body, reasons, "Stage 1 structural gate"):
+                post_check_run(
+                    check_name,
+                    head_sha,
+                    "failure",
+                    "Closed by Stage 1 structural & protected-surface gate",
+                    "\n".join(f"- {r}" for r in reasons),
+                    external_id=gate_id,
+                )
             write_github_output(args.github_output, "passed", "false")
             return 0
+
+        # Clear any stale triage/* label from an earlier revision before Stage 2 runs.
+        slop_id = slop_identity(number, base_sha, head_sha, pr, accepted_issues)
+        existing_runs = api_request(f"{API}/commits/{head_sha}/check-runs?per_page=100").get("check_runs") or []
+        if find_matching_slop_run(existing_runs, check_name, slop_id) is None:
+            if pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
+                set_triage_label(number, None)
+
         write_github_output(args.github_output, "passed", "true")
         print(f"PR #{number} passed Stage 1 structural triage.")
         return 0
 
     # Re-verify Stage 1 before spending LLM tokens in Stage 2.
     if not passed:
-        if pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
-            apply_labels_and_close(number, reasons, "Stage 1 structural gate")
+        if close_pr_for_snapshot(number, head_sha, snapshot_body, reasons, "Stage 1 structural gate"):
             post_check_run(
                 check_name,
                 head_sha,
@@ -540,22 +1031,16 @@ def main(argv=None):
             )
         return 0
 
-    base_sha = (
-        git("merge-base", pr["base"]["sha"], "HEAD")
-        if (pr.get("base") or {}).get("sha")
-        else git("rev-parse", "HEAD")
-    )
     slop_id = slop_identity(number, base_sha, head_sha, pr, accepted_issues)
     existing_runs = api_request(f"{API}/commits/{head_sha}/check-runs?per_page=100").get("check_runs") or []
-    for run in existing_runs:
-        if (
-            run.get("name") == check_name
-            and run.get("external_id") == slop_id
-            and run.get("status") == "completed"
-            and run.get("conclusion") in ("success", "failure")
-        ):
-            print(f"Reusing identical Stage 2 triage verdict for {head_sha[:12]}")
-            return 0
+    prior_run = find_matching_slop_run(existing_runs, check_name, slop_id)
+    if prior_run is not None:
+        reconcile_reused_verdict(number, head_sha, snapshot_body, prior_run["conclusion"])
+        print(f"Reconciled cached Stage 2 triage verdict ({prior_run['conclusion']}) for {head_sha[:12]}")
+        return 0
+
+    if pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
+        set_triage_label(number, None)
 
     payload = build_slop_payload(pr, files, accepted_issues)
     existing_labels = {lbl.get("name") for lbl in (pr.get("labels") or []) if isinstance(lbl, dict)}
@@ -565,17 +1050,9 @@ def main(argv=None):
         or len(payload.encode("utf-8")) > MAX_TRIAGE_BYTES
         or ("triage/ready" in existing_labels and count_prior_slop_runs(number) > MAX_SLOP_RUNS_PER_PR * 5)
     ):
-        if not pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
+        if not label_pr_for_snapshot(number, head_sha, snapshot_body, "triage/manual"):
             print("Superseded revision or edited body before manual handoff")
             return 0
-        ensure_label("triage/manual")
-        for stale in ("triage%2Fclosed", "triage%2Fready"):
-            try:
-                api_request(f"{API}/issues/{number}/labels/{stale}", method="DELETE")
-            except urllib.error.HTTPError as exc:
-                if exc.code != 404:
-                    raise
-        api_request(f"{API}/issues/{number}/labels", {"labels": ["triage/manual"]})
         reason_note = (
             "GitHub omitted one or more file patches or truncated the file list."
             if incomplete_patches
@@ -594,39 +1071,33 @@ def main(argv=None):
     try:
         verdict = run_slop_model(base_sha, payload)
     except Exception:
+        if pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
+            set_triage_label(number, None)
         post_check_run(
             check_name,
             head_sha,
             "action_required",
             "Stage 2 triage incomplete",
-            "Check the GitHub Actions logs; PR was left open.",
+            "Check the GitHub Actions logs; PR was left open without readiness.",
         )
         raise
 
-    if not pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
+    if verdict["verdict"] == "close_slop":
+        if close_pr_for_snapshot(number, head_sha, snapshot_body, [verdict["reason"]], "Stage 2 quality check"):
+            post_check_run(
+                check_name,
+                head_sha,
+                "failure",
+                "Closed by Stage 2 quality check",
+                f"{verdict['summary']}\n\nEvidence: {verdict['reason']}",
+                external_id=slop_id,
+            )
+        return 0
+
+    if not label_pr_for_snapshot(number, head_sha, snapshot_body, "triage/ready"):
         print("Superseded revision or edited body during Stage 2; skipping stale PR mutation")
         return 0
 
-    if verdict["verdict"] == "close_slop":
-        apply_labels_and_close(number, [verdict["reason"]], "Stage 2 quality check")
-        post_check_run(
-            check_name,
-            head_sha,
-            "failure",
-            "Closed by Stage 2 quality check",
-            f"{verdict['summary']}\n\nEvidence: {verdict['reason']}",
-            external_id=slop_id,
-        )
-        return 0
-
-    ensure_label("triage/ready")
-    for stale in ("triage%2Fclosed", "triage%2Fmanual"):
-        try:
-            api_request(f"{API}/issues/{number}/labels/{stale}", method="DELETE")
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    api_request(f"{API}/issues/{number}/labels", {"labels": ["triage/ready"]})
     post_check_run(
         check_name,
         head_sha,
