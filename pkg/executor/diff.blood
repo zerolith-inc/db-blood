@@ -165,17 +165,32 @@ priv fn array(move values: Vec<std.json.Value>) -> std.json.Value {
     .List { items }
 }
 
-priv fn constraint_label(field: catalog.Field, deferrable: bool = false, deferred: bool = false) -> str {
-    if field.primary {
+priv fn inline_primary_key(table: catalog.Table) -> bool {
+    table.primary_tail.is_empty() && table.primary_include.is_empty()
+}
+
+priv fn primary_key_edit(table: catalog.Table, pk_name: str) -> std.json.Value fails { catalog.Error } {
+    let spec = column_list(table, catalog.primary_columns(table)?)
+    let key_text = if table.primary_include.is_empty() { spec }
+        else { "$spec INCLUDE (${column_list(table, table.primary_include)})" }
+    let add_pk: Vec<std.json.Value> = [string_value("add_primary_key"), string_value(table.name),
+        string_value(pk_name), string_value(key_text)]
+    if table.primary_deferred { add_pk.push(string_value("DEFERRABLE INITIALLY DEFERRED")) }
+    else if table.primary_deferrable { add_pk.push(string_value("DEFERRABLE")) }
+    array(move add_pk)
+}
+
+priv fn constraint_label(field: catalog.Field, deferrable: bool = false, deferred: bool = false, inline_pk: bool = true) -> str {
+    if inline_pk && field.primary {
         if deferred { "primary_key_deferred" }
         else if deferrable { "primary_key_deferrable" }
         else { "primary_key" }
     } else if field.required { "not_null" } else { "nullable" }
 }
 
-priv fn column_value(field: catalog.Field, add_to: Option<str>, primary: Option<str>, deferrable: bool = false, deferred: bool = false) -> std.json.Value fails { catalog.Error } {
+priv fn column_value(field: catalog.Field, add_to: Option<str>, primary: Option<str>, deferrable: bool = false, deferred: bool = false, inline_pk: bool = true) -> std.json.Value fails { catalog.Error } {
     let kind = type_label(field)?
-    let constraint = constraint_label(field, deferrable, deferred)
+    let constraint = constraint_label(field, deferrable, deferred, inline_pk)
     let items = std.buf.new<std.json.Value>()
     if add_to is .Some(table) {
         items.push(string_value("add_column"))
@@ -184,7 +199,7 @@ priv fn column_value(field: catalog.Field, add_to: Option<str>, primary: Option<
     items.push(string_value(field.name))
     items.push(string_value(kind))
     items.push(string_value(constraint))
-    if field.primary && primary is .Some(name) { items.push(string_value(name)) }
+    if inline_pk && field.primary && primary is .Some(name) { items.push(string_value(name)) }
     .List { items }
 }
 
@@ -433,10 +448,11 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
     }
     for image in target {
         let .Some(i) = inherited.get_cloned(image.storage) else { continue }
-        if base[i].primary is .Some(name) &&
-            (stored_primary(image).is_none() ||
-             base[i].table.primary_deferrable != image.table.primary_deferrable ||
-             base[i].table.primary_deferred != image.table.primary_deferred) {
+        let pk_changed = catalog.primary_columns(base[i].table)? != catalog.primary_columns(image.table)? ||
+            base[i].table.primary_include != image.table.primary_include ||
+            base[i].table.primary_deferrable != image.table.primary_deferrable ||
+            base[i].table.primary_deferred != image.table.primary_deferred
+        if base[i].primary is .Some(name) && (stored_primary(image).is_none() || pk_changed) {
             items.prefix.push(array([string_value("drop_primary_key"), string_value(base[i].table.name), string_value(name)]))
         }
     }
@@ -478,31 +494,35 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
         let edits = if previous is .Some(i) {
             let old = base[i]
             if old.table.name != table.name { fail catalog.Error.Corrupt }
+            let inline_pk = inline_primary_key(table)
             for j in old.table.columns.len()..table.columns.len() {
                 let field = table.columns[j]
-                items.emit(column_value(field, .Some(table.name.clone()), image.primary, table.primary_deferrable, table.primary_deferred)?, field.primary)
+                items.emit(column_value(field, .Some(table.name.clone()), if inline_pk { image.primary } else { .None }, table.primary_deferrable, table.primary_deferred, inline_pk)?, inline_pk && field.primary)
             }
-            let pk_timing_changed = stored_primary(old).is_some() &&
-                (old.table.primary_deferrable != table.primary_deferrable || old.table.primary_deferred != table.primary_deferred)
-            if (stored_primary(old).is_none() || pk_timing_changed) && stored_primary(image) is .Some(name) &&
-                (pk_timing_changed || (catalog.primary_column(table)? ?? 0) < old.table.columns.len()) {
-                let add_pk: Vec<std.json.Value> = [string_value("add_primary_key"), string_value(table.name), string_value(name),
-                    string_value(column_list(table, catalog.primary_columns(table)?))]
-                if table.primary_deferred { add_pk.push(string_value("DEFERRABLE INITIALLY DEFERRED")) }
-                else if table.primary_deferrable { add_pk.push(string_value("DEFERRABLE")) }
-                items.suffix.push(array(move add_pk))
+            let pk_changed = stored_primary(old).is_some() &&
+                (catalog.primary_columns(old.table)? != catalog.primary_columns(table)? ||
+                 old.table.primary_include != table.primary_include ||
+                 old.table.primary_deferrable != table.primary_deferrable ||
+                 old.table.primary_deferred != table.primary_deferred)
+            if (stored_primary(old).is_none() || pk_changed) && stored_primary(image) is .Some(pk_name) &&
+                (!inline_pk || pk_changed || (catalog.primary_column(table)? ?? 0) < old.table.columns.len()) {
+                items.suffix.push(primary_key_edit(table, pk_name)?)
             }
             index_edits(mut items, "drop_index", old, image.indexes)
             index_edits(mut items, "create_index", image, old.indexes)
             delta_table_edits(db, original, reader, has_heap_deltas, heap_deltas, common[i].storage, old.table, image.storage, table)?
         } else {
+            let inline_pk = inline_primary_key(table)
             let columns = std.buf.new<std.json.Value>()
             for field in table.columns {
-                columns.push(column_value(field, .None, .None, table.primary_deferrable, table.primary_deferred)?)
+                columns.push(column_value(field, .None, .None, table.primary_deferrable, table.primary_deferred, inline_pk)?)
             }
             let create: Vec<std.json.Value> = [string_value("create_table"), name.clone(), .List { items: columns }]
-            if image.primary is .Some(constraint) { create.push(string_value(constraint)) }
+            if inline_pk && image.primary is .Some(constraint) { create.push(string_value(constraint)) }
             items.suffix.push(array(move create))
+            if !inline_pk && stored_primary(image) is .Some(pk_name) {
+                items.suffix.push(primary_key_edit(table, pk_name)?)
+            }
             index_edits(mut items, "create_index", image, [])
             let new_rows = table_rows(db, reader, table, image.storage)?
             catalog.row_diff(table, [], table, new_rows)?

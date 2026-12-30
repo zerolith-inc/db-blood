@@ -678,6 +678,9 @@ def evaluate(
                                 exit_code=final_exit,
                             )
 
+                iso_timeout = max(suite_timeout, 25.0)
+                iso_workers = min(workers, 4, max(1, len(isolation_entries)))
+
                 def run_cand_isolation_shard(shard_id, entries):
                     out = {}
                     shard_dir = tmp_root / f"iso_shard_{shard_id}"
@@ -690,10 +693,10 @@ def evaluate(
                             iso_dsn,
                         ):
                             timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
-                                entry, iso_dsn, cand_env, isolation_dir, isolation_dir, isolation_bin, suite_timeout
+                                entry, iso_dsn, cand_env, isolation_dir, isolation_dir, isolation_bin, iso_timeout
                             )
                             verdict_rec = finalize_direct_suite(
-                                entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
+                                entry, timed_out, raw_bytes, rc, exp_files, iso_timeout, artifacts_dir
                             )
                             exit_code = stop_zerolith(iso_proc)
                             if exit_code is not None:
@@ -710,9 +713,9 @@ def evaluate(
                                 out[f"isolation/{name}"] = verdict_rec
                     return out
 
-                iso_shards = [isolation_entries[i::workers] for i in range(workers)]
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for fut in [pool.submit(run_cand_isolation_shard, i, iso_shards[i]) for i in range(workers)]:
+                iso_shards = [isolation_entries[i::iso_workers] for i in range(iso_workers)]
+                with ThreadPoolExecutor(max_workers=iso_workers) as pool:
+                    for fut in [pool.submit(run_cand_isolation_shard, i, iso_shards[i]) for i in range(iso_workers)]:
                         merged.update(fut.result())
     finally:
         for entry in manifest:
