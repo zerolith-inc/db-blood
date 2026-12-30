@@ -66,6 +66,11 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
             if other.branch != tx.branch { continue }
             if other.counters.lookup(key) is .Some(j) { n = std.num.max(n, other.ranges[j].end) }
         }
+        for orphan in e.orphaned_shared {
+            if orphan.branch == tx.branch && orphan.ends.lookup(key) is .Some(end) {
+                n = std.num.max(n, end)
+            }
+        }
         n
     }
     if start > limit || count > limit - start { return .None }
@@ -188,6 +193,96 @@ priv struct PendingSharedCounters {
     ends: Map<Vec<u8>, u64> = Map.new(),
 }
 
+priv struct OrphanedSharedCounters {
+    seq: u64,
+    branch: u64,
+    account: Option<u64>,
+    now: u64,
+    cost: LogicalCost = .{},
+    ends: Map<Vec<u8>, u64> = Map.new(),
+}
+
+priv fn insert_orphaned_shared(mut e: Engine, move orphan: OrphanedSharedCounters) {
+    let seq = orphan.seq
+    let pos = e.orphaned_shared.view_of().partition_point { item => item.seq <= seq }
+    let inserted = try e.orphaned_shared.insert(pos, move orphan)
+    assert inserted is .Ok(_)
+}
+
+priv fn clear_pending_shared(mut e: Engine, i: u64) {
+    let account = e.active[i].account
+    if std.mem.replace(mut e.active[i].pending_shared, .None) is .Some(sc) {
+        if account is .Some(slot) && (sc.cost.rows != 0 || sc.cost.write_bytes != 0) {
+            refund(mut e.accounts[slot].usage, sc.cost)
+        }
+    }
+}
+
+priv fn flush_orphans_before(mut e: Engine, max_seq: u64, floor_now: u64 = 0)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, commit.Error, std.sys.IoError } {
+    if e.orphaned_shared.is_empty() || e.orphaned_shared[0].seq >= max_seq { return }
+    let all = std.mem.replace(mut e.orphaned_shared, [])
+    let cut = all.view_of().partition_point { item => item.seq < max_seq }
+    for rest in cut..all.len() { e.orphaned_shared.push(all[rest].clone()) }
+    for idx in 0..cut {
+        let orphan = all[idx]
+        let at_now = std.num.max(std.num.max(floor_now, orphan.now), e.db.observed_time())
+        let access = match try e.db.admit(orphan.branch, at_now) {
+            .Ok(acc) => acc,
+            .Err(_) => {
+                if orphan.account is .Some(slot) && (orphan.cost.rows != 0 || orphan.cost.write_bytes != 0) {
+                    refund(mut e.accounts[slot].usage, orphan.cost)
+                }
+                continue
+            },
+        }
+        let seen_hw: Map<(u64, Vec<u8>), u64> = Map.new()
+        let changes_res = try monotonic_counter_changes(e.db, access, orphan.branch, mut seen_hw, orphan.ends)
+        e.db.suspend(mut access)
+        let changes = match move changes_res {
+            .Ok(c) => move c,
+            .Err(berr) => {
+                if orphan.account is .Some(slot) && (orphan.cost.rows != 0 || orphan.cost.write_bytes != 0) {
+                    refund(mut e.accounts[slot].usage, orphan.cost)
+                }
+                for rem in idx + 1..cut { insert_orphaned_shared(mut e, all[rem].clone()) }
+                fail berr
+            },
+        }
+        if changes.is_empty() {
+            if orphan.account is .Some(slot) && (orphan.cost.rows != 0 || orphan.cost.write_bytes != 0) {
+                refund(mut e.accounts[slot].usage, orphan.cost)
+            }
+            continue
+        }
+        let write = counter_batch_write(e, orphan.account, orphan.cost, orphan.branch, changes)
+        let fits = try { e.db.can_write_batch(at_now, [write])? } catch {
+            err => {
+                if orphan.account is .Some(slot) && (orphan.cost.rows != 0 || orphan.cost.write_bytes != 0) {
+                    refund(mut e.accounts[slot].usage, orphan.cost)
+                }
+                for rem in idx + 1..cut { insert_orphaned_shared(mut e, all[rem].clone()) }
+                fail err
+            },
+        }
+        if !fits {
+            if orphan.account is .Some(slot) && (orphan.cost.rows != 0 || orphan.cost.write_bytes != 0) {
+                refund(mut e.accounts[slot].usage, orphan.cost)
+            }
+            for rem in idx + 1..cut { insert_orphaned_shared(mut e, all[rem].clone()) }
+            fail branches.Error.Capacity
+        }
+        try {
+            let _ = publish_charged(mut e, orphan.account, orphan.cost, orphan.branch, move changes, at_now)?
+        } catch {
+            err => {
+                for rem in idx + 1..cut { insert_orphaned_shared(mut e, all[rem].clone()) }
+                fail err
+            },
+        }
+    }
+}
+
 priv fn changes_of_ends(ends: Map<Vec<u8>, u64>) -> Vec<types.Change> fails { Error } {
     let changes: Vec<types.Change> = Vec.with_capacity(ends.len())
     for key in ends.keys_view() {
@@ -236,6 +331,9 @@ pub fn Engine.flush_tx_counters(mut e: Engine, id: u64, now: u64 = 0)
         drain_deferred_commits(mut e, now)?
     }
     if e.pending.owner == id { flush_counters(mut e)? }
+    let pre_i = index(e, id)?
+    let max_seq = if e.active[pre_i].pending_shared is .Some(sc) { sc.seq } else { std.u64.MAX }
+    flush_orphans_before(mut e, max_seq, now)?
     let i = index(e, id)?
     let .Some(preview) = e.active[i].pending_shared else { return }
     let account = e.active[i].account
@@ -244,21 +342,21 @@ pub fn Engine.flush_tx_counters(mut e: Engine, id: u64, now: u64 = 0)
     let seen_hw: Map<(u64, Vec<u8>), u64> = Map.new()
     let changes = monotonic_counter_changes(e.db, e.active[i].access, branch, mut seen_hw, preview.ends)?
     if changes.is_empty() {
-        let .Some(sc) = std.mem.replace(mut e.active[i].pending_shared, .None) else { return }
-        if account is .Some(slot) && (sc.cost.rows != 0 || sc.cost.write_bytes != 0) {
-            refund(mut e.accounts[slot].usage, sc.cost)
-        }
+        clear_pending_shared(mut e, i)
         return
     }
     let write = counter_batch_write(e, account, preview.cost, branch, changes)
-    if !e.db.can_write_batch(at_now, [write])? { fail branches.Error.Capacity }
+    if !e.db.can_write_batch(at_now, [write])? {
+        clear_pending_shared(mut e, i)
+        fail branches.Error.Capacity
+    }
     let slot = index(e, id)?
     let .Some(sc) = std.mem.replace(mut e.active[slot].pending_shared, .None) else { return }
     let version = publish_charged(mut e, account, sc.cost, branch, move changes, at_now)?
     if sc.exempt { let _ = e.active[slot].own_allocations.insert(version) }
 }
 
-priv fn ordered_pending_shared_ids(e: Engine, skip_queued: bool, except_id: u64 = 0) -> Vec<u64> {
+priv fn ordered_pending_shared_ids(e: Engine, skip_queued: bool, except_id: u64 = 0) -> Vec<(u64, u64)> {
     let pairs: Vec<(u64, u64)> = []
     for tx in e.active {
         if tx.id == except_id { continue }
@@ -273,22 +371,28 @@ priv fn ordered_pending_shared_ids(e: Engine, skip_queued: bool, except_id: u64 
         }
         pairs[k] = pair
     }
-    let ids: Vec<u64> = Vec.with_capacity(pairs.len())
-    for (_, id) in pairs { ids.push(id) }
-    move ids
+    move pairs
 }
 
 priv fn flush_unenqueued_shared(mut e: Engine, except_id: u64, now: u64)
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
-    let ids = ordered_pending_shared_ids(e, true, except_id)
-    for oid in ids { e.flush_tx_counters(oid, now)? }
+    let pairs = ordered_pending_shared_ids(e, true, except_id)
+    for (seq, oid) in pairs {
+        if e.deferred_commits.is_empty() { flush_orphans_before(mut e, seq, now)? }
+        e.flush_tx_counters(oid, now)?
+    }
+    if e.deferred_commits.is_empty() { flush_orphans_before(mut e, std.u64.MAX, now)? }
 }
 
 priv fn flush_staged_shared(mut e: Engine, now: u64 = 0)
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     drain_deferred_commits(mut e, now)?
-    let ids = ordered_pending_shared_ids(e, false)
-    for id in ids { e.flush_tx_counters(id, now)? }
+    let pairs = ordered_pending_shared_ids(e, false)
+    for (seq, id) in pairs {
+        flush_orphans_before(mut e, seq, now)?
+        e.flush_tx_counters(id, now)?
+    }
+    flush_orphans_before(mut e, std.u64.MAX, now)?
 }
 
 priv fn flush_all_counters(mut e: Engine)
@@ -322,7 +426,12 @@ pub fn Engine.batch_allocations<T>(mut e: Engine, run: |mut Engine| -> T fails E
 // No client can observe a reply or enter the engine before this returns.
 priv fn flush_counters(mut e: Engine) needs { std.sys.Fs, commit.Events }
     fails { Error, branches.Error, commit.Error, std.sys.IoError } {
-    if e.pending.owner == 0 { return }
+    if e.pending.owner == 0 {
+        if !e.batching && !e.flushing_batch && e.deferred_commits.is_empty() && !e.orphaned_shared.is_empty() {
+            flush_orphans_before(mut e, std.u64.MAX)?
+        }
+        return
+    }
     let batch = std.mem.replace(mut e.pending, .{})
     let id = batch.owner
     let i = index(e, id)?
@@ -360,6 +469,11 @@ priv fn flush_counters(mut e: Engine) needs { std.sys.Fs, commit.Events }
                 let other_changes = changes_of_ends(sc.ends)?
                 tentative.push(counter_batch_write(e, other.account, sc.cost, other.branch, other_changes))
             }
+        }
+        for orphan in e.orphaned_shared {
+            if orphan.now > check_now { check_now = orphan.now }
+            let orphan_changes = changes_of_ends(orphan.ends)?
+            tentative.push(counter_batch_write(e, orphan.account, orphan.cost, orphan.branch, orphan_changes))
         }
         tentative.push(own_write.clone())
         let fits = try { e.db.can_write_batch(check_now, tentative)? } catch {
