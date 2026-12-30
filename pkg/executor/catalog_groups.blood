@@ -153,21 +153,66 @@ priv fn contains_aggregate(expr: Scalar) -> bool {
     false
 }
 
+// A system attribute belongs to a range but has no stored column slot.
+// Reuse ordinary alias resolution on each heap's range marker. Keep the
+// marker as an argument so an attribute cannot equal the first user column.
+priv fn grouped_system_target(columns: [CatalogColumn], node: std.json.Value) -> Scalar fails { NotFound, Diagnostic } {
+    let names = node.get("fields")?
+    if names.len() == 0 { fail NotFound {} }
+    let name = attribute(names.at(names.len()-1)?.get("String")?, "sval")?
+    let (oid, number) = match name {
+        "tableoid" => (26u64, -6i16), "cmax" => (29u64, -5i16), "xmax" => (28u64, -4i16),
+        "cmin" => (29u64, -3i16), "xmin" => (28u64, -2i16), "ctid" => (27u64, -1i16),
+        _ => fail NotFound {},
+    }
+    let ranges = columns.to_vec()
+    for col in mut ranges {
+        if col.heap_oid == 0 || !col.missing.contains(name) { continue }
+        col.missing = []
+        col.field.name = name.clone()
+    }
+    let marker = catalog_column(ranges, node)?
+    let .Input(slot) = marker.op else { fail NotFound {} }
+    let heap = columns[slot].heap_oid
+    if heap == 0 { fail NotFound {} }
+    .{ field: .{ name, oid, number, table_oid: heap }, position: marker.position,
+        op: .Call("system_attribute"), args: [move marker] }
+}
+
+// Only unmodified key columns common to all grouping sets can prove a
+// dependency. Repeated occurrences of one key part count just once.
+priv fn grouped_primary(columns: [CatalogColumn], sets: [Vec<Scalar>], col: CatalogColumn) -> bool {
+    if col.key_width == 0 || col.level != 0 { return false }
+    for active in sets {
+        let parts: Set<u64> = Set.new()
+        for term in active {
+            if term.op is .Input(slot) {
+                let key = columns[slot]
+                if key.key_range == col.key_range && key.key_part != 0 { parts.insert(key.key_part) }
+            }
+        }
+        if parts.len() != col.key_width { return false }
+    }
+    true
+}
+
 // Check input references before scanning, including empty groups. A
 // constant, or an expression built from grouped inputs, is legal too.
-priv fn validate_group(columns: [CatalogColumn], keys: [Scalar], expr: Scalar) fails { NotFound, Diagnostic } {
+priv fn validate_group(columns: [CatalogColumn], keys: [Scalar], sets: [Vec<Scalar>], expr: Scalar) fails { NotFound, Diagnostic } {
     if expr.op is .Aggregate(_, _) { return }
     for key in keys { if catalog_same(key, expr) { return } }
-    if expr.op is .Input(slot) {
+    let reference = if expr.op is .Call(call) && call == "system_attribute" { expr.args[0] } else { expr }
+    if reference.op is .Input(slot) {
         let col = columns[slot]
-        let name = if col.alias.is_empty() { col.field.name.clone() } else { "${col.alias}.${col.field.name}" }
+        if grouped_primary(columns, sets, col) { return }
+        let name = if col.alias.is_empty() { reference.field.name.clone() } else { "${col.alias}.${reference.field.name}" }
         fail Diagnostic { code: "42803", position: expr.position,
             message: "column \"$name\" must appear in the GROUP BY clause or be used in an aggregate function" }
     }
     // A subquery owns a different input layout. Resolving its aggregate
     // arguments here would treat its outer slots as local group columns.
     if expr.op is .Subquery(_, _) || expr.op is .Exists(_) { fail NotFound {} }
-    for arg in expr.args { validate_group(columns, keys, arg)? }
+    for arg in expr.args { validate_group(columns, keys, sets, arg)? }
 }
 
 // GROUP BY prefers a local column over an output alias. An integer
@@ -198,7 +243,7 @@ priv fn check_group_key(key: Scalar) fails { Diagnostic } {
 }
 
 priv fn catalog_groups_with(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar,
-    terms: std.json.Value, having: Option<Scalar>, targets: [CatalogColumn], mut output: CatalogRows) fails { NotFound, Diagnostic } {
+    terms: std.json.Value, having: Option<Scalar>, targets: [CatalogColumn], mut output: CatalogRows, bind_only: bool = false) fails { NotFound, Diagnostic } {
     let prior_settings = effects.settings.len()
     if terms.len() == 0 && !having.is_some() && values.len == 1 && count_all(values[0]) {
         let count = 0u64
@@ -248,15 +293,34 @@ priv fn catalog_groups_with(mut effects: ScalarEffects, data: CatalogData, input
         }
     }
     for key in keys { require_default_equality(key.field.oid, key.position)? }
-    for expr in values { validate_group(input.columns, keys, expr)? }
-    if having is .Some(condition) { validate_group(input.columns, keys, condition)? }
     if sets.is_empty() { sets.push(keys.clone()) }
-    for active in sets { emit_groups(mut effects, data, input, values, filters, keys, active, having, prior_settings, mut output)? }
+    for expr in values { validate_group(input.columns, keys, sets, expr)? }
+    if having is .Some(condition) { validate_group(input.columns, keys, sets, condition)? }
+    let windows = for expr in values { if expr.op is .Window(_) { break true } } else { false }
+    let grouped = CatalogRows {}
+    if windows {
+        if sets.len() != 1 { fail NotFound {} }
+        grouped.columns = input.columns.clone()
+    }
+    if !bind_only {
+        for active in sets {
+            emit_groups(mut effects, data, input, values, filters, keys, active, having, prior_settings, mut output, windows, mut grouped)?
+        }
+    }
+    for i in 0..values.len {
+        if values[i].op is .Window(over) {
+            let expr = values[i]
+            let name = expr.args[0].field.name
+            if name != "row_number" && name != "rank" && name != "dense_rank" { fail NotFound {} }
+            window_column(data, grouped, expr, over, mut output, .Some(i), keys, sets)?
+        }
+    }
     effects.settings.truncate(prior_settings)
 }
 
 priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar, keys: [Scalar],
-    active: [Scalar], having: Option<Scalar>, prior_settings: u64, mut output: CatalogRows) fails { NotFound, Diagnostic } {
+    active: [Scalar], having: Option<Scalar>, prior_settings: u64, mut output: CatalogRows,
+    windows: bool, mut grouped: CatalogRows) fails { NotFound, Diagnostic } {
     let slots: Map<Vec<u8>, u64> = Map.new()
     let groups: Vec<Vec<u64>> = []
     let group_cells: Vec<Vec<Option<str>>> = []
@@ -305,8 +369,14 @@ priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: Catalo
                 continue
             }
         }
+        // The window input has one representative per surviving group.
+        // ORDER BY inside OVER binds against this original column layout.
+        if windows {
+            grouped.rows.push(if group.is_empty() { [] } else { input.rows[group[0]].clone() })
+        }
         let row: Vec<Option<str>> = []
         for expr in values {
+            if expr.op is .Window(_) { row.push(.None); continue }
             let bound = group_expression_with(mut effects, data, input, group, keys, active, cells, expr)?
             row.push(eval_target(mut effects, data, [], [], bound)?)
         }
@@ -361,7 +431,21 @@ priv fn group_expression_with(mut effects: ScalarEffects, data: CatalogData, inp
     if expr.op is .Aggregate(_, _) {
         return scalar("", expr.field.oid, aggregate_group_with(mut effects, data, input, members, expr)?)
     }
-    if expr.op is .Input(_) { fail Diagnostic { code: "42803", position: expr.position } }
+    if expr.op is .Call(call) && call == "system_attribute" && expr.args[0].op is .Input(slot) {
+        // A null-extended row has no system attributes. Physical tuple
+        // identifiers still require storage support when a row is read.
+        if members.is_empty() { fail NotFound {} }
+        for i in 0..input.columns.len() {
+            let key = input.columns[i]
+            if key.key_range != input.columns[slot].key_range || key.key_part == 0 { continue }
+            if input.rows[members[0]][i].is_none() { return scalar("", expr.field.oid) }
+            if expr.field.oid != 26 { fail NotFound {} }
+            return scalar("", 26, .Some("${expr.field.table_oid}"))
+        }
+        fail NotFound {}
+    }
+    // After validation every remaining input is functionally dependent.
+    if expr.op is .Input(_) { return scalar("", expr.field.oid, aggregate_group_with(mut effects, data, input, members, expr)?) }
     let bound = expr.clone()
     for i in 0..expr.args.len() {
         bound.args[i] = group_expression_with(mut effects, data, input, members, keys, active, active_cells, expr.args[i])?

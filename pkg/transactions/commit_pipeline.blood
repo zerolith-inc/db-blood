@@ -215,11 +215,13 @@ priv fn finalize_batch_tx(mut e: Engine, i: u64, changes: [types.Change], commit
     let account = e.active[i].account
     let cost = e.active[i].cost
     let witness = serial_witness(mut e, i, changes)
+    let committed_async = detach_committed_async(mut e, i)
     if (try remove_transaction(mut e, i)) is .Err(berr) {
         if account is .Some(slot) { refund(mut e.accounts[slot].usage, cost) }
         if move shared is .Some(sc) { refund_shared_counter(mut e, sc) }
         return .Err(.Branch(berr))
     }
+    if move committed_async is .Some((b, db_name, conn, acts)) { e.publish_async(b, db_name, conn, acts) }
     settle_shared_counter(mut e, counter_idx, move shared)
     if commit_version is .Some(v) {
         if account is .Some(slot) && (cost.rows != 0 || cost.write_bytes != 0) {
@@ -295,7 +297,7 @@ priv fn prepare_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingBatchTx>
         let changes = e.active[i].edits.entries.clone()
         for item in move range_changes { changes.push(move item) }
         let coalesced_ranges = changes.is_empty() && (has_durable_ranges(e.active[i]) || entry.shared.is_some())
-        if changes.is_empty() && !coalesced_ranges {
+        if changes.is_empty() && !coalesced_ranges && e.active[i].actions.is_empty() {
             outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             continue
         }
@@ -335,7 +337,15 @@ priv fn prepare_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingBatchTx>
         for entry in move active_entries {
             if move entry.shared is .Some(sc) { refund_shared_counter(mut e, sc) }
             if entry.id != 0 {
-                outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
+                let committed_async: Option<(u64, str, u64, Vec<AsyncAction>)> = if (try index(e, entry.id)) is .Ok(i) {
+                    detach_committed_async(mut e, i)
+                } else { .None }
+                if abort_batch_tx(mut e, entry.id)? is .Some(err) {
+                    outcomes[entry.pos] = .Err(err)
+                } else {
+                    if move committed_async is .Some((b, db_name, conn, acts)) { e.publish_async(b, db_name, conn, acts) }
+                    outcomes[entry.pos] = .Ok(.ReadOnly)
+                }
             }
         }
         return ([], [])
@@ -470,7 +480,7 @@ pub fn Engine.can_overlap_read(e: Engine, branch: u64, now: u64, login: Option<u
 
 pub fn Engine.read_only_transaction(e: Engine, id: u64) -> bool {
     let .Ok(i) = try index(e, id) else { return false }
-    e.active[i].tracking.is_none() && !e.active[i].failed && (try e.has_writes(id)) == .Ok(false)
+    e.active[i].tracking.is_none() && e.active[i].actions.is_empty() && !e.active[i].failed && (try e.has_writes(id)) == .Ok(false)
 }
 
 // Only split an uninterrupted local chunk. Existing barriers (counter flush,
@@ -616,7 +626,7 @@ priv fn commit_batch_entries(mut e: Engine, now: u64, mut entries: Vec<CommitBat
             outcomes[pos] = .Err(.Tx(.Invalid))
             continue
         }
-        if !has_w && shared.is_none() {
+        if !has_w && shared.is_none() && e.active[i].actions.is_empty() {
             outcomes[pos] = if abort_batch_tx(mut e, id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             continue
         }

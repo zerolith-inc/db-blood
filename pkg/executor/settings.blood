@@ -1,9 +1,22 @@
 namespace executor
 
+// Keep the reply snapshot on the same savepoint stack as its overrides.
+// A transaction end drops it together with SET LOCAL values.
+priv struct ReplySettings {
+    application_name: Option<str>, interval_style: str, date_style: str, time_zone: str,
+}
+
+priv fn cache_reply_settings(mut s: Session) {
+    if s.settings.reply.is_some() { return }
+    s.settings.reply = .Some(.{ application_name: s.application_name(), interval_style: s.interval_style(),
+        date_style: date_style(s), time_zone: session_zone(s) })
+}
+
 // The active transaction overlays committed session values. SET LOCAL
 // overrides SET until the next SET for that parameter or transaction end.
 // An explicit DEFAULT masks a committed override, including application_name.
 priv struct Settings {
+    reply: Option<ReplySettings> = .None,
     refs: References = .{},
     session: Map<str, Option<str>> = Map.new(),
     local: Map<str, Option<str>> = Map.new(),
@@ -18,13 +31,23 @@ priv fn setting(s: Session, name: str) -> Option<str> {
 
 pub fn Session.initialize_settings(mut s: Session, move defaults: Map<str,str>) {
     s.startup_settings = move defaults
+    s.settings.reply = .None
 }
 
-priv fn date_style(s: Session) -> str { setting(s, "datestyle") ?? "ISO, MDY" }
+priv fn date_style(s: Session) -> str {
+    if s.settings.reply is .Some(r) { return r.date_style.clone() }
+    setting(s, "datestyle") ?? "ISO, MDY"
+}
 
-pub fn Session.application_name(s: Session) -> Option<str> { setting(s, "application_name") }
+pub fn Session.application_name(s: Session) -> Option<str> {
+    if s.settings.reply is .Some(r) { return r.application_name.clone() }
+    setting(s, "application_name")
+}
 
-pub fn Session.interval_style(s: Session) -> str { setting(s, "intervalstyle") ?? "postgres" }
+pub fn Session.interval_style(s: Session) -> str {
+    if s.settings.reply is .Some(r) { return r.interval_style.clone() }
+    setting(s, "intervalstyle") ?? "postgres"
+}
 
 priv fn message_level(s: Session) -> str { setting(s, "client_min_messages") ?? "notice" }
 
@@ -37,6 +60,8 @@ priv fn show_setting(s: Session, name: str) -> (str, str) fails { Diagnostic } {
         "server_version_num" => (name.clone(), "180007"),
         "server_version" => (name.clone(), "18.7"),
         "client_encoding" | "server_encoding" => (name.clone(), "UTF8"),
+        "extra_float_digits" => (name.clone(), setting(s, name) ?? "1"),
+        "enable_seqscan" | "enable_indexscan" | "enable_bitmapscan" => (name.clone(), setting(s, name) ?? "on"),
         "integer_datetimes" => (name.clone(), "on"),
         "transaction_isolation" => (name.clone(), s.isolation.clone()),
         "default_transaction_isolation" => (name.clone(), default_level(s)),
@@ -108,12 +133,12 @@ priv fn normalize_setting(name: str, value: str, current: str) -> str fails { Di
             _ => fail invalid_setting("IntervalStyle", value,
                 "Available values: postgres, postgres_verbose, sql_standard, iso_8601.", true),
         },
-        "standard_conforming_strings" => {
+        "enable_seqscan" | "enable_indexscan" | "enable_bitmapscan" | "standard_conforming_strings" => {
             let .Ok(flag) = try catalog_bool(word, 0) else { fail Diagnostic {
                 code: "22023", message: "parameter \"$name\" requires a Boolean value",
             } }
-            if flag != "t" { fail Diagnostic { code: "0A000" } }
-            "on"
+            if flag != "t" && name == "standard_conforming_strings" { fail Diagnostic { code: "0A000" } }
+            if flag == "t" { "on" } else { "off" }
         },
         "timezone" if word == "utc" => "UTC",
         "timezone" if word == "gmt" => "GMT",
@@ -128,7 +153,6 @@ priv fn normalize_setting(name: str, value: str, current: str) -> str fails { Di
             if n < -15 || n > 3 { fail Diagnostic {
                 code: "22023", message: "$n is outside the valid range for parameter \"$name\" (-15 .. 3)",
             } }
-            if n < 1 { fail Diagnostic { code: "0A000" } }
             "$n"
         },
         _ => fail Diagnostic { code: "0A000" },
@@ -139,6 +163,7 @@ priv fn normalize_setting(name: str, value: str, current: str) -> str fails { Di
 pub fn startup_setting(name: str, value: str, current: str) -> str fails { Diagnostic } {
     match name {
         "application_name" | "datestyle" | "timezone" | "intervalstyle" | "client_encoding" |
+        "enable_seqscan" | "enable_indexscan" | "enable_bitmapscan" |
         "extra_float_digits" | "client_min_messages" | "standard_conforming_strings" | "search_path" |
         "lock_timeout" | "statement_timeout" | "default_transaction_isolation" => normalize_setting(name, value, current)?,
         _ => fail Diagnostic { code: "0A000" },
@@ -162,9 +187,10 @@ priv fn assign_setting(mut s: Session, name: str, value: Option<str>, local: boo
 // A scalar can run many times in one statement. Carry its writes with
 // the successful result, in evaluation order, until the session owns it.
 @derive(Eq, Show)
-pub struct SettingChange { name: str, value: Option<str>, local: bool }
+pub struct SettingChange { notify: bool = false, name: str, value: Option<str>, local: bool }
 
 priv fn write_setting(mut s: Session, name: str, value: Option<str>, local: bool) {
+    s.settings.reply = .None
     if local { s.settings.local.insert(name.clone(), value.clone()) }
     else {
         s.settings.session.insert(name.clone(), value.clone())
@@ -178,7 +204,8 @@ priv fn config_default(data: CatalogData, name: str) -> str fails { Diagnostic }
         "application_name" => "", "timezone" => "UTC", "datestyle" => "ISO, MDY",
         "intervalstyle" => "postgres", "client_min_messages" => "notice",
         "search_path" => "\"$$user\", public", "default_transaction_isolation" => "read committed",
-        "standard_conforming_strings" => "on",
+        "extra_float_digits" => "1",
+        "enable_seqscan" | "enable_indexscan" | "enable_bitmapscan" | "standard_conforming_strings" => "on",
         "lock_timeout" | "statement_timeout" => "0",
         _ => fail Diagnostic { code: "42704" },
     }
@@ -188,7 +215,7 @@ priv fn config_read(data: CatalogData, changes: [SettingChange], name: str) -> O
     let i = changes.len()
     while i > 0 {
         i -= 1
-        if changes[i].name == name { return .Some(changes[i].value.clone() ?? config_default(data, name)?) }
+        if !changes[i].notify && changes[i].name == name { return .Some(changes[i].value.clone() ?? config_default(data, name)?) }
     }
     data.configuration.get_cloned(name)
 }

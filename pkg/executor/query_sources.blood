@@ -71,25 +71,40 @@ priv fn read_sources(mut e: transactions.Engine, s: Session, query: std.json.Val
 
 priv struct OpenHeap { table: catalog.Table, access: RowAccess }
 
-priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mut cache: SchemaCache)
+priv fn populate_primary_dependency(table: catalog.Table, range_position: i32, mut columns: [CatalogColumn]) {
+    if !table.primary_deferrable && (for field in table.columns { if field.primary { break true } } else { false }) {
+        for i in 0..columns.len {
+            columns[i].key_range = range_position
+            columns[i].key_width = 1 + table.primary_tail.len()
+            if table.columns[i].primary || table.primary_tail.contains(i) { columns[i].key_part = i + 1 }
+        }
+    }
+}
+
+priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mut cache: SchemaCache, grouped: bool)
     -> (OpenHeap,CatalogRows) fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let name = source.name
     if source.temporary { e.use_temporary(s.tx,true)? }
     let table = cached_schema(mut e, s.tx, name, catalog.table_key(name)?, source.position, mut cache)?
     let access = row_access(mut e, s, table, "select", false, source.unqualified, source.position)?
     let oid = if s.origins { object_id(mut e, s.tx, name)? } else { 0u32 }
+    let heap_oid = if grouped && !table.columns.is_empty() && table.view.is_empty() {
+        if oid != 0 { oid } else { object_id(mut e, s.tx, name)? }
+    } else { 0u32 }
     if source.temporary { e.use_temporary(s.tx,false)? }
-    let output = heap_descriptor(table, oid)
+    let output = heap_descriptor(table, oid, source.position)
+    if heap_oid != 0 && !output.columns.is_empty() { output.columns[0].heap_oid = heap_oid }
     (.{ table, access },move output)
 }
 
-priv fn heap_descriptor(table: catalog.Table, oid: u32) -> CatalogRows {
+priv fn heap_descriptor(table: catalog.Table, oid: u32, position: i32 = 0) -> CatalogRows {
     let output = CatalogRows {}
     for i in 0..table.columns.len() {
         let field = table.columns[i]
         output.columns.push(.{ collation: field.collation.clone(), field: .{ name: field.name.clone(), oid: field_oid(field),
             modifier: field_modifier(field), table_oid: oid, number: if oid == 0 { 0 } else { attribute_number(table,i).to_i16() } } })
     }
+    populate_primary_dependency(table, position, mut output.columns)
     if !output.columns.is_empty() {
         // Bind names even for unsupported physical values. A reference
         // shared by two independent ranges is ambiguous before evaluation.
@@ -161,7 +176,8 @@ priv fn heap_projection(query: std.json.Value, table: catalog.Table, access: Row
 }
 
 priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, opened: OpenHeap,
-    data: CatalogData, query: std.json.Value, mut cache: SchemaCache, move output: CatalogRows, forced_heap: bool, move partner: Option<BoundTerm>)
+    data: CatalogData, query: std.json.Value, mut cache: SchemaCache, move output: CatalogRows, forced_heap: bool = false,
+    bitmap_only: Option<bool> = .None, move partner: Option<BoundTerm> = .None)
     -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if source.temporary { e.use_temporary(s.tx,true)? }
     let table = opened.table
@@ -171,7 +187,9 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, op
         return output
     }
     let zone = data.time_zone
-    let plan: Option<OrderedProbe> = if forced_heap || opened.access.enabled { .None }
+    let use_bitmap = bitmap_only ?? (!direct_index_enabled(s) && bitmap_scan_enabled(s))
+    let has_partner = partner.is_some()
+    let plan: Option<OrderedProbe> = if forced_heap || use_bitmap || has_partner || opened.access.enabled { .None }
         else { ordered_probe(mut e, s.tx, query, table, output.columns, mut cache, data)? }
     let needed = heap_projection(query, table, opened.access) ?? []
     let projection: Option<[bool]> = if needed.is_empty() { .None } else { .Some(needed) }
@@ -180,9 +198,15 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, op
     } else {
         let terms = if forced_heap { [] } else { query_terms(data, query, table, source.position, output.columns) ?? [] }
         if partner is .Some(term) { terms.push(move term) }
+        let rls_page: Option<OrderedProbe> = if forced_heap || use_bitmap || has_partner || !opened.access.enabled || terms.is_empty() { .None }
+            else { ordered_probe(mut e, s.tx, query, table, output.columns, mut cache, data)? }
         let candidates = scan_candidates(mut e, s.tx, table, terms, mut cache)?
+        let (stop, reverse) = if !use_bitmap && candidates.is_some() && opened.access.enabled &&
+            rls_page is .Some(page) && !page.endpoint {
+            (page.limit, page.reverse)
+        } else { (100001u64, false) }
         read_records(mut e, s.tx, table, .All, .Heap, opened.access, "select",
-            move candidates, 100001, false, forced_heap, projection)?
+            move candidates, stop, reverse, forced_heap, projection, use_bitmap)?
     }
     if rows.len() > 100000 {
         if source.temporary { e.use_temporary(s.tx,false)? }

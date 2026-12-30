@@ -17,7 +17,7 @@ priv fn add_select_terms(scan: RowFilter, mut terms: Vec<BoundTerm>) {
 
 priv fn equality_term(terms: [BoundTerm], slot: u64) -> Option<u64> {
     for i in 0..terms.len() {
-        if terms[i].slot == slot && terms[i].op == "=" { return .Some(i) }
+        if terms[i].slot == slot && terms[i].op == "=" && terms[i].rhs_oid == 0 { return .Some(i) }
     }
     .None
 }
@@ -59,35 +59,38 @@ priv fn primary_prefix_rank(primary: [u64], terms: [BoundTerm], sort: SortKey) -
     let next = primary[std.num.min(leading, primary.len() - 1)]
     let matches_order = sort is .Column(pos) && (pos == primary[0] || (leading > 0 && pos == next))
     if leading > 0 { return if matches_order { 5u64 } else { 3u64 } }
-    if (for term in terms { if term.slot == primary[0] && term.op != "=" { break true } } else { false }) {
+    if (for term in terms { if term.slot == primary[0] && term.op != "=" && term.rhs_oid == 0 { break true } } else { false }) {
         return if matches_order { 4u64 } else { 2u64 }
     }
     if sort is .Column(pos) && pos == primary[0] { 1u64 } else { 0u64 }
 }
 
 priv fn select_path(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm],
-    sort: SortKey, mut cache: SchemaCache) -> Path fails { transactions.Error, branches.Error, catalog.Error } {
-    if !table.view.is_empty() || (terms.is_empty() && !(sort is .Column(_))) { return .Heap }
-    let primary = catalog.primary_columns(table)?
+    sort: SortKey, mut cache: SchemaCache, allow_index: bool = true, allow_order_index: bool = true) -> Path
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    if !allow_index { return .Heap }
+    let effective_sort = if allow_order_index { sort } else { SortKey.Constant }
+    if !table.view.is_empty() || (terms.is_empty() && !(effective_sort is .Column(_))) { return .Heap }
+    let primary = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
     if point_lookup_ready(primary, terms) { return .Heap }
     let selected = Path.Heap
-    let best = primary_prefix_rank(primary, terms, sort)
+    let best = primary_prefix_rank(primary, terms, effective_sort)
     let can_improve = if best >= 4 {
-        for term in terms { if term.op == "=" && !primary.contains(term.slot) { break true } } else { false }
+        for term in terms { if term.op == "=" && term.rhs_oid == 0 && !primary.contains(term.slot) { break true } } else { false }
     } else if best == 3 {
-        (for term in terms { if !primary.contains(term.slot) { break true } } else { false }) ||
-            (sort is .Column(pos) && !primary.contains(pos))
+        (for term in terms { if term.rhs_oid == 0 && !primary.contains(term.slot) { break true } } else { false }) ||
+            (effective_sort is .Column(pos) && !primary.contains(pos))
     } else { true }
     if !can_improve { return .Heap }
     for idx in read_indexes(mut e, tx, table, mut cache)? {
-        if idx.lower || !idx.predicate.is_empty() { continue }
+        if idx.gist || idx.lower || !idx.predicate.is_empty() { continue }
         let equality = equality_term(terms, idx.column).is_some()
         if equality && point_lookup_ready(unique_slots(idx), terms) { return .Index(idx.name.clone()) }
         let ordered = !idx.hash && idx.pattern.is_empty()
-        let matches_order = ordered && sort is .Column(pos) && pos == idx.column
+        let matches_order = ordered && effective_sort is .Column(pos) && pos == idx.column
         let rank = if equality { if matches_order { 5u64 } else { 3u64 } }
             else if !ordered { 0u64 }
-            else if (for term in terms { if term.slot == idx.column { break true } } else { false }) {
+            else if (for term in terms { if term.slot == idx.column && term.rhs_oid == 0 { break true } } else { false }) {
                 if matches_order { 4u64 } else { 2u64 }
             }
             else if matches_order { 1u64 }
@@ -125,7 +128,7 @@ priv fn primary_prefix_span(table: catalog.Table, slots: [u64], terms: [BoundTer
     }
     if leading.len() == slots.len() { return .None }
     let next = slots[leading.len()]
-    if leading.is_empty() && !(for term in terms { if term.slot == next && term.op != "=" { break true } } else { false }) {
+    if leading.is_empty() && !(for term in terms { if term.slot == next && term.op != "=" && term.rhs_oid == 0 { break true } } else { false }) {
         return .None
     }
     let kinds: Vec<keys.Kind> = []
@@ -144,7 +147,7 @@ priv fn primary_prefix_span(table: catalog.Table, slots: [u64], terms: [BoundTer
     key.push_bytes(prefix)
     let span = keys.prefix_group(key.clone())
     for term in terms {
-        if term.slot != next || term.op == "=" { continue }
+        if term.slot != next || term.op == "=" || term.rhs_oid != 0 { continue }
         if term.values.is_empty() {
             return .Some((leading.len(), .{ lower: [1], upper: .Some([0]) }))
         }
@@ -194,37 +197,38 @@ priv fn primary_input(table: catalog.Table, slots: [u64], terms: [BoundTerm], so
 }
 
 priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm],
-    path: Path, sort: SortKey, descending: bool, forced_heap: bool, stop: u64 = std.u64.MAX) -> SelectInput
+    path: Path, sort: SortKey, descending: bool, forced_heap: bool, stop: u64 = std.u64.MAX, bitmap_only: bool = false) -> SelectInput
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if forced_heap { return .{ spans: [catalog.heap_group(table.name)?] } }
+    let effective_sort = if bitmap_only { SortKey.Constant } else { sort }
     if path is .Heap {
-        let slots = catalog.primary_columns(table)?
+        let slots = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
         if slots.is_empty() { return .{ spans: [catalog.heap_group(table.name)?] } }
         if point_rows(mut e, tx, table, table.name, slots, terms)? is .Some(points) {
             return .{ points: move points }
         }
-        return primary_input(table, slots, terms, sort)?
+        return primary_input(table, slots, terms, effective_sort)?
     }
     let .Index(name) = path else { fail Diagnostic { code: "0A000" } }
     let key = catalog.definition(table.name, name)?
     let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
     let idx = catalog.read_index(table, key, bytes)?
-    if idx.lower || !idx.predicate.is_empty() { fail Diagnostic { code: "0A000" } }
+    if idx.gist || idx.lower || !idx.predicate.is_empty() { fail Diagnostic { code: "0A000" } }
     let slots = unique_slots(idx)
     if point_rows(mut e, tx, table, name, slots, terms)? is .Some(points) {
         return .{ points: move points }
     }
     let kind = table.columns[idx.column].kind
-    let ordered = sort is .Column(slot) && slot == idx.column
+    let ordered = effective_sort is .Column(slot) && slot == idx.column
     if equality_term(terms, idx.column) is .Some(i) {
         // Probe a short posting list just once. On saturation prefer a path
         // that can stop in SQL order, still rechecking the complete filter.
-        if !idx.unique && !ordered && stop <= 64 && sort is .Column(slot) && terms[i].values.len() == 1 {
+        if !bitmap_only && !idx.unique && !ordered && stop <= 64 && effective_sort is .Column(slot) && terms[i].values.len() == 1 {
             let group = catalog.index_group(table.name, name, kind, terms[i].values[0])?
             let cap = std.num.max(32u64, stop * 4)
             let entries = e.scan_bounded(tx, group.lower, group.upper, cap, false)?
             if entries.len() < cap { return .{ points: .{ kind: .Posting, entries: move entries } } }
-            let primary = catalog.primary_columns(table)?
+            let primary = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
             if !primary.is_empty() {
                 let input = primary_input(table, primary, terms, sort)?
                 if input.ordered { return move input }
@@ -249,7 +253,7 @@ priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     let span = catalog.postings(table.name, name, kind)?
     let bounded = false
     for term in terms {
-        if term.slot != idx.column { continue }
+        if term.slot != idx.column || term.rhs_oid != 0 { continue }
         if !bounded {
             span.upper = .Some(catalog.index_group(table.name, name, kind, .Null)?.lower)
             bounded = true
@@ -268,23 +272,55 @@ priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     .{ kind: .Posting, ordered, spans: [move span] }
 }
 
+priv fn bitmap_heap_candidates(table_name: str, move input: Candidates) -> Candidates fails { catalog.Error } {
+    if input.kind is .Heap { return move input }
+    let ids: Vec<u64> = Vec.with_capacity(input.entries.len())
+    for entry in move input.entries {
+        let key = if input.kind is .Mapping { entry.value.clone() ?? fail catalog.Error.Corrupt } else { entry.key }
+        ids.push(catalog.locator(key)?)
+    }
+    ids.sort()
+    let bitmap_entries: Vec<types.Change> = Vec.with_capacity(ids.len())
+    let prev = 0u64
+    let has_prev = false
+    for id in ids {
+        if has_prev && id == prev { continue }
+        prev = id
+        has_prev = true
+        bitmap_entries.push(.{ key: catalog.heap(table_name, id)?, value: .None })
+    }
+    .{ kind: .Posting, entries: move bitmap_entries }
+}
+
 // Start at OFFSET + LIMIT even for residual filters. If a row was rejected,
 // advance past the last examined key and grow the batch on the same cut.
 priv fn read_select(mut e: transactions.Engine, tx: u64, table: catalog.Table, scan: RowFilter, terms: [BoundTerm],
-    path: Path, sort: SortKey, access: RowAccess, stop: u64, count: bool, descending: bool, forced_heap: bool, mask: Option<[bool]>)
+    path: Path, sort: SortKey, access: RowAccess, stop: u64, count: bool, descending: bool, forced_heap: bool,
+    mask: Option<[bool]>, bitmap_only: bool = false)
     -> (Vec<Record>, u64, bool) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if scan is .Never { return ([], 0, false) }
     if !table.view.is_empty() {
         let (rows, size) = view_rows(mut e, tx, table, scan, access, if sort is .Constant { stop } else { std.u64.MAX }, count)?
         return (move rows, size, false)
     }
-    let input = select_input(mut e, tx, table, terms, path, sort, descending, forced_heap, stop)?
+    let input = select_input(mut e, tx, table, terms, path, sort, descending, forced_heap, stop, bitmap_only)?
     let limit = if input.ordered || sort is .Constant { stop } else { std.u64.MAX }
     let out: Vec<Record> = []
     if input.spans.is_empty() {
         // Even a product made entirely of misses consumed execution time.
         check_time(e.deadline())?
-        let size = decode_candidates(mut e, tx, table, scan, access, "select", move input.points, limit, count, mask, mut out)?
+        let points = if bitmap_only { bitmap_heap_candidates(table.name, move input.points)? } else { move input.points }
+        let size = decode_candidates(mut e, tx, table, scan, access, "select", move points, limit, count, mask, mut out)?
+        return (move out, size, false)
+    }
+    if bitmap_only && !(input.kind is .Heap) {
+        let collected = Candidates { kind: input.kind }
+        for span in move input.spans {
+            if span.upper is .Some(end) && !(span.lower.cmp(end) is .Less) { continue }
+            for entry in move e.scan(tx, span.lower, span.upper)? { collected.entries.push(move entry) }
+        }
+        let sorted_bitmap = bitmap_heap_candidates(table.name, move collected)?
+        let size = decode_candidates(mut e, tx, table, scan, access, "select", move sorted_bitmap, limit, count, mask, mut out)?
         return (move out, size, false)
     }
     if input.ordered && descending { input.spans.reverse() }

@@ -37,19 +37,36 @@ priv fn read_indexes(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
     indexes
 }
 
+priv fn direct_index_enabled(s: Session) -> bool {
+    (try show_setting(s, "enable_indexscan")) == .Ok(("enable_indexscan", "on"))
+}
+
+priv fn bitmap_scan_enabled(s: Session) -> bool {
+    (try show_setting(s, "enable_bitmapscan")) == .Ok(("enable_bitmapscan", "on"))
+}
+
+priv fn index_scans_enabled(s: Session) -> bool {
+    direct_index_enabled(s) || bitmap_scan_enabled(s)
+}
+
+priv fn seq_scan_enabled(s: Session) -> bool {
+    (try show_setting(s, "enable_seqscan")) == .Ok(("enable_seqscan", "on"))
+}
+
 // Choose a single-column lookup or ordered traversal in definition order.
 // A write will open this index later, separately from index maintenance.
-priv fn read_path(mut e: transactions.Engine, tx: u64, schema: catalog.Table, field: str, equality: bool, mut cache: SchemaCache) -> Path
+priv fn read_path(mut e: transactions.Engine, tx: u64, schema: catalog.Table, field: str, equality: bool, mut cache: SchemaCache, allow_index: bool = true) -> Path
     fails { transactions.Error, branches.Error, catalog.Error } {
+    if !allow_index { return .Heap }
     // Primary mappings are part of the table definition. No secondary
     // definition scan is needed for a single-column primary equality.
-    if equality && schema.primary_tail.is_empty() {
+    if equality && !schema.primary_deferrable && schema.primary_tail.is_empty() {
         for col in schema.columns { if col.primary && col.name == field { return .Heap } }
     }
     for idx in read_indexes(mut e, tx, schema, mut cache)? {
         // text_pattern_ops supplies equality, but its ordering operators
         // are distinct even when C collation happens to compare bytewise.
-        if idx.lower || !idx.predicate.is_empty() { continue }
+        if idx.gist || idx.lower || !idx.predicate.is_empty() { continue }
         if (!idx.pattern.is_empty() || idx.hash) && !equality { continue }
         if schema.columns[idx.column].name == field { return .Index(idx.name.clone()) }
     }
@@ -59,12 +76,13 @@ priv fn read_path(mut e: transactions.Engine, tx: u64, schema: catalog.Table, fi
 // Writes maintain all current indexes in relation OID order, including the
 // primary. Resolve a bound search by identity before touching any rows.
 priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
-    stmt: parser.Statement, forced: Option<Path>, binding: Binding, mut cache: SchemaCache) -> Plan
+    stmt: parser.Statement, forced: Option<Path>, binding: Binding, mut cache: SchemaCache, allow_index: bool = true) -> Plan
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
-    let plan = Plan { forced: forced.is_some(), writes: [] }
+    let plan = Plan { forced: forced.is_some() || !allow_index, writes: [] }
     // Simple SELECT chooses its path after resolving every comparison.
     if stmt is .Select { .. } {
         if forced is .Some(path) { plan.path = path.clone() }
+        else if !allow_index { plan.path = .Heap }
         return plan
     }
     if !(stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. }) { return plan }
@@ -96,7 +114,7 @@ priv fn finish_table_indexes(mut e: transactions.Engine, tx: u64, schema: catalo
         if !schema.columns[i].primary { continue }
         let name = primary_constraint(mut e, tx, schema.name, live)?
         let oid = index_oid(mut e, tx, name, live)?
-        indexes.push(.{ oid, index: .{ name, column: i, tail: schema.primary_tail.clone(), include: schema.primary_include.clone() }, primary: true })
+        indexes.push(.{ oid, index: .{ name, column: i, tail: schema.primary_tail.clone(), include: schema.primary_include.clone(), deferrable: schema.primary_deferrable, deferred: schema.primary_deferred }, primary: true })
     }
     indexes.sort_by { a, b => a.oid.cmp(b.oid) }
     indexes
@@ -132,12 +150,13 @@ priv struct PlanHistory { samples: u64 = 0, total: u64 = 0, generic: Option<u64>
 // Estimate one relation in units of cpu_operator_cost. A generic
 // UPDATE pays for narrowing each projected row. A custom plan folds the cast.
 priv fn generic_scan(mut history: PlanHistory, schema: catalog.Table, mut path: Path,
-    size: Option<RelationSize>, predicate: Option<parser.Comparison>, null_value: bool, narrow: bool) -> bool {
+    size: Option<RelationSize>, predicate: Option<parser.Comparison>, null_value: bool, narrow: bool,
+    allow_index: bool = true, seq_enabled: bool = true) -> bool {
     let width = 28u64
     let primary = false
     for col in schema.columns {
         width += match col.kind { .Int4 => 4, .Bigint => 8, _ => 32 }
-        if narrow && schema.primary_tail.is_empty() && col.primary && predicate is .Some(eq) && eq.column == col.name { primary = true }
+        if allow_index && narrow && schema.primary_tail.is_empty() && col.primary && predicate is .Some(eq) && eq.column == col.name { primary = true }
     }
     let pages = 10u64
     let tuples = pages * std.num.max(1u64, 8168 / width)
@@ -146,21 +165,24 @@ priv fn generic_scan(mut history: PlanHistory, schema: catalog.Table, mut path: 
         tuples = measured.tuples
     }
     let sequential = pages * 400
+    let seq_penalty = if seq_enabled { 0u64 } else { 10000000000u64 }
     // Default equality selectivity is 0.005, with at least one result.
     let rows = std.num.max(1u64, (tuples + 100) / 200)
-    let cost = sequential + 5 * tuples
+    let cost = sequential + seq_penalty + 5 * tuples
     if predicate.is_none() {
-        cost = sequential + 4 * tuples
+        cost = sequential + seq_penalty + 4 * tuples
         rows = tuples
     } else if predicate is .Some(eq) && (eq.op is .Equal || eq.op is .AtLeast) && eq.value is .Null {
         cost = 0
         rows = 0
-    } else if primary || path is .Index(_) {
+    } else if allow_index && (primary || path is .Index(_)) {
         // Compare the available index with the heap scan. A unique
         // lookup reads one index and one heap page.
         if primary { rows = 1 }
         let lookup = if primary { 2 * 1600 + 5 } else { sequential + 1600 + 5 * rows }
         if cost <= lookup { path = .Heap } else { cost = lookup }
+    } else {
+        path = .Heap
     }
     // A rejected generic estimate survives revalidation. Recompute it
     // only when the previous estimate would permit a generic plan.
@@ -178,16 +200,19 @@ priv fn generic_scan(mut history: PlanHistory, schema: catalog.Table, mut path: 
 
 // Only live portals need to retain resources against same-session DDL.
 // Historical sessions plan on their fixed cut when execution begins.
-priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
+priv fn bind_plan(mut e: transactions.Engine, s: Session, tx: u64, schema: catalog.Table,
     stmt: parser.Statement, filter: PredicatePlan, mut params: Parameters) -> Binding
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if stmt is .Insert { .. } { return .Insert(schema.columns.len()) }
+    let allow_order_index = direct_index_enabled(s)
+    let allow_index = allow_order_index || bitmap_scan_enabled(s)
+    let allow_seq = seq_scan_enabled(s)
     if stmt is .Select { predicate, conjuncts, excluded, .. } {
         let parameter = (predicate is .Some(first) && parameterized(first)) ||
             (for term in conjuncts { if parameterized(term) { break true } } else { false })
         let empty = excluded || filter.null_folded
         let sort = if empty { SortKey.Constant } else { filter.sort }
-        let path = select_path(mut e, tx, schema, filter.plan_terms, sort, mut params.decoded)?
+        let path = select_path(mut e, tx, schema, filter.plan_terms, sort, mut params.decoded, allow_index, allow_order_index)?
         if parameter {
             let size = relation_size(mut e, tx, schema)?
             let active = if predicate is .Some(first) && !(first.value is .Null) { Option<parser.Comparison>.Some(first.clone()) }
@@ -196,7 +221,7 @@ priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
                         if parameterized(term) || !(term.value is .Null) { break Option<parser.Comparison>.Some(term.clone()) }
                     } else { predicate.clone() }
                 }
-            let generic = generic_scan(mut params.history, schema, mut path, size, active, empty, false)
+            let generic = generic_scan(mut params.history, schema, mut path, size, active, empty, false, allow_index, allow_seq)
             if !generic && empty { return .NoRows }
         } else if empty { return .NoRows }
         return .Scan { table: schema.name.clone(), path }
@@ -220,13 +245,13 @@ priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
             null_value = params.values[n-1] is .Null
         }
         if parameter || (comparable && !(eq.value is .Null) && filter.scan is .Column(_, _, _, _)) {
-            path = read_path(mut e, tx, schema, eq.column, eq.op is .Equal, mut params.decoded)?
+            path = read_path(mut e, tx, schema, eq.column, eq.op is .Equal, mut params.decoded, allow_index)?
         }
     }
     let narrow = !params.update_casts.is_empty()
     if parameter || narrow {
         let size = relation_size(mut e, tx, schema)?
-        let generic = generic_scan(mut params.history, schema, mut path, size, predicate, null_value, narrow)
+        let generic = generic_scan(mut params.history, schema, mut path, size, predicate, null_value, narrow, allow_index, allow_seq)
         if !generic {
             let casts = std.mem.replace(mut params.update_casts, [])
             for (n, kind, position) in casts {

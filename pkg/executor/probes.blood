@@ -5,7 +5,7 @@ namespace executor
 @derive(Copy)
 priv enum EntryKind { Heap, Posting, Mapping }
 priv struct Candidates { kind: EntryKind = .Heap, entries: Vec<types.Change> = [] }
-priv struct BoundTerm { slot: u64, op: str, values: Vec<keys.Value>, folded_null: bool = false }
+priv struct BoundTerm { slot: u64, op: str, values: Vec<keys.Value>, rhs_oid: u64 = 0, folded_null: bool = false }
 
 priv fn point_candidate(mut e: transactions.Engine, tx: u64, key: Vec<u8>)
     -> Candidates fails { catalog.Error, transactions.Error, branches.Error } {
@@ -92,7 +92,7 @@ priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
     }
     if index is .Some(name) {
         for term in terms {
-            if term.slot != slot || term.op != "=" { continue }
+            if term.slot != slot || term.op != "=" || term.rhs_oid != 0 { continue }
             let seen: Set<Vec<u8>> = Set.new()
             for value in term.values {
                 let group = catalog.index_group(table.name, name, kind, value)?
@@ -107,7 +107,7 @@ priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
     let upper = if index is .Some(name) { catalog.index_group(table.name, name, kind, .Null)?.lower }
         else { catalog.primary(table.name, kind, .Null)? }
     for term in terms {
-        if term.slot != slot { continue }
+        if term.slot != slot || term.rhs_oid != 0 { continue }
         if term.values.is_empty() { return result }
         let value = term.values[0]
         let above = term.op == ">" || term.op == ">="
@@ -134,14 +134,66 @@ priv fn has_primary_prefix(primary: [u64], terms: [BoundTerm]) -> bool {
     let leading = 0u64
     for slot in primary {
         let single = for term in terms {
-            if term.slot == slot && term.op == "=" && term.values.len() == 1 { break true }
+            if term.slot == slot && term.op == "=" && term.rhs_oid == 0 && term.values.len() == 1 { break true }
         } else { false }
         if !single { break }
         leading += 1
     }
     if leading == primary.len() { return false }
     let next = primary[leading]
-    leading != 0 || (for term in terms { if term.slot == next && term.op != "=" { break true } } else { false })
+    leading != 0 || (for term in terms { if term.slot == next && term.op != "=" && term.rhs_oid == 0 { break true } } else { false })
+}
+
+priv fn gist_commute(op: str) -> Option<str> {
+    match op {
+        "<<" => .Some(">>"), ">>" => .Some("<<"),
+        "<<|" => .Some("|>>"), "|>>" => .Some("<<|"),
+        "~=" => .Some("~="), "<@" => .Some("@>"), "@>" => .Some("<@"),
+        "=" => .Some("="), "<" => .Some(">"), ">" => .Some("<"),
+        "<=" => .Some(">="), ">=" => .Some("<="),
+        _ => .None,
+    }
+}
+
+priv fn gist_indexable_op(lhs_oid: u64, rhs_oid: u64, op: str) -> bool {
+    if lhs_oid == 600 && rhs_oid == 600 {
+        return op == "<<" || op == ">>" || op == "<<|" || op == "|>>" || op == "~="
+    }
+    if lhs_oid == 600 && rhs_oid == 603 { return op == "<@" }
+    if lhs_oid == 603 && rhs_oid == 600 { return op == "@>" }
+    if lhs_oid == 718 && rhs_oid == 718 {
+        return op == "=" || op == "<" || op == ">" || op == "<=" || op == ">="
+    }
+    false
+}
+
+priv fn gist_entries(mut e: transactions.Engine, tx: u64, table: catalog.Table,
+    idx: catalog.Index, terms: [BoundTerm]) -> Candidates
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let slot = idx.column
+    let kind = table.columns[slot].kind
+    let lhs_oid = field_oid(table.columns[slot])
+    let lower = catalog.postings(table.name, idx.name, kind)?.lower
+    let upper = catalog.index_group(table.name, idx.name, kind, .Null)?.lower
+    let result = Candidates { kind: .Posting }
+    if !(lower.cmp(upper) is .Less) { return result }
+    for entry in move e.scan(tx, lower, .Some(upper))? {
+        if entry.value.is_none() { continue }
+        let (indexed, _) = catalog.posting_value(entry.key)?
+        let .Text(lhs_text) = indexed else { continue }
+        let matched = for term in terms {
+            if term.slot != slot || term.rhs_oid == 0 { continue }
+            if term.values.is_empty() { break false }
+            let .Text(rhs_text) = term.values[0] else { break false }
+            let ok: Option<str> = try geo_operation(term.op, lhs_oid, term.rhs_oid, lhs_text, rhs_text)
+            if ok != .Some("t") { break false }
+        } else { true }
+        if matched { result.entries.push(move entry) }
+    }
+    if result.entries.len() > 1 {
+        result.entries.sort_by { a, b => (a.value ?? []).cmp(b.value ?? []) }
+    }
+    result
 }
 
 priv fn selected_secondary_index(mut e: transactions.Engine, tx: u64, table: catalog.Table,
@@ -150,8 +202,19 @@ priv fn selected_secondary_index(mut e: transactions.Engine, tx: u64, table: cat
     let selected: Option<catalog.Index> = .None
     for idx in read_indexes(mut e, tx, table, mut cache)? {
         if idx.lower || !idx.predicate.is_empty() { continue }
+        if idx.gist {
+            if selected.is_none() {
+                for term in terms {
+                    if term.slot == idx.column && term.rhs_oid != 0 {
+                        selected = .Some(idx.clone())
+                        break
+                    }
+                }
+            }
+            continue
+        }
         for term in terms {
-            if term.slot != idx.column { continue }
+            if term.slot != idx.column || term.rhs_oid != 0 { continue }
             if term.op == "=" { return .Some((idx.clone(), true)) }
             if selected.is_none() && idx.pattern.is_empty() && !idx.hash { selected = .Some(idx.clone()) }
         }
@@ -163,9 +226,9 @@ priv fn selected_secondary_index(mut e: transactions.Engine, tx: u64, table: cat
 priv fn selected_index(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm], mut cache: SchemaCache)
     -> Option<str> fails { catalog.Error, transactions.Error, branches.Error } {
     if (for term in terms { if term.folded_null { break true } } else { false }) { return .None }
-    let primary = catalog.primary_columns(table)?
+    let primary = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
     if point_lookup_ready(primary, terms) { return .None }
-    if primary.len() == 1 && (for term in terms { if term.slot == primary[0] { break true } } else { false }) { return .None }
+    if primary.len() == 1 && (for term in terms { if term.slot == primary[0] && term.rhs_oid == 0 { break true } } else { false }) { return .None }
     if primary.len() > 1 && has_primary_prefix(primary, terms) { return .None }
     if selected_secondary_index(mut e, tx, table, terms, mut cache)? is .Some((idx, _)) { return .Some(idx.name) }
     .None
@@ -180,17 +243,20 @@ priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
     let limit = if page is .Some(plan) { plan.limit } else { std.u64.MAX }
     let reverse = page is .Some(plan) && plan.reverse
     if (for term in terms { if term.folded_null { break true } } else { false }) { return .Some(.{}) }
-    let primary = catalog.primary_columns(table)?
+    let primary = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
     if point_rows(mut e, tx, table, table.name, primary, terms)? is .Some(rows) { return .Some(move rows) }
     if primary.len() == 1 {
         for term in terms {
-            if term.slot == primary[0] { return .Some(bounded_entries(mut e, tx, table, term.slot, .None, terms, limit, reverse)?) }
+            if term.slot == primary[0] && term.rhs_oid == 0 {
+                return .Some(bounded_entries(mut e, tx, table, term.slot, .None, terms, limit, reverse)?)
+            }
         }
     }
     if primary.len() > 1 {
         if primary_prefix(mut e,tx,table,primary,terms,limit,reverse)? is .Some(rows) { return .Some(move rows) }
     }
     let .Some((idx, equality)) = selected_secondary_index(mut e, tx, table, terms, mut cache)? else { return .None }
+    if idx.gist { return .Some(gist_entries(mut e, tx, table, idx, terms)?) }
     let slots = unique_slots(idx)
     if equality && !slots.is_empty() {
         if point_rows(mut e, tx, table, idx.name, slots, terms)? is .Some(rows) { return .Some(move rows) }
@@ -243,7 +309,7 @@ priv fn probe_terms(data: CatalogData, table: catalog.Table, columns: [CatalogCo
         try semijoin_term(data, table, columns, link)
     } else { try probe_disjunction(data, table, columns, node, qualified) }
     if candidate is .Some(term) {
-        if term.values.len() > 1 { term.values = distinct_keys(term.values) }
+        if term.values.len() > 1 && term.rhs_oid == 0 { term.values = distinct_keys(term.values) }
         terms.push(move term)
     }
 }
@@ -294,7 +360,7 @@ priv fn ordered_key(data: CatalogData, query: std.json.Value, table: catalog.Tab
     let var = from.at(0)?.get("RangeVar")?
     if (try { var.get("alias")?.get("colnames")? }) is .Ok(_) { fail NotFound {} }
     let aliases: Set<str> = Set.new()
-    let descriptor = if columns.is_empty() { heap_descriptor(table, 0) } else { CatalogRows { columns: columns.to_vec() } }
+    let descriptor = if columns.is_empty() { heap_descriptor(table, 0, parser.value_location(var)) } else { CatalogRows { columns: columns.to_vec() } }
     let input = named_source(move descriptor, var, mut aliases)?
     if query.get_view("sortClause").is_none() { return endpoint_probe(data, query, input, table)? }
     if query.get_view("havingClause").is_some() { fail NotFound {} }
@@ -332,7 +398,7 @@ priv fn ordered_probe(mut e: transactions.Engine, tx: u64, query: std.json.Value
     fails { catalog.Error, transactions.Error, branches.Error } {
     let page: Option<OrderedProbe> = try ordered_key(data, query, table, columns)
     let .Some(plan) = page else { return .None }
-    if !table.columns[plan.slot].primary {
+    if table.primary_deferrable || !table.columns[plan.slot].primary {
         let .Index(name) = read_path(mut e, tx, table, table.columns[plan.slot].name, false, mut cache)? else { return .None }
         plan.index = .Some(move name)
     } else if plan.endpoint && !table.primary_tail.is_empty() && !plan.ranges.is_empty() { return .None }
@@ -393,7 +459,7 @@ priv fn semijoin_term(data: CatalogData, table: catalog.Table, columns: [Catalog
     }
     let field = table.columns[slot]
     let oid = heap.columns[source].field.oid
-    if !field.primary || !table.primary_tail.is_empty() || !catalog_integer(oid) || !catalog_integer(field_oid(field)) {
+    if table.primary_deferrable || !field.primary || !table.primary_tail.is_empty() || !catalog_integer(oid) || !catalog_integer(field_oid(field)) {
         fail NotFound {}
     }
     let values: Vec<keys.Value> = []

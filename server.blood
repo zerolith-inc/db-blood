@@ -228,6 +228,7 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, secur
 
 priv fn send_reply(mut c: Client, reply: executor.Reply) fails { pgwire.Error } {
     c.query = if reply.copying { .Copying } else if reply.waiting { .Waiting } else { .Complete }
+    pgwire.append_warnings(mut c.output, reply.warnings)?
     if c.cycle.active() { c.cycle.append_reply(mut c.output, reply)? }
     else { c.login.append_reply(mut c.output, reply)? }
 }
@@ -309,7 +310,7 @@ priv fn execute_frame(mut c: Client, mut e: transactions.Engine) -> Option<execu
                                 return .None
                             }
                             if !synced.waiting && synced.results.is_empty() {
-                                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style, synced.date_style, synced.time_zone)?
+                                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style, synced.date_style, synced.time_zone, synced.notifications)?
                                 return .None
                             }
                             c.cycle.begin_query()
@@ -373,7 +374,7 @@ priv fn apply_deferred_reply(mut c: Client, move outcome: executor.DeferredReply
         .Sync(synced) => {
             if !synced.waiting && synced.results.is_empty() {
                 c.query = .Idle
-                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style, synced.date_style, synced.time_zone)?
+                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style, synced.date_style, synced.time_zone, synced.notifications)?
                 return
             }
             c.cycle.begin_query()
@@ -403,7 +404,7 @@ priv fn flush_deferred_commits(mut clients: Vec<Client>, pending: [PendingClient
         let j = pending[m].slot
         match outcomes[m] {
             .Ok(resolution) => {
-                let .Ok(done) = try clients[j].session.complete_deferred_commit(resolution) else {
+                let .Ok(done) = try clients[j].session.complete_deferred_commit(mut e, resolution) else {
                     fail branches.Error.Unavailable
                 }
                 apply_deferred_reply(mut clients[j], move done)?
@@ -983,6 +984,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
     defer close_operator(mut admin)
     let clients: Vec<Client> = []
     let active: Vec<u64> = []
+    let batch_candidates: Vec<u64> = []
     let slots: Map<u64, u64> = Map.new()
     let schedule = Schedule {}
     let slot: Option<Reserved> = .None
@@ -1157,20 +1159,10 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 // Yield to the regular intake on any new event or pressure.
                 // Only this client can acquire a queue slot during the burst.
                 // Any new poll event yields to intake before another admission.
-                let client_branch = clients[j].session.branch_id()
-                let other_branch_contended = for k in active {
-                    if k != j && !clients[k].closing &&
-                        (clients[k].query is .Waiting || clients[k].query is .Copying ||
-                         (clients[k].queued != 0 && clients[k].session.branch_id() != client_branch)) {
-                        break true
-                    }
-                } else { false }
-                let same_branch_contended = !other_branch_contended && (for k in active {
-                    if k != j && !clients[k].closing && clients[k].queued != 0 { break true }
-                } else { false })
+                let same_branch_contended = false
                 let steps = 0u64
                 let intake_ready = false
-                while pending_commits.is_empty() && !other_branch_contended && (!same_branch_contended || steps < 5) &&
+                while pending_commits.is_empty() && (!same_branch_contended || steps < 5) &&
                     granted && tag.is_some() && tag != .Some('S') && tag != .Some('H') &&
                     !clients[j].closing && clients[j].query is .Complete &&
                     !clients[j].session.has_deferred_commit() &&
@@ -1178,6 +1170,17 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     tag = clients[j].cycle.buffered(clients[j].input.view_of())
                     if tag.is_none() { break }
                     if wal_publication_busy(wal_lane, engine) && !can_dispatch_while_wal_busy(wal_lane, clients[j], engine) { break }
+                    if steps == 0 {
+                        let client_branch = clients[j].session.branch_id()
+                        let blocked = for k in active {
+                            if k == j || clients[k].closing { continue }
+                            if clients[k].query is .Waiting || clients[k].query is .Copying { break true }
+                            if clients[k].queued == 0 { continue }
+                            if clients[k].session.branch_id() != client_branch { break true }
+                            same_branch_contended = true
+                        } else { false }
+                        if blocked { break }
+                    }
                     if needs_admission(clients[j]) {
                         // A denied grant needs a fresh output buffer for its
                         // diagnostic. Keep timed work on its own send cycle.
@@ -1215,31 +1218,37 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     wall_seconds() != batch_now {
                     break
                 }
-                // Yield immediately to intake when any startup socket is open
-                // or a new connection (including CancelRequest) arrives.
-                let pending_startup = for m in active {
+                // Only regular intake accepts new startup sockets. Once clear,
+                // still yield on every new connection (including CancelRequest).
+                let pending_startup = batched.len() == 1 && (for m in active {
                     if !clients[m].closing && !clients[m].login.ready() { break true }
-                } else { false }
+                } else { false })
                 if pending_startup || poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? {
                     break
                 }
                 // Poll only marks sockets. Read new arrivals before scheduling
                 // the next writer, without removing any pending commit slots.
                 // A paused frame owns its turn even if a FIN arrives behind it.
+                batch_candidates.clear()
                 for m in active {
+                    if clients[m].queued != 0 {
+                        batch_candidates.push(m)
+                        continue
+                    }
                     if !clients[m].notified || clients[m].closing || !clients[m].login.ready() ||
                         !(clients[m].watch is .Read) || !(clients[m].query is .Idle) ||
-                        clients[m].queued != 0 || clients[m].meter.is_some() || clients[m].sending() { continue }
+                        clients[m].meter.is_some() || clients[m].sending() { continue }
                     if prepare(mut clients[m], turn) || clients[m].closing {
                         // Dispatch control frames and reap disconnects in regular intake.
                         intake_ready = true
                         break
                     }
                     update_watch(mut clients[m], mut poll)?
+                    if clients[m].queued != 0 { batch_candidates.push(m) }
                 }
                 if intake_ready { break }
                 let next_expired = served_expired
-                let candidate = next_client(clients, active, deferred, last, mut next_expired, mut schedule, mut engine, wal_lane)?
+                let candidate = next_client(clients, batch_candidates, deferred, last, mut next_expired, mut schedule, mut engine, wal_lane)?
                 let .Some((k, next_branch)) = candidate else { break }
                 let k_view = clients[k].input.view_of()
                 if next_branch != first_branch || clients[k].session.branch_id() != first_client_branch ||
@@ -1252,6 +1261,17 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             }
             if !replicated { submit_or_flush_commits(mut wal_lane, wal_work, wal_replies, mut clients, pending_commits, batch_now, mut engine, mut poll)? }
             for idx in batched { update_watch(mut clients[idx], mut poll)? }
+        }
+        if engine.has_listeners() {
+            let notify_now = wall_seconds()
+            for client in mut clients {
+                if client.closing || !client.login.ready() || client.cycle.active() || client.sending() || !(client.query is .Idle) { continue }
+                let notes = client.session.take_notifications(mut engine, notify_now)
+                if !notes.is_empty() {
+                    pgwire.append_notifications(mut client.output, notes)?
+                    update_watch(mut client, mut poll)?
+                }
+            }
         }
         if !wal_publication_busy(wal_lane, engine) {
             service_operator(mut admin, mut poll, mut engine)?

@@ -1,6 +1,8 @@
 namespace executor
 
 priv struct CatalogColumn {
+    // Range locations distinguish aliases of one heap, including self joins.
+    key_range: i32 = 0, key_width: u64 = 0, key_part: u64 = 0, heap_oid: u32 = 0,
     collation: str = "",
     qualified_only: bool = false, joined: bool = false, alias: str = "", qualified: bool = false, field: Field, level: u64 = 0,
     // Only the first slot describes missing attributes of this range.
@@ -36,7 +38,7 @@ priv fn catalog_name(names: std.json.Value) -> str fails { NotFound } {
 }
 
 priv fn implicit_catalogs() -> Vec<str> {
-    ["pg_depend", "pg_prepared_statements", "pg_sequences", "pg_settings", "pg_database", "pg_extension", "pg_type", "pg_range", "pg_namespace", "pg_constraint", "pg_attribute", "pg_class", "pg_index", "pg_am", "pg_attrdef", "pg_collation"]
+    ["pg_locks", "pg_depend", "pg_prepared_statements", "pg_sequences", "pg_settings", "pg_database", "pg_extension", "pg_type", "pg_range", "pg_namespace", "pg_constraint", "pg_attribute", "pg_class", "pg_index", "pg_am", "pg_attrdef", "pg_collation"]
 }
 
 priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, str) fails { NotFound } {
@@ -417,7 +419,13 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 continue
             }
         }
-        let bound = catalog_target(data, columns, expr, query)?
+        let bound = try { catalog_target(data, columns, expr, query)? } catch {
+            NotFound {} => {
+                if (try query.get("groupClause")) is .Err(_) { fail NotFound {} }
+                grouped_system_target(columns, expr.get("ColumnRef")?)?
+            },
+            _ => ?,
+        }
         let field = bound.field.clone()
         field.oid = catalog_output_type(field.oid)
         if (try item.get("name")) is .Ok(alias) { field.name = alias.as_str() ?? fail NotFound {} }
@@ -466,6 +474,13 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     // expressions which can refer to outer variables, including sort keys
     // that are not already represented by the target list.
     if bind_only {
+        if (try query.get("groupClause")) is .Ok(terms) {
+            let having: Option<Scalar> = .None
+            if (try query.get("havingClause")) is .Ok(clause) { having = .Some(catalog_truth(catalog_expr(data, columns, clause)?)?) }
+            let empty = CatalogRows { columns: columns.clone() }
+            let scratch = CatalogRows {}
+            catalog_groups_with(mut effects, data, empty, values, filters, terms, having, output.columns, mut scratch, true)?
+        }
         output.bindings = move values
         output.bindings.push(move filters)
         output.sort = move sort
@@ -557,9 +572,9 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 }
                 let expr = values[slot]
                 let cell = try { eval_target(mut effects, data, input.columns, row, expr)? } catch {
-                    Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
-                        if !defer_errors { fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } }
-                        output.late_error = .Some(.{ code, message, detail, hint, schema, table, column, datatype, constraint, position })
+                    Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } => {
+                        if !defer_errors { fail Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } }
+                        output.late_error = .Some(.{ code, message, detail, hint, context, schema, table, column, datatype, constraint, position })
                         return output
                     },
                     _ => ?,
@@ -672,9 +687,9 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             for slot in 0..output.columns.len() {
                 if pre_sort_slot(slot, sort, distinct_slots) { continue }
                 let cell = try { eval_target(mut effects, data, input_columns, kept_inputs[r_idx], output.bindings[slot])? } catch {
-                    Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
-                        if !defer_errors { fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } }
-                        output.late_error = .Some(.{ code, message, detail, hint, schema, table, column, datatype, constraint, position })
+                    Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } => {
+                        if !defer_errors { fail Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } }
+                        output.late_error = .Some(.{ code, message, detail, hint, context, schema, table, column, datatype, constraint, position })
                         return output
                     },
                     _ => ?,
@@ -1067,13 +1082,15 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
     paged
 }
 
-priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, forced_heap: bool = false, bind_indexes: bool = false) -> CatalogData
+priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, forced_heap: bool = false, bind_indexes: bool = false, bitmap_only: Option<bool> = .None) -> CatalogData
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
     let tx = s.tx
     let database = s.database
     params.runtime = s.runtime.clone()
+    let extra_digits = std.num.parse_i64(setting(s, "extra_float_digits") ?? "1") ?? 1
     if sources.is_empty() && params.types.is_empty() && (reusable_targets(query, false) ?? false) {
-        return .{ describing: describe }
+        return .{ describing: describe, time_zone: session_zone(s), date_style: date_style(s),
+            interval_style: s.interval_style(), extra_float_digits: extra_digits }
     }
     let need = CatalogNeeds {}
     if (try catalog_dependencies(query, mut need)) is .Err(_) { fail Diagnostic { code: "0A000" } }
@@ -1087,8 +1104,9 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         }
     }
     let opened: Vec<(i32, OpenHeap, CatalogRows)> = []
+    let grouped = (try query.get("groupClause")) is .Ok(_)
     for source in sources {
-        let (heap, descriptor) = open_heap(mut e, s, source, mut params.decoded)?
+        let (heap, descriptor) = open_heap(mut e, s, source, mut params.decoded, grouped)?
         for col in descriptor.columns {
             match col.field.oid {
                 2205 => need.names = true,
@@ -1108,13 +1126,18 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     data.time_zone = session_zone(s)
     data.date_style = date_style(s)
     data.interval_style = s.interval_style()
+    data.extra_float_digits = extra_digits
     if s.peer is .Some(peer) { data.pid = peer.pid }
-    if need.activity && !describe { data.blockers = e.blocking_pids(tx)? }
+    if !describe {
+        if need.activity { data.blockers = e.blocking_pids(tx)? }
+        populate_runtime_catalogs(mut data, mut e, s, need)?
+    }
     if need.settings {
         data.startup_settings = s.startup_settings.clone()
         for key in ["application_name","datestyle","intervalstyle","timezone","search_path","client_min_messages",
             "standard_conforming_strings","default_transaction_isolation","transaction_isolation","transaction_deferrable",
             "transaction_read_only","default_transaction_read_only","server_version_num","server_version","client_encoding",
+            "extra_float_digits","enable_seqscan","enable_indexscan","enable_bitmapscan",
             "server_encoding","integer_datetimes","max_identifier_length"] {
             let (_, value) = show_setting(s,key)?
             data.configuration.insert(key.clone(), value)
@@ -1177,13 +1200,15 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         catalog_parameters(query, mut params, mut data)?
         if params.enabled { page_parameters(query, mut params, mut data)? }
     } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
-    if bind_indexes && !forced_heap {
+    let skip_indexes = forced_heap || !index_scans_enabled(s)
+    if bind_indexes && !skip_indexes {
         for i in 0..sources.len {
             let source = sources[i]
             if source.temporary { continue }
             let descriptor = data.heaps.get_view(source.position) ?? fail catalog.Error.Corrupt
             let terms = query_terms(data, query, heaps[i].table, source.position, descriptor.columns) ?? []
-            let selected: Option<str> = if !heaps[i].access.enabled &&
+            let use_bitmap = bitmap_only ?? (!direct_index_enabled(s) && bitmap_scan_enabled(s))
+            let selected: Option<str> = if !use_bitmap && !heaps[i].access.enabled &&
                 ordered_probe(mut e, tx, query, heaps[i].table, descriptor.columns, mut params.decoded, data)? is .Some(plan) {
                     plan.index
                 } else if !terms.is_empty() { selected_index(mut e, tx, heaps[i].table, terms, mut params.decoded)? } else { .None }
@@ -1203,7 +1228,7 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         let order: Vec<u64> = []
         for i in 0..sources.len { if outer != .Some(sources[i].position) { order.push(i) } }
         for i in 0..sources.len { if outer == .Some(sources[i].position) { order.push(i) } }
-        let lookup: Option<JoinLookup> = if sources.len == 2 && !forced_heap && query.get_view("whereClause").is_some() {
+        let lookup: Option<JoinLookup> = if sources.len == 2 && !skip_indexes && bitmap_only != .Some(true) && query.get_view("whereClause").is_some() {
             try join_lookup(data, query, sources, heaps)
         } else { .None }
         if lookup is .Some(plan) { order = [plan.first, plan.second] }
@@ -1214,7 +1239,7 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
                 partner_keys(plan, input, heaps[i].table)
             } else { .None }
             let descriptor = data.heaps.remove(source.position) ?? fail catalog.Error.Corrupt
-            let heap = heap_rows(mut e, s, source, heaps[i], data, query, mut params.decoded, move descriptor, forced_heap, move partner)?
+            let heap = heap_rows(mut e, s, source, heaps[i], data, query, mut params.decoded, move descriptor, skip_indexes, bitmap_only, move partner)?
             if !eq_cols.is_empty() && heap.rows.len() >= 32 {
                 let loc_bits = (source.position.to_u64() & 0xffffffffu64) << 16
                 for col_idx in 0..heap.columns.len() {
@@ -1235,9 +1260,9 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     data
 }
 
-priv fn query_result(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, defer_errors: bool = false, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false) -> (CatalogData, CatalogRows)
+priv fn query_result(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, defer_errors: bool = false, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false, bitmap_only: Option<bool> = .None) -> (CatalogData, CatalogRows)
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let data = query_data(mut e, s, query, sources, describe, mut params, forced_heap, bind_indexes)?
+    let data = query_data(mut e, s, query, sources, describe, mut params, forced_heap, bind_indexes, bitmap_only)?
     data.changes = changes.clone()
     let output = try {
         // An untyped IS NULL cannot acquire its type retroactively
@@ -1360,7 +1385,8 @@ priv fn projection_inputs(mut expr: Scalar) -> bool {
 }
 
 priv fn projection_cells(s: Session, expressions: [Scalar], values: [keys.Value]) -> Vec<keys.Value> fails { Diagnostic } {
-    let data = CatalogData { time_zone: session_zone(s), date_style: date_style(s), interval_style: s.interval_style() }
+    let extra_digits = std.num.parse_i64(setting(s, "extra_float_digits") ?? "1") ?? 1
+    let data = CatalogData { time_zone: session_zone(s), date_style: date_style(s), interval_style: s.interval_style(), extra_float_digits: extra_digits }
     let inputs = scalar_row(values)
     let cells: Vec<keys.Value> = Vec.with_capacity(expressions.len)
     for expr in expressions {
@@ -1383,26 +1409,27 @@ priv fn scalar_cells(move row: Vec<Option<str>>) -> Vec<keys.Value> {
 
 priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false, parsing: bool = false, simple: bool = false) -> (Output, Vec<str>)
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let (data, output) = query_result(mut e, s, query, sources, describe, mut params, fetch.defer_errors, changes, forced_heap, bind_indexes)?
+    let bound_bitmap: Option<bool> = if fetch.bound_scan { .Some(fetch.bitmap_only) } else { .None }
+    let (data, output) = query_result(mut e, s, query, sources, describe, mut params, fetch.defer_errors, changes, forced_heap, bind_indexes, bound_bitmap)?
     let bound_indexes = std.mem.replace(mut data.bound_indexes, [])
     fetch.late_error = move output.late_error
     let fields: Vec<Field> = []
     for col in output.columns {
         match col.field.oid {
             oid if catalog.element_type(oid) != 0 => fields.push(col.field.clone()),
-            600 | 601 | 602 | 829 | 2211 | 2249 | 2277 | 16 | 17 | 18 | 1042 | 2950 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 28 | 30 | 194 | 701 | 700 | 1034 | 1700 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 22 | 114 | 1043 | 2205 | 2206 => fields.push(col.field.clone()),
+            600 | 601 | 602 | 603 | 628 | 718 | 774 | 790 | 829 | 1560 | 1562 | 2211 | 2249 | 2277 | 2278 | 16 | 17 | 18 | 1042 | 2950 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 27 | 28 | 29 | 30 | 194 | 701 | 700 | 1034 | 1700 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 22 | 114 | 1043 | 2205 | 2206 => fields.push(col.field.clone()),
             _ => fail Diagnostic { code: "0A000" },
         }
     }
-    let reusable = (parsing || (simple && params.types.is_empty())) && output.rows.len() == 1 &&
+    let reusable = setting(s, "extra_float_digits").is_none() && (parsing || (simple && params.types.is_empty())) && output.rows.len() == 1 &&
         fetch.late_error.is_none() && (reusable_targets(query, !params.types.is_empty()) ?? false) &&
         (for expr in mut output.bindings { if !projection_inputs(mut expr) { break false } } else { true })
     if describe {
         if reusable {
             if params.types.is_empty() {
                 let cells = scalar_cells(move std.mem.replace(mut output.rows[0], []))
-                params.constants = .Some((fields.clone(), move cells))
-            } else { params.projection = .Some((fields.clone(), move output.bindings)) }
+                params.constants = .Some(move cells)
+            } else { params.projection = .Some(move output.bindings) }
         }
         return (.Rows { tag: "", fields, rows: [], path: .Heap }, move bound_indexes)
     }
@@ -1458,7 +1485,7 @@ priv fn into_column(field: Field) -> parser.Column fails { Diagnostic } {
 }
 
 priv fn into_target(into: std.json.Value) -> (str, str, bool, i32, bool) fails { NotFound } {
-    parser.value_fields(into, ["rel", "onCommit", "createAs", "skipData"])?
+    parser.value_fields(into, ["rel", "colNames", "onCommit", "createAs", "skipData"])?
     if attribute(into, "onCommit")? != "ONCOMMIT_NOOP" { fail NotFound {} }
     let rel = into.get("rel")?
     parser.value_fields(rel, ["relname", "schemaname", "inh", "relpersistence", "location"])?
@@ -1509,6 +1536,12 @@ priv fn select_into(mut e: transactions.Engine, s: Session, now: u64, query: std
     if analyzing(phase) {
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(.Empty)
+    }
+    if (try into.get("colNames")) is .Ok(aliases) {
+        if aliases.len() > output.columns.len() {
+            fail Diagnostic { code: "42601", message: "too many column names were specified" }
+        }
+        rename_columns(mut output, aliases) ?? fail Diagnostic { code: "42601" }
     }
     let columns: Vec<parser.Column> = []
     let names: Set<str> = Set.new()

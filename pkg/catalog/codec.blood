@@ -17,7 +17,7 @@ pub struct Field {
 }
 
 @derive(Eq, Show)
-pub struct Index { hash: bool = false, deferrable: bool = false, deferred: bool = false, lower: bool = false, include: Vec<u64> = [], predicate: str = "", tail: Vec<u64> = [], nulls_equal: bool = false, name: str, column: u64, unique: bool = false, pattern: str = "", constraint_oid: u32 = 0 }
+pub struct Index { gist: bool = false, hash: bool = false, deferrable: bool = false, deferred: bool = false, lower: bool = false, include: Vec<u64> = [], predicate: str = "", tail: Vec<u64> = [], nulls_equal: bool = false, name: str, column: u64, unique: bool = false, pattern: str = "", constraint_oid: u32 = 0 }
 
 // Bits 0..15 store the ordinal (at most 1599), bits 16..47 the full
 // owning constraint OID (zero for standalone indexes). Flags grow down
@@ -34,6 +34,7 @@ pub fn index_word(idx: Index) -> u64 {
     if idx.deferrable { word |= 1u64 << 55 }
     if idx.deferred { word |= 1u64 << 56 }
     if idx.hash { word |= 1u64 << 57 }
+    if idx.gist { word |= 1u64 << 58 }
     if idx.lower { word |= 1u64 << 53 }
     if !idx.include.is_empty() || !idx.predicate.is_empty() { word |= 1u64 << 54 }
     if idx.nulls_equal { word |= 0x1000_0000_0000_0000 }
@@ -41,8 +42,9 @@ pub fn index_word(idx: Index) -> u64 {
 }
 
 priv fn valid_word(idx: Index) -> bool {
-    (!idx.deferred || idx.deferrable) && (!idx.deferrable || idx.constraint_oid != 0) &&
+    (!idx.deferred || idx.deferrable) && (!idx.deferrable || idx.constraint_oid != 0) && !(idx.hash && idx.gist) &&
         (!idx.hash || (!idx.unique && idx.constraint_oid == 0 && !idx.nulls_equal && idx.tail.is_empty() && idx.include.is_empty() && idx.pattern.is_empty())) &&
+        (!idx.gist || (!idx.unique && idx.constraint_oid == 0 && !idx.nulls_equal && idx.tail.is_empty() && idx.include.is_empty() && idx.pattern.is_empty() && !idx.lower && idx.predicate.is_empty())) &&
         idx.column < 1600 && (idx.constraint_oid == 0 || (idx.unique && idx.constraint_oid >= 16384))
 }
 
@@ -57,7 +59,7 @@ priv fn unpack_index(name: str, word: u64, mut r: std.bytes.Reader) -> Index fai
         for _ in 0..count.to_u64() { include.push(r.u64_be() ?? fail Error.Corrupt) }
         predicate = read_name(mut r)?
     }
-    let idx = Index { hash: (word & (1u64 << 57)) != 0, deferrable: (word & (1u64 << 55)) != 0, deferred: (word & (1u64 << 56)) != 0, include, predicate, lower: (word & (1u64 << 53)) != 0, tail, nulls_equal: (word & 0x1000_0000_0000_0000) != 0, name: name.clone(), column: word & 0xffff, unique: (word & UNIQUE) != 0,
+    let idx = Index { gist: (word & (1u64 << 58)) != 0, hash: (word & (1u64 << 57)) != 0, deferrable: (word & (1u64 << 55)) != 0, deferred: (word & (1u64 << 56)) != 0, include, predicate, lower: (word & (1u64 << 53)) != 0, tail, nulls_equal: (word & 0x1000_0000_0000_0000) != 0, name: name.clone(), column: word & 0xffff, unique: (word & UNIQUE) != 0,
         pattern: if (word & PATTERN) != 0 { "text_pattern_ops" } else if (word & VARCHAR_PATTERN) != 0 { "varchar_pattern_ops" } else { "" }, constraint_oid: ((word >> 16) & 0xffff_ffff).to_u32() }
     if !valid_word(idx) || index_word(idx) != word { fail .Corrupt }
     idx
@@ -65,6 +67,7 @@ priv fn unpack_index(name: str, word: u64, mut r: std.bytes.Reader) -> Index fai
 
 @derive(Eq, Show)
 pub struct ForeignKey {
+    validated: bool = true,
     tail: Vec<u64> = [], targets: Vec<str> = [], full: bool = false,
     oid: u32, name: str, column: u64, parent: str, target: str,
     deferrable: bool, deferred: bool, update: str, delete: str,
@@ -74,7 +77,7 @@ pub struct ForeignKey {
 pub struct Check { name: str, raw: str, validated: bool, oid: u32, column: u64 }
 
 @derive(Eq, Show)
-pub struct Table { view: str = "", slots: Vec<u64> = [], dropped: Vec<u64> = [], primary_tail: Vec<u64> = [], primary_include: Vec<u64> = [], checks: Vec<Check> = [], name: str, columns: Vec<Field>, indexes: Vec<Index>, reference: Option<ForeignKey> = .None }
+pub struct Table { primary_deferrable: bool = false, primary_deferred: bool = false, view: str = "", slots: Vec<u64> = [], dropped: Vec<u64> = [], primary_tail: Vec<u64> = [], primary_include: Vec<u64> = [], checks: Vec<Check> = [], name: str, columns: Vec<Field>, indexes: Vec<Index>, reference: Option<ForeignKey> = .None }
 
 // Never persist the compiler's enum discriminants. These tags also separate
 // index definitions whose comparison bytes could coincide (including NULL).
@@ -112,7 +115,11 @@ priv fn valid_tail(table: Table, first: u64, tail: [u64]) -> bool {
     true
 }
 
-priv fn unindexed_stored(oid: u32) -> bool { oid == 600 || oid == 601 || oid == 602 }
+priv fn unindexed_stored(oid: u32) -> bool {
+    oid == 114 || oid == 600 || oid == 601 || oid == 602 || oid == 603 || oid == 628 || oid == 718
+}
+
+priv fn gist_stored(oid: u32) -> bool { oid == 600 || oid == 603 || oid == 718 }
 
 priv fn valid_index(table: Table, idx: Index) -> bool {
     if idx.include.len() + idx.tail.len() >= 32 { return false }
@@ -120,7 +127,9 @@ priv fn valid_index(table: Table, idx: Index) -> bool {
     if !valid_word(idx) || !valid_tail(table, idx.column, idx.include) || !valid_tail(table, idx.column, idx.tail) || idx.column >= table.columns.len() {
         return false
     }
-    if !idx.lower && unindexed_stored(table.columns[idx.column].stored_oid) { return false }
+    if idx.gist {
+        if !gist_stored(table.columns[idx.column].stored_oid) { return false }
+    } else if !idx.lower && unindexed_stored(table.columns[idx.column].stored_oid) { return false }
     for pos in idx.tail { if unindexed_stored(table.columns[pos].stored_oid) { return false } }
     idx.pattern.is_empty() ||
         (!idx.unique && table.columns[idx.column].stored_oid == 0 && (idx.pattern == "text_pattern_ops" || idx.pattern == "varchar_pattern_ops") &&
@@ -130,19 +139,20 @@ priv fn valid_index(table: Table, idx: Index) -> bool {
 // The element type of each array type that a column or parameter can have.
 pub fn element_type(oid: u64) -> u64 {
     match oid {
+        199 => 114, 629 => 628, 719 => 718, 775 => 774, 791 => 790,
         1000 => 16, 1001 => 17, 1003 => 19, 1005 => 21, 1007 => 23, 1009 => 25, 1013 => 30, 1028 => 26,
-        1014 => 1042, 1015 => 1043, 1016 => 20, 1017 => 600, 1018 => 601, 1019 => 602, 1021 => 700, 1022 => 701,
+        1014 => 1042, 1015 => 1043, 1016 => 20, 1017 => 600, 1018 => 601, 1019 => 602, 1020 => 603, 1021 => 700, 1022 => 701,
         1040 => 829, 1115 => 1114, 1182 => 1082, 1183 => 1083, 1185 => 1184, 1187 => 1186,
-        1231 => 1700, 2951 => 2950, 3807 => 3802, _ => 0,
+        1231 => 1700, 1561 => 1560, 1563 => 1562, 2951 => 2950, 3807 => 3802, _ => 0,
     }
 }
 
 pub fn array_type(element: u64) -> u64 {
     match element {
-        16 => 1000, 17 => 1001, 19 => 1003, 21 => 1005, 23 => 1007, 25 => 1009, 26 => 1028, 30 => 1013,
-        1042 => 1014, 1043 => 1015, 20 => 1016, 600 => 1017, 601 => 1018, 602 => 1019, 700 => 1021, 701 => 1022,
-        829 => 1040, 1114 => 1115, 1082 => 1182, 1083 => 1183, 1184 => 1185, 1186 => 1187,
-        1700 => 1231, 2950 => 2951, 3802 => 3807, _ => 0,
+        16 => 1000, 17 => 1001, 19 => 1003, 21 => 1005, 23 => 1007, 25 => 1009, 26 => 1028, 30 => 1013, 114 => 199,
+        1042 => 1014, 1043 => 1015, 20 => 1016, 600 => 1017, 601 => 1018, 602 => 1019, 603 => 1020, 628 => 629, 700 => 1021, 701 => 1022,
+        718 => 719, 774 => 775, 790 => 791, 829 => 1040, 1114 => 1115, 1082 => 1182, 1083 => 1183, 1184 => 1185, 1186 => 1187,
+        1560 => 1561, 1562 => 1563, 1700 => 1231, 2950 => 2951, 3802 => 3807, _ => 0,
     }
 }
 
@@ -154,13 +164,14 @@ priv fn valid_type(field: Field) -> bool {
     if field.stored_oid == 0 { return true }
     if field.is_name || (field.serial && field.stored_oid != 21) || !field.identity.is_empty() { return false }
     if array_field(field) { return field.stored_oid != 1003 && field.kind == .TextC && field.collation.is_empty() && field.numeric != .Some(-1) }
-    if field.numeric.is_some() { return false }
+    if field.numeric.is_some() && field.stored_oid != 1560 && field.stored_oid != 1562 { return false }
+    if field.stored_oid == 1560 && field.numeric.is_none() { return false }
     if !field.collation.is_empty() && field.stored_oid != 1042 { return false }
     match field.stored_oid {
         21 => field.kind == .Int4,
         26 => field.kind == .Bigint,
         1042 => field.kind is .Varchar(_),
-        30 | 600 | 601 | 602 | 700 | 701 | 829 | 1082 | 1083 | 1114 | 1184 | 1186 | 2950 | 3802 => field.kind == .TextC,
+        30 | 114 | 600 | 601 | 602 | 603 | 628 | 700 | 701 | 718 | 774 | 790 | 829 | 1082 | 1083 | 1114 | 1184 | 1186 | 1560 | 1562 | 2950 | 3802 => field.kind == .TextC,
         _ => false,
     }
 }
@@ -179,9 +190,15 @@ priv fn valid_table(table: Table) -> bool {
         last = slot
     }
     let fields: std.BTreeSet<str> = std.BTreeSet.new()
+    let has_primary = false
     for field in table.columns {
+        if field.primary { has_primary = true }
         if !array_field(field) && field.numeric is .Some(modifier) {
-            if field.kind != .TextC || field.is_name || (modifier != -1 && (modifier < 65540 || modifier > 65538051)) { return false }
+            if field.stored_oid == 1560 || field.stored_oid == 1562 {
+                if field.kind != .TextC || field.is_name || modifier < 1 || modifier > 83886080 { return false }
+            } else if field.kind != .TextC || field.is_name || (modifier != -1 && (modifier < 65540 || modifier > 65538051)) {
+                return false
+            }
         }
         if !valid_type(field) { return false }
         if !field.collation.is_empty() && (field.collation != "C" && field.collation != "POSIX" || !(field.kind is .Varchar(_) || field.kind == .TextC)) { return false }
@@ -195,6 +212,7 @@ priv fn valid_table(table: Table) -> bool {
         if field.primary && unindexed_stored(field.stored_oid) { return false }
         if !valid_name(field.name) || !fields.insert(field.name.clone()) { return false }
     }
+    if (table.primary_deferred && !table.primary_deferrable) || (table.primary_deferrable && !has_primary) { return false }
     if !table.primary_tail.is_empty() || !table.primary_include.is_empty() {
         let head = for i in 0..table.columns.len() { if table.columns[i].primary { break i } } else { return false }
         if table.primary_tail.len() + table.primary_include.len() >= 32 { return false }
@@ -254,6 +272,9 @@ pub fn encode(table: Table) -> Vec<u8> fails { Error } {
     // Relation metadata stores physical column slots separately from
     // the compact row payload. Dropped attribute numbers never get reused.
     let header = table.columns.len() | (table.dropped.len() << 32) | (table.primary_tail.len() << 56)
+    if table.primary_deferrable { header |= 1u64 << 52 }
+    if table.primary_deferred { header |= 1u64 << 53 }
+    if table.reference is .Some(fk) && !fk.validated { header |= 1u64 << 54 }
     if !table.view.is_empty() { header |= 1u64 << 55 }
     if !table.primary_include.is_empty() { header |= 1u64 << 61 }
     out.push_u64_be(header)
@@ -340,8 +361,8 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     let name = read_name(mut r)?
     let .Some(header) = r.u64_be() else { fail .Corrupt }
     let count = header & 0xffff_ffff
-    let holes = (header >> 32) & 0x7f_ffff
-    if count + holes > 1600 { fail .Corrupt }
+    let holes = (header >> 32) & 0xffff
+    if count + holes > 1600 || ((header >> 48) & 0xf) != 0 { fail .Corrupt }
     let view = ""
     let slots: Vec<u64> = []
     if (header & (1u64 << 55)) != 0 {
@@ -445,10 +466,10 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
         let delete = r.u8() ?? fail Error.Corrupt
         let .Ok(actions) = try std.text.from_utf8([update, delete]) else { fail .Corrupt }
         if update >= 128 || delete >= 128 { fail .Corrupt }
-        reference = .Some(.{ oid, name: constraint, column, tail, targets, full: (flags & 4) != 0, parent, target, deferrable: (flags & 1) != 0,
+        reference = .Some(.{ validated: (header & (1u64 << 54)) == 0, oid, name: constraint, column, tail, targets, full: (flags & 4) != 0, parent, target, deferrable: (flags & 1) != 0,
             deferred: (flags & 2) != 0, update: actions[..1].clone(), delete: actions[1..].clone() })
-    }
-    let table = Table { name, checks, view, slots, dropped, primary_tail, primary_include, columns, indexes, reference }
+    } else if (header & (1u64 << 54)) != 0 { fail .Corrupt }
+    let table = Table { primary_deferrable: (header & (1u64 << 52)) != 0, primary_deferred: (header & (1u64 << 53)) != 0, name, checks, view, slots, dropped, primary_tail, primary_include, columns, indexes, reference }
     if !r.is_empty() || !valid_table(table) { fail .Corrupt }
     table
 }

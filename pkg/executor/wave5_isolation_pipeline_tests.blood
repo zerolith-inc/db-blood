@@ -1,0 +1,482 @@
+namespace executor
+
+@tag("native")
+test "foreign key validation checks old rows while NOT VALID still checks new writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE TABLE p(k int primary key); CREATE TABLE c(k int); INSERT INTO c VALUES(1); ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY(k) REFERENCES p(k) NOT VALID"
+        assert s.query(mut e,1,setup)?.results == [.Command("CREATE TABLE"),.Command("CREATE TABLE"),.Command("INSERT 0 1"),.Command("ALTER TABLE")]
+        let (access, cut) = e.history(1, .Branch { id: 0, at: .Version(e.version()?) })?
+        let image = export_view(mut e, 1, access)?
+        e.finish_history(access)?
+        assert !trusted_changes(image, std.crypto.sha256(image))?.is_empty()
+        assert s.query(mut e,2,"INSERT INTO c VALUES(2)")?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert s.query(mut e,3,"ALTER TABLE c VALIDATE CONSTRAINT fk")?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert s.query(mut e,4,"INSERT INTO p VALUES(1); ALTER TABLE c VALIDATE CONSTRAINT fk")?.results == [.Command("INSERT 0 1"), .Command("ALTER TABLE")]
+        let diff = std.json.encode(changes(mut e, 5, .Branch { id: 0, at: .Version(cut) }, .Branch { id: 0, at: .Head })?.rhs)
+        assert diff.contains("drop_foreign_key") && diff.contains("add_foreign_key") && !diff.contains("NOT VALID")
+    }
+}
+
+@tag("native")
+test "LISTEN and UNLISTEN roll back and busy listeners drain only at transaction end" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e,1,"LISTEN a; BEGIN; SAVEPOINT s; UNLISTEN *; LISTEN b; ROLLBACK TO s; COMMIT; BEGIN")?.state == .InTrans
+        assert b.query(mut e,2,"BEGIN; NOTIFY a; ROLLBACK")?.state == .Idle
+        assert b.query(mut e,3,"NOTIFY a, 'yes'; NOTIFY b; SELECT pg_notify('a', 'yes')")?.state == .Idle
+        assert a.query(mut e,4,"SELECT 1")?.notifications.is_empty()
+        let result = a.query(mut e,5,"ROLLBACK")?
+        assert result.notifications == [.{ pid: b.connection.to_u32(), channel: "a", payload: "yes" }]
+        assert a.query(mut e,6,"UNLISTEN *; NOTIFY a")?.notifications.is_empty()
+
+        // Deferred group-commit writes publish notifications before a later synchronous notify-only commit.
+        assert a.query(mut e,7,"LISTEN ord; CREATE TABLE n_ord(k int)")?.results == [.Command("LISTEN"),.Command("CREATE TABLE")]
+        let writer = Session.new(0)
+        writer.set_defer_commit(true)
+        assert writer.query(mut e,8,"BEGIN; INSERT INTO n_ord VALUES(1); NOTIFY ord, 'first'; COMMIT")?.results.is_empty()
+        assert writer.has_deferred_commit()
+        assert b.query(mut e,9,"SELECT pg_notify('ord', 'second')")?.results[0] is .Rows { .. }
+        let outcomes = e.finish_queued_commits(9, [])?
+        assert outcomes.is_empty()
+        assert a.take_notifications(mut e, 9) == [
+            .{ pid: writer.connection.to_u32(), channel: "ord", payload: "first" },
+            .{ pid: b.connection.to_u32(), channel: "ord", payload: "second" },
+        ]
+
+        // Expired credentials and revoked grants stop idle listener delivery immediately.
+        let admin = branches.Actor { principal: "admin" }
+        let grant_exp = try { e.request(10, admin, "g_exp", .Grant(.{
+            principal: "listener1", role: "writer", target: .Branch(0),
+            rights: branches.CONNECT | branches.READ | branches.WRITE,
+        }))? } catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        let cred_exp = try { e.request(10, admin, "c_exp", .Issue(.{
+            grant_id: grant_exp.version, ttl: 5, run: .None, verifier: "v_exp",
+        }))? } catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        let .Some(login_exp) = e.login(10, cred_exp.version)? else { fail branches.Error.Invalid }
+        let exp_listener = Session.new(0)
+        exp_listener.restrict(login_exp)
+        assert exp_listener.query(mut e, 11, "LISTEN auth_ch")?.results == [.Command("LISTEN")]
+        assert b.query(mut e, 16, "NOTIFY auth_ch, 'after_expiry'")?.results == [.Command("NOTIFY")]
+        assert exp_listener.take_notifications(mut e, 16).is_empty()
+
+        let grant_rev = try { e.request(17, admin, "g_rev", .Grant(.{
+            principal: "listener2", role: "writer", target: .Branch(0),
+            rights: branches.CONNECT | branches.READ | branches.WRITE,
+        }))? } catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        let cred_rev = try { e.request(17, admin, "c_rev", .Issue(.{
+            grant_id: grant_rev.version, ttl: 50, run: .None, verifier: "v_rev",
+        }))? } catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        let .Some(login_rev) = e.login(17, cred_rev.version)? else { fail branches.Error.Invalid }
+        let rev_listener = Session.new(0)
+        rev_listener.restrict(login_rev)
+        assert rev_listener.query(mut e, 18, "LISTEN auth_ch")?.results == [.Command("LISTEN")]
+        assert b.query(mut e, 19, "NOTIFY auth_ch, 'before_revoke'")?.results == [.Command("NOTIFY")]
+        let _ = try { e.request(20, admin, "r_rev", .RevokeGrant(grant_rev.version))? }
+            catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        assert rev_listener.take_notifications(mut e, 20).is_empty()
+
+        // Sustained publication while a listener holds an open transaction fails cleanly with 54000.
+        assert a.query(mut e, 21, "BEGIN")?.state == .InTrans
+        let big = std.text.repeat("z", 7900)
+        let hit_limit = false
+        for idx in 0..80 {
+            let sent = b.query(mut e, 22, "NOTIFY ord, '$idx:$big'")?
+            if sent.results[0] is .Failure(Diagnostic { code: "54000", .. }) {
+                hit_limit = true
+                break
+            }
+        }
+        assert hit_limit
+        assert a.query(mut e, 23, "ROLLBACK")?.notifications.len() > 0
+        // Direct stage_notify validates empty and over-63-byte channels with 22023.
+        let check_tx = e.begin(0, .ReadCommitted, false)?
+        assert try { stage_notify(mut e, check_tx, "", "x")?; false } catch { Diagnostic { code: "22023", .. } => true, _ => ? }
+        assert try { stage_notify(mut e, check_tx, std.text.repeat("c", 64), "x")?; false } catch { Diagnostic { code: "22023", .. } => true, _ => ? }
+        e.abort(check_tx)?
+    }
+}
+
+@tag("native")
+test "deferred duplicate primary key fails at Sync and releases the implicit transaction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query_live(mut e,"CREATE TABLE t(k int primary key deferrable initially deferred)")?.results == [.Command("CREATE TABLE")]
+        assert s.parse_live(mut e,"INSERT INTO t VALUES(2),(2)")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 2")]
+        let err = s.sync_reply(mut e)?
+        assert err.state == .Idle && err.results[0] is .Failure(Diagnostic { code: "23505", detail: "Key (k)=(2) already exists.", .. })
+        assert s.query_live(mut e,"SELECT * FROM t")?.results[0] is .Rows { rows, .. } && rows.is_empty()
+        // Pipelining multiple commands (INSERT + SET LOCAL + INSERT) keeps implicit transaction state until Sync.
+        assert s.parse_live(mut e,"INSERT INTO t VALUES(10)")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+        assert s.parse_live(mut e,"SET LOCAL application_name = 'piped'")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0))?.results == [.Empty]
+        let set_rep = s.execute_live(mut e)?
+        assert set_rep.results == [.SetApplicationName(.Some("piped"))] && set_rep.application_name == .Some("piped")
+        assert s.parse_live(mut e,"INSERT INTO t VALUES(20)")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0))?.results == [.Empty]
+        let second_ins = s.execute_live(mut e)?
+        assert second_ins.results == [.Command("INSERT 0 1")] && second_ins.application_name == .Some("piped")
+        let piped = s.sync_reply(mut e)?
+        assert piped.state == .Idle && piped.application_name == .None
+        assert s.query_live(mut e,"SELECT k FROM t ORDER BY k")?.results[0] is .Rows { rows: ok_rows, .. } &&
+            ok_rows == [[.Some("10")],[.Some("20")]]
+        // Implicit extended INSERT with deferred group commit preserves notifications across Sync.
+        let sender = Session.new(0)
+        assert s.query_live(mut e, "LISTEN ext_sync_ch")?.results == [.Command("LISTEN")]
+        s.set_defer_commit(true)
+        assert s.parse_live(mut e, "INSERT INTO t VALUES(30)")?.results == [.Empty]
+        assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+        assert sender.query_live(mut e, "NOTIFY ext_sync_ch, 'kept_across_deferred_sync'")?.results == [.Command("NOTIFY")]
+        let pending_sync = s.sync_reply(mut e)?
+        assert s.has_deferred_commit() && pending_sync.notifications.is_empty()
+        let (sync_now, tx_id) = s.deferred_commit_item() ?? (0u64, 0u64)
+        assert tx_id != 0
+        let sync_outcomes = e.finish_queued_commits(sync_now, [tx_id])?
+        assert sync_outcomes.len() == 1 && sync_outcomes[0] is .Ok(res) &&
+            s.complete_deferred_commit(mut e, res)? is .Sync(done_sync) &&
+            done_sync.notifications == [.{ pid: sender.connection.to_u32(), channel: "ext_sync_ch", payload: "kept_across_deferred_sync" }]
+    }
+}
+
+@tag("native")
+test "deferred primary keys expose every matching row before constraint checks" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e,1,"CREATE TABLE d(k int primary key deferrable initially deferred, v int); INSERT INTO d VALUES(3,4),(1,5)")?.results ==
+            [.Command("CREATE TABLE"),.Command("INSERT 0 2")]
+        assert s.query(mut e,2,"SELECT k FROM d ORDER BY k LIMIT 1")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]]
+        assert s.query(mut e,2,"SELECT k FROM d WHERE k >= 1 ORDER BY k LIMIT 1 FOR UPDATE")?.results[0] is .Rows { rows: locked_min, .. } && locked_min == [[.Some("1")]]
+        assert s.query(mut e,3,"UPDATE d SET v=7 WHERE k=3")?.results == [.Command("UPDATE 1")]
+        assert s.query(mut e,4,"BEGIN; INSERT INTO d VALUES(3,6)")?.state == .InTrans
+        assert s.query(mut e,5,"SELECT v FROM d WHERE k=3 ORDER BY v")?.results[0] is .Rows { rows, .. } && rows == [[.Some("6")],[.Some("7")]]
+        assert s.query(mut e,6,"ROLLBACK")?.state == .Idle
+        // ALTER TABLE ADD PRIMARY KEY DEFERRABLE, ADD COLUMN PRIMARY KEY DEFERRABLE, and FK on a deferrable PK child.
+        assert s.query(mut e,6,"CREATE TABLE alt_def(k int, v int); ALTER TABLE alt_def ADD PRIMARY KEY (k) DEFERRABLE INITIALLY DEFERRED; BEGIN; INSERT INTO alt_def VALUES(1, 10),(1, 20); DELETE FROM alt_def WHERE v = 10; COMMIT")?.results.len() == 6
+        assert s.query(mut e,6,"SELECT k, v FROM alt_def")?.results[0] is .Rows { rows: alt_ok, .. } && alt_ok == [[.Some("1"), .Some("20")]]
+        assert s.query(mut e,6,"BEGIN; INSERT INTO alt_def VALUES(1, 30); COMMIT")?.results[2] is .Failure(Diagnostic { code: "23505", .. })
+        assert s.query(mut e,6,"ROLLBACK")?.state == .Idle
+        assert s.query(mut e,6,"CREATE TABLE add_col_def(v int); ALTER TABLE add_col_def ADD COLUMN k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED; BEGIN; INSERT INTO add_col_def(v, k) VALUES(1, 5),(2, 5); DELETE FROM add_col_def WHERE v = 1; COMMIT")?.results.len() == 6
+        assert s.query(mut e,6,"CREATE TABLE fk_def_p(k int PRIMARY KEY); INSERT INTO fk_def_p VALUES(1),(2); CREATE TABLE fk_def_noact(k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED REFERENCES fk_def_p(k)); INSERT INTO fk_def_noact VALUES(1); CREATE TABLE fk_def_cas(k int REFERENCES fk_def_p(k) ON DELETE CASCADE, v int); ALTER TABLE fk_def_cas ADD PRIMARY KEY (k) DEFERRABLE INITIALLY DEFERRED; INSERT INTO fk_def_cas VALUES(2, 20)")?.results.len() == 7
+        assert s.query(mut e,6,"DELETE FROM fk_def_p WHERE k = 1")?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert s.query(mut e,6,"BEGIN; INSERT INTO fk_def_cas VALUES(2, 21); DELETE FROM fk_def_p WHERE k = 2; COMMIT")?.results ==
+            [.Command("BEGIN"), .Command("INSERT 0 1"), .Command("DELETE 1"), .Command("COMMIT")]
+        assert s.query(mut e,6,"SELECT * FROM fk_def_cas")?.results[0] is .Rows { rows: cas_empty, .. } && cas_empty.is_empty()
+        // Under REPEATABLE READ, unrelated concurrent updates do not raise 40001 on deferred-PK writes or rechecks,
+        // while concurrent committed duplicate keys raise 23505 at COMMIT.
+        let rr_a = Session.new(0)
+        let rr_b = Session.new(0)
+        assert rr_a.query(mut e,6,"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT k FROM d ORDER BY k")?.results.len() == 2
+        assert rr_b.query(mut e,6,"UPDATE d SET v = 99 WHERE k = 1; INSERT INTO d VALUES(10, 100)")?.results ==
+            [.Command("UPDATE 1"), .Command("INSERT 0 1")]
+        assert rr_a.query(mut e,6,"INSERT INTO d VALUES(2, 20); INSERT INTO d VALUES(4, 40),(4, 41); DELETE FROM d WHERE k = 4 AND v = 41; COMMIT")?.results ==
+            [.Command("INSERT 0 1"), .Command("INSERT 0 2"), .Command("DELETE 1"), .Command("COMMIT")]
+        assert rr_a.query(mut e,6,"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT k FROM d WHERE k = 1")?.results.len() == 2
+        assert rr_b.query(mut e,6,"INSERT INTO d VALUES(11, 110)")?.results == [.Command("INSERT 0 1")]
+        let rr_dup = rr_a.query(mut e,6,"INSERT INTO d VALUES(11, 111); COMMIT")?
+        assert rr_dup.results.len() == 2 && rr_dup.results[0] == .Command("INSERT 0 1") &&
+            rr_dup.results[1] is .Failure(Diagnostic { code: "23505", .. })
+        assert rr_a.query(mut e,6,"ROLLBACK")?.state == .Idle
+        // A temporary table shadowing a permanent table checks its own deferred and immediate uniqueness triggers,
+        // reports the session's concrete pg_temp_<ns> schema, and allows DDL when no duplicate recheck is pending.
+        assert rr_b.query(mut e,6,"CREATE TEMP TABLE other_shad(k int)")?.results == [.Command("CREATE TABLE")]
+        assert s.query(mut e,6,"CREATE TABLE shad_def(k int); CREATE TEMP TABLE shad_def(k int); ALTER TABLE shad_def ADD PRIMARY KEY (k) DEFERRABLE INITIALLY DEFERRED")?.results.len() == 3
+        let .Rows { rows: ns_rows, .. } = s.query(mut e,6,"SELECT nspname FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'")?.results[0] else { assert false; return }
+        assert ns_rows.len() == 1
+        let .Some(temp_schema) = ns_rows[0][0].clone() else { assert false; return }
+        assert temp_schema.starts_with("pg_temp_") && temp_schema != "pg_temp_1"
+        assert s.query(mut e,6,"BEGIN; INSERT INTO shad_def VALUES(1),(2); ALTER TABLE shad_def ADD COLUMN extra int; COMMIT")?.results ==
+            [.Command("BEGIN"), .Command("INSERT 0 2"), .Command("ALTER TABLE"), .Command("COMMIT")]
+        assert s.query(mut e,6,"DELETE FROM shad_def; ALTER TABLE shad_def DROP COLUMN extra")?.results ==
+            [.Command("DELETE 2"), .Command("ALTER TABLE")]
+        assert s.query(mut e,6,"BEGIN; INSERT INTO shad_def VALUES(7),(7); COMMIT")?.results[2] is .Failure(Diagnostic { code: "23505", schema: s1, .. }) && s1 == temp_schema
+        assert s.query(mut e,6,"ROLLBACK")?.state == .Idle
+        assert s.query(mut e,6,"BEGIN; SET CONSTRAINTS ALL IMMEDIATE; INSERT INTO shad_def VALUES(8),(8)")?.results[2] is .Failure(Diagnostic { code: "23505", schema: s2, .. }) && s2 == temp_schema
+        assert s.query(mut e,6,"ROLLBACK")?.state == .Idle
+        assert s.query(mut e,6,"BEGIN; INSERT INTO shad_def VALUES(9),(9); TRUNCATE TABLE public.shad_def; DROP TABLE shad_def")?.results[3] is .Failure(Diagnostic { code: "55006", .. })
+        assert s.query(mut e,6,"ROLLBACK; DROP TABLE shad_def; DROP TABLE shad_def")?.results ==
+            [.Command("ROLLBACK"), .Command("DROP TABLE"), .Command("DROP TABLE")]
+        assert s.query(mut e,6,"CREATE TABLE rep_inline(a int PRIMARY KEY); CREATE TABLE rep_comp(a int PRIMARY KEY, b int NOT NULL); CREATE TABLE rep_same(a int PRIMARY KEY); CREATE TABLE rep_renamed_new(a int PRIMARY KEY); CREATE TABLE rep_renamed_same(a int PRIMARY KEY); CREATE TABLE rep_reused(a int PRIMARY KEY); CREATE INDEX rep_reused_ix ON rep_reused(a); CREATE TABLE rep_fk_parent(id int PRIMARY KEY); CREATE TABLE rep_fk_child(id int PRIMARY KEY, p int CONSTRAINT rep_fk_cf REFERENCES rep_fk_parent(id)); CREATE TABLE rep_pk_vac(id int PRIMARY KEY, v int); CREATE UNIQUE INDEX rep_pk_vac_u ON rep_pk_vac(id); CREATE INDEX rep_pk_vac_ix ON rep_pk_vac(id); CREATE VIEW rep_pk_vac_gv AS SELECT v FROM rep_pk_vac GROUP BY id; CREATE TABLE rep_pk_vac_child(id int PRIMARY KEY, p int CONSTRAINT vac_cf REFERENCES rep_pk_vac(id)); CREATE TABLE rep_comp_ix(a int, b int, PRIMARY KEY(a, b)); CREATE UNIQUE INDEX rep_comp_u ON rep_comp_ix(a, b); CREATE INDEX rep_comp_old ON rep_comp_ix(a); CREATE SEQUENCE rep_seq_q; CREATE VIEW rep_view_v AS SELECT id FROM rep_pk_vac; CREATE TABLE rep_rev_fk(id int PRIMARY KEY, a int, b int, FOREIGN KEY (b, a) REFERENCES rep_comp_ix(b, a))")?.results.len() == 20
+        let fork = e.manage(7, .Fork { branch: 0, at: .Head, name: [7] })?
+        let fs = Session.new(fork)
+        assert fs.query(mut e,8,"CREATE TABLE imm_pk(k int PRIMARY KEY); CREATE TABLE def_pk(k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED); CREATE TABLE single_col_pk(a int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, b int NOT NULL); CREATE TABLE comp_def_pk(a int, b int, PRIMARY KEY(a, b) DEFERRABLE INITIALLY DEFERRED); CREATE UNIQUE INDEX comp_created_u ON comp_def_pk(a, b); ALTER TABLE rep_inline DROP CONSTRAINT rep_inline_pkey; ALTER TABLE rep_inline ADD COLUMN b int PRIMARY KEY; ALTER TABLE rep_comp DROP CONSTRAINT rep_comp_pkey; ALTER TABLE rep_comp ADD CONSTRAINT ab_pk PRIMARY KEY (a, b); ALTER TABLE rep_same DROP CONSTRAINT rep_same_pkey; ALTER TABLE rep_same ADD PRIMARY KEY (a); ALTER TABLE rep_renamed_new DROP CONSTRAINT rep_renamed_new_pkey; ALTER TABLE rep_renamed_new ADD CONSTRAINT rep_renamed_new_pk2 PRIMARY KEY (a); ALTER INDEX rep_renamed_same_pkey RENAME TO rep_renamed_same_pk2; ALTER TABLE rep_reused DROP CONSTRAINT rep_reused_pkey; ALTER TABLE rep_reused ADD CONSTRAINT rep_reused_pk2 PRIMARY KEY (a); ALTER INDEX rep_reused_ix RENAME TO rep_reused_pkey; DROP TABLE rep_fk_child; ALTER TABLE rep_fk_parent DROP CONSTRAINT rep_fk_parent_pkey; ALTER TABLE rep_fk_parent ADD PRIMARY KEY (id); DROP INDEX rep_pk_vac_ix; ALTER INDEX rep_pk_vac_pkey RENAME TO rep_pk_vac_ix; DROP INDEX rep_comp_old; ALTER INDEX rep_comp_u RENAME TO rep_comp_old; DROP SEQUENCE rep_seq_q; ALTER VIEW rep_view_v RENAME TO rep_seq_q; INSERT INTO rep_comp_ix VALUES (1, 2)")?.results.len() == 27
+        let pk_diff = std.json.encode(changes(mut e, 9, .Branch { id: 0, at: .Head }, .Branch { id: fork, at: .Head })?.rhs)
+        assert pk_diff.contains("\"imm_pk\",[[\"k\",\"integer\",\"primary_key\"]]") &&
+            pk_diff.contains("\"def_pk\",[[\"k\",\"integer\",\"primary_key_deferred\"]]") &&
+            pk_diff.contains("[\"create_table\",\"single_col_pk\",[[\"a\",\"integer\",\"primary_key_deferred\"],[\"b\",\"integer\",\"not_null\"]]]") &&
+            pk_diff.contains("[\"create_table\",\"comp_def_pk\",[[\"a\",\"integer\",\"not_null\"],[\"b\",\"integer\",\"not_null\"]]]") &&
+            pk_diff.contains("[\"add_primary_key\",\"comp_def_pk\",\"comp_def_pk_pkey\",\"a, b\",\"DEFERRABLE INITIALLY DEFERRED\"]") &&
+            pk_diff.contains("[\"create_unique_index\",\"comp_def_pk\",\"comp_created_u\",[\"a\",\"b\"]]") &&
+            pk_diff.contains("[\"drop_primary_key\",\"rep_inline\",\"rep_inline_pkey\"]") &&
+            pk_diff.contains("[\"add_column\",\"rep_inline\",\"b\",\"integer\",\"primary_key\"]") &&
+            !pk_diff.contains("[\"add_primary_key\",\"rep_inline\"") &&
+            pk_diff.contains("[\"drop_primary_key\",\"rep_comp\",\"rep_comp_pkey\"]") &&
+            pk_diff.contains("[\"add_primary_key\",\"rep_comp\",\"ab_pk\",\"a, b\"]") &&
+            !pk_diff.contains("\"rename_index\",\"rep_comp\"") &&
+            pk_diff.contains("[\"drop_primary_key\",\"rep_same\",\"rep_same_pkey\"]") &&
+            pk_diff.contains("[\"add_primary_key\",\"rep_same\",\"rep_same_pkey\",\"a\"]") &&
+            pk_diff.contains("[\"drop_primary_key\",\"rep_renamed_new\",\"rep_renamed_new_pkey\"]") &&
+            pk_diff.contains("[\"add_primary_key\",\"rep_renamed_new\",\"rep_renamed_new_pk2\",\"a\"]") &&
+            !pk_diff.contains("\"rename_index\",\"rep_renamed_new\"") &&
+            pk_diff.contains("[\"rename_index\",\"rep_renamed_same\",\"rep_renamed_same_pkey\",\"rep_renamed_same_pk2\"]") &&
+            !pk_diff.contains("\"drop_primary_key\",\"rep_renamed_same\"") &&
+            pk_diff.contains("[\"drop_primary_key\",\"rep_reused\",\"rep_reused_pkey\"]") &&
+            pk_diff.contains("[\"rename_index\",\"rep_reused\",\"rep_reused_ix\",\"rep_reused_pkey\"]") &&
+            pk_diff.contains("[\"add_primary_key\",\"rep_reused\",\"rep_reused_pk2\",\"a\"]") &&
+            !pk_diff.contains("[\"drop_primary_key\",\"rep_pk_vac\"") &&
+            !pk_diff.contains("[\"drop_foreign_key\",\"rep_pk_vac_child\"") &&
+            pk_diff.contains("[\"drop_index\",\"rep_pk_vac\",\"rep_pk_vac_ix\",\"id\"]") &&
+            pk_diff.contains("[\"rename_index\",\"rep_pk_vac\",\"rep_pk_vac_pkey\",\"rep_pk_vac_ix\"]") &&
+            !pk_diff.contains("[\"drop_index\",\"rep_comp_ix\",\"rep_comp_u\"") &&
+            pk_diff.contains("[\"drop_index\",\"rep_comp_ix\",\"rep_comp_old\",\"a\"]") &&
+            pk_diff.contains("[\"rename_index\",\"rep_comp_ix\",\"rep_comp_u\",\"rep_comp_old\"]") &&
+            pk_diff.contains("[\"drop_sequence\",\"rep_seq_q\"]") &&
+            pk_diff.contains("[\"rename_view\",\"rep_view_v\",\"rep_seq_q\"]") &&
+            !pk_diff.contains("[\"create_table\",\"rep_seq_q\"") &&
+            !pk_diff.contains("\"rep_rev_fk\"")
+        let drop_child_pos = std.text.find(pk_diff, "[\"drop_table\",\"rep_fk_child\"]") ?? 0
+        let drop_parent_pk_pos = std.text.find(pk_diff, "[\"drop_primary_key\",\"rep_fk_parent\",\"rep_fk_parent_pkey\"]") ?? 0
+        let drop_reused_pk_pos = std.text.find(pk_diff, "[\"drop_primary_key\",\"rep_reused\",\"rep_reused_pkey\"]") ?? 0
+        let rename_reused_ix_pos = std.text.find(pk_diff, "[\"rename_index\",\"rep_reused\",\"rep_reused_ix\",\"rep_reused_pkey\"]") ?? 0
+        let drop_vac_ix_pos = std.text.find(pk_diff, "[\"drop_index\",\"rep_pk_vac\",\"rep_pk_vac_ix\",\"id\"]") ?? 0
+        let rename_vac_pk_pos = std.text.find(pk_diff, "[\"rename_index\",\"rep_pk_vac\",\"rep_pk_vac_pkey\",\"rep_pk_vac_ix\"]") ?? 0
+        let drop_comp_old_pos = std.text.find(pk_diff, "[\"drop_index\",\"rep_comp_ix\",\"rep_comp_old\",\"a\"]") ?? 0
+        let rename_comp_u_pos = std.text.find(pk_diff, "[\"rename_index\",\"rep_comp_ix\",\"rep_comp_u\",\"rep_comp_old\"]") ?? 0
+        let drop_seq_q_pos = std.text.find(pk_diff, "[\"drop_sequence\",\"rep_seq_q\"]") ?? 0
+        let rename_view_seq_pos = std.text.find(pk_diff, "[\"rename_view\",\"rep_view_v\",\"rep_seq_q\"]") ?? 0
+        assert drop_child_pos > 0 && drop_parent_pk_pos > drop_child_pos &&
+            drop_reused_pk_pos > 0 && rename_reused_ix_pos > drop_reused_pk_pos &&
+            drop_vac_ix_pos > 0 && rename_vac_pk_pos > drop_vac_ix_pos &&
+            drop_comp_old_pos > 0 && rename_comp_u_pos > drop_comp_old_pos &&
+            drop_seq_q_pos > 0 && rename_view_seq_pos > drop_seq_q_pos
+        // Cycle swaps (table<->PK, PK<->PK with earlier-sorting transitive projection child views, non-dependent grouped views, view<->PK swaps, fresh projection view chains, PK<->partial UNIQUE), FK-name vacated PK rename, and "a, b" vs (a, b) index columns.
+        assert s.query(mut e,10,"CREATE TABLE cyc_tbl(k int PRIMARY KEY); CREATE TABLE cyc_p(id int PRIMARY KEY, v int); CREATE TABLE cyc_q(id int PRIMARY KEY, v int); CREATE VIEW cyc_vp AS SELECT v FROM cyc_p GROUP BY id; CREATE VIEW cyc_vq AS SELECT v FROM cyc_q GROUP BY id; CREATE VIEW cyc_avp_child AS SELECT * FROM cyc_vp; CREATE VIEW cyc_vp_free AS SELECT id, count(*) FROM cyc_p GROUP BY id; CREATE TABLE self_sw(id int PRIMARY KEY, v int); CREATE VIEW self_sw_v AS SELECT v FROM self_sw GROUP BY id; CREATE TABLE z_sw(id int PRIMARY KEY, v int); CREATE VIEW z_sw_v AS SELECT v FROM z_sw GROUP BY id; CREATE VIEW a_sw_child AS SELECT * FROM z_sw_v; CREATE TABLE cyc_part(k int PRIMARY KEY, active boolean); CREATE UNIQUE INDEX cyc_part_u ON cyc_part(k) WHERE active; CREATE SEQUENCE fk_vac_q; CREATE TABLE fk_vac_c(id int PRIMARY KEY, p int CONSTRAINT fk_vac_q REFERENCES rep_fk_parent(id))")?.results.len() == 16
+        let fork2 = e.manage(11, .Fork { branch: 0, at: .Head, name: [8] })?
+        let fs2 = Session.new(fork2)
+        assert fs2.query(mut e,12,"ALTER TABLE cyc_tbl RENAME TO cyc_tmp; ALTER INDEX cyc_tbl_pkey RENAME TO cyc_tbl; ALTER TABLE cyc_tmp RENAME TO cyc_tbl_pkey; ALTER INDEX cyc_p_pkey RENAME TO cyc_pk_tmp; ALTER INDEX cyc_q_pkey RENAME TO cyc_p_pkey; ALTER INDEX cyc_pk_tmp RENAME TO cyc_q_pkey; ALTER VIEW self_sw_v RENAME TO self_sw_tmp; ALTER INDEX self_sw_pkey RENAME TO self_sw_v; ALTER VIEW self_sw_tmp RENAME TO self_sw_pkey; ALTER VIEW a_sw_child RENAME TO a_sw_tmp; ALTER INDEX z_sw_pkey RENAME TO a_sw_child; ALTER VIEW a_sw_tmp RENAME TO z_sw_pkey; ALTER INDEX cyc_part_pkey RENAME TO cyc_part_tmp; ALTER INDEX cyc_part_u RENAME TO cyc_part_pkey; ALTER INDEX cyc_part_tmp RENAME TO cyc_part_u; DROP SEQUENCE fk_vac_q; ALTER TABLE fk_vac_c DROP CONSTRAINT fk_vac_q; ALTER INDEX fk_vac_c_pkey RENAME TO fk_vac_q; CREATE TABLE comma_cols(a int, b int, \"a, b\" int); CREATE INDEX comma_single ON comma_cols(\"a, b\"); CREATE INDEX comma_pair ON comma_cols(a, b); CREATE VIEW fresh_v AS SELECT * FROM rep_pk_vac; CREATE VIEW a_fresh_child AS SELECT * FROM fresh_v")?.results.len() == 23
+        let cyc_diff = std.json.encode(changes(mut e, 13, .Branch { id: 0, at: .Head }, .Branch { id: fork2, at: .Head })?.rhs)
+        let p1 = std.text.find(cyc_diff, "[\"drop_primary_key\",\"cyc_tbl\",\"cyc_tbl_pkey\"]") ?? 0
+        let p2 = std.text.find(cyc_diff, "[\"rename_table\",\"cyc_tbl\",\"cyc_tbl_pkey\"]") ?? 0
+        let p3 = std.text.find(cyc_diff, "[\"add_primary_key\",\"cyc_tbl_pkey\",\"cyc_tbl\",\"k\"]") ?? 0
+        assert p1 > 0 && p2 > p1 && p3 > p2
+        let vp_child_drop = std.text.find(cyc_diff, "[\"drop_table\",\"cyc_avp_child\"]") ?? 0
+        let vp_drop = std.text.find(cyc_diff, "[\"drop_table\",\"cyc_vp\"]") ?? 0
+        let p_pk_drop = std.text.find(cyc_diff, "[\"drop_primary_key\",\"cyc_p\",\"cyc_p_pkey\"]") ?? 0
+        let q_pk_ren = std.text.find(cyc_diff, "[\"rename_index\",\"cyc_q\",\"cyc_q_pkey\",\"cyc_p_pkey\"]") ?? 0
+        let p_pk_add = std.text.find(cyc_diff, "[\"add_primary_key\",\"cyc_p\",\"cyc_q_pkey\",\"id\"]") ?? 0
+        let vp_create = std.text.find(cyc_diff, "[\"create_view\",\"cyc_vp\"") ?? 0
+        let vp_child_create = std.text.find(cyc_diff, "[\"create_view\",\"cyc_avp_child\",[[\"v\",\"integer\",\"nullable\"]],\"cyc_vp\",[1]]") ?? 0
+        assert vp_child_drop > 0 && vp_drop > vp_child_drop && p_pk_drop > vp_drop &&
+            q_pk_ren > p_pk_drop && p_pk_add > q_pk_ren && vp_create > p_pk_add && vp_child_create > vp_create &&
+            !cyc_diff.contains("[\"create_table\",\"cyc_avp_child\"") &&
+            !cyc_diff.contains("\"cyc_vp_free\"")
+        let sw_v_drop = std.text.find(cyc_diff, "[\"drop_table\",\"self_sw_v\"]") ?? 0
+        let sw_pk_drop = std.text.find(cyc_diff, "[\"drop_primary_key\",\"self_sw\",\"self_sw_pkey\"]") ?? 0
+        let sw_pk_add = std.text.find(cyc_diff, "[\"add_primary_key\",\"self_sw\",\"self_sw_v\",\"id\"]") ?? 0
+        let sw_v_create = std.text.find(cyc_diff, "[\"create_view\",\"self_sw_pkey\"") ?? 0
+        assert sw_v_drop > 0 && sw_pk_drop > sw_v_drop && sw_pk_add > sw_pk_drop && sw_v_create > sw_pk_add &&
+            !cyc_diff.contains("[\"drop_table\",\"self_sw_pkey\"]") &&
+            !cyc_diff.contains("\"rename_view\",\"self_sw_v\"")
+        let zsw_child_drop = std.text.find(cyc_diff, "[\"drop_table\",\"a_sw_child\"]") ?? 0
+        let zsw_v_drop = std.text.find(cyc_diff, "[\"drop_table\",\"z_sw_v\"]") ?? 0
+        let zsw_pk_drop = std.text.find(cyc_diff, "[\"drop_primary_key\",\"z_sw\",\"z_sw_pkey\"]") ?? 0
+        let zsw_pk_add = std.text.find(cyc_diff, "[\"add_primary_key\",\"z_sw\",\"a_sw_child\",\"id\"]") ?? 0
+        let zsw_v_create = std.text.find(cyc_diff, "[\"create_view\",\"z_sw_v\"") ?? 0
+        let zsw_child_create = std.text.find(cyc_diff, "[\"create_view\",\"z_sw_pkey\",[[\"v\",\"integer\",\"nullable\"]],\"z_sw_v\",[1]]") ?? 0
+        assert zsw_child_drop > 0 && zsw_v_drop > zsw_child_drop && zsw_pk_drop > zsw_v_drop &&
+            zsw_pk_add > zsw_pk_drop && zsw_v_create > zsw_pk_add && zsw_child_create > zsw_v_create &&
+            !cyc_diff.contains("[\"drop_table\",\"z_sw_pkey\"]") &&
+            !cyc_diff.contains("\"rename_view\",\"a_sw_child\"")
+        let fresh_v_create = std.text.find(cyc_diff, "[\"create_view\",\"fresh_v\",[[\"id\",\"integer\",\"nullable\"],[\"v\",\"integer\",\"nullable\"]],\"rep_pk_vac\",[1,2]]") ?? 0
+        let fresh_child_create = std.text.find(cyc_diff, "[\"create_view\",\"a_fresh_child\",[[\"id\",\"integer\",\"nullable\"],[\"v\",\"integer\",\"nullable\"]],\"fresh_v\",[1,2]]") ?? 0
+        assert fresh_v_create > 0 && fresh_child_create > fresh_v_create &&
+            !cyc_diff.contains("[\"create_table\",\"fresh_v\"")
+        let part_drop = std.text.find(cyc_diff, "[\"drop_index\",\"cyc_part\",\"cyc_part_u\",\"k\"]") ?? 0
+        let part_ren = std.text.find(cyc_diff, "[\"rename_index\",\"cyc_part\",\"cyc_part_pkey\",\"cyc_part_u\"]") ?? 0
+        let part_create = std.text.find(cyc_diff, "[\"create_unique_index\",\"cyc_part\",\"cyc_part_pkey\",\"k\",\"cyc_part_pkey UNIQUE INDEX (k) WHERE active\"]") ?? 0
+        assert part_drop > 0 && part_ren > part_drop && part_create > part_ren
+        let fk_seq_drop = std.text.find(cyc_diff, "[\"drop_sequence\",\"fk_vac_q\"]") ?? 0
+        let fk_con_drop = std.text.find(cyc_diff, "[\"drop_foreign_key\",\"fk_vac_c\",\"fk_vac_q\"]") ?? 0
+        let fk_pk_ren = std.text.find(cyc_diff, "[\"rename_index\",\"fk_vac_c\",\"fk_vac_c_pkey\",\"fk_vac_q\"]") ?? 0
+        assert fk_seq_drop > 0 && fk_con_drop > fk_seq_drop && fk_pk_ren > fk_con_drop
+        assert cyc_diff.contains("[\"create_index\",\"comma_cols\",\"comma_single\",\"a, b\"]") &&
+            cyc_diff.contains("[\"create_index\",\"comma_cols\",\"comma_pair\",[\"a\",\"b\"]]")
+    }
+}
+
+@tag("native")
+test "moving rows out of a partial index fails the serializable pivot on its next predicate read" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let setup = "CREATE TABLE x(i int, v int); CREATE INDEX x_i ON x(i) WHERE v=1; INSERT INTO x (SELECT generate_series(1,2),1)"
+        assert a.query(mut e,1,setup)?.results == [.Command("CREATE TABLE"),.Command("CREATE INDEX"),.Command("INSERT 0 2")]
+        let start = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        assert a.query(mut e,2,start)?.state == .InTrans
+        assert b.query(mut e,3,start)?.state == .InTrans
+        let predicate = "SELECT * FROM x WHERE v=1"
+        assert a.query(mut e,4,predicate)?.results[0] is .Rows { rows, .. } && rows.len() == 2
+        assert a.query(mut e,5,"UPDATE x SET v=2 WHERE v=1 AND i=1")?.results == [.Command("UPDATE 1")]
+        assert b.query(mut e,6,"UPDATE x SET v=2 WHERE v=1 AND i=2")?.results == [.Command("UPDATE 1")]
+        assert a.query(mut e,7,"COMMIT")?.state == .Idle
+        assert b.query(mut e,8,predicate)?.results[0] is .Failure(Diagnostic { code: "40001", .. })
+        assert b.query(mut e,9,"ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "scalar write subqueries see prior writes and enforce cardinality" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE TABLE src(i int); CREATE TABLE dst(i int); INSERT INTO dst VALUES((SELECT i FROM src))"
+        assert s.query(mut e,1,setup)?.results == [.Command("CREATE TABLE"),.Command("CREATE TABLE"),.Command("INSERT 0 1")]
+        assert s.query(mut e,2,"SELECT * FROM dst")?.results[0] is .Rows { rows, .. } && rows == [[.None]]
+        assert s.query(mut e,3,"INSERT INTO src VALUES(9); UPDATE dst SET i=(SELECT i FROM src)")?.results == [.Command("INSERT 0 1"),.Command("UPDATE 1")]
+        assert s.query(mut e,4,"SELECT * FROM dst")?.results[0] is .Rows { rows, .. } && rows == [[.Some("9")]]
+        assert s.query(mut e,5,"INSERT INTO src VALUES(10)")?.results == [.Command("INSERT 0 1")]
+        assert s.query(mut e,6,"INSERT INTO dst VALUES((SELECT i FROM src))")?.results[0] is .Failure(Diagnostic { code: "21000", .. })
+        assert s.query(mut e,7,"UPDATE dst SET i=(SELECT i FROM src) WHERE i=999")?.results == [.Command("UPDATE 0")]
+        assert s.query(mut e,8,"CREATE TABLE empty_dst(i int); UPDATE empty_dst SET i=(SELECT i FROM src)")?.results ==
+            [.Command("CREATE TABLE"), .Command("UPDATE 0")]
+        assert s.query(mut e,9,"UPDATE dst SET i=(SELECT i FROM src) WHERE i=9")?.results[0] is .Failure(Diagnostic { code: "21000", .. })
+        // Multi-row INSERT evaluates VALUES subqueries per row, preserving earlier row errors and SERIAL allocations.
+        assert s.query(mut e,10,"CREATE TABLE ser_dst(id serial, v int NOT NULL)")?.results == [.Command("CREATE TABLE")]
+        assert s.query(mut e,11,"INSERT INTO ser_dst(v) VALUES (NULL), ((SELECT i FROM src))")?.results[0] is .Failure(Diagnostic { code: "23502", .. })
+        assert s.query(mut e,12,"INSERT INTO ser_dst(v) VALUES (100), ((SELECT i FROM src))")?.results[0] is .Failure(Diagnostic { code: "21000", .. })
+        assert s.query(mut e,13,"INSERT INTO ser_dst(v) VALUES (200)")?.results == [.Command("INSERT 0 1")]
+        assert s.query(mut e,14,"SELECT id, v FROM ser_dst")?.results[0] is .Rows { rows: ser_rows, .. } &&
+            ser_rows == [[.Some("3"), .Some("200")]]
+    }
+}
+
+@tag("native")
+test "NOT VALID and VALIDATE foreign key locks, sequence DDL locks, portal nextval and REINDEX" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        // Portal Execute(limit=1) draws only one sequence value and streams partial rows on MAXVALUE.
+        assert a.query_live(mut e,"CREATE SEQUENCE seq MAXVALUE 3")?.results == [.Command("CREATE SEQUENCE")]
+        assert a.query_live(mut e,"ALTER SEQUENCE seq RESTART WITH 1 MAXVALUE 2")?.results == [.Command("ALTER SEQUENCE")]
+        assert a.parse_live(mut e,"SELECT nextval('seq') FROM generate_series(1, 3)")?.results[0] is .Rows { rows: d1, .. } && d1.is_empty()
+        assert a.resolve_live(mut e,.Some(0))?.results[0] is .Rows { rows: d2, .. } && d2.is_empty()
+        let p1 = a.execute_live(mut e,1)?
+        assert p1.suspended && p1.results[0] is .Rows { rows: p1_rows, .. } && p1_rows == [[.Some("1")]]
+        assert a.close_live(mut e,true)?.results == [.Empty]
+        assert a.sync_reply(mut e)?.state == .Idle
+        assert a.query_live(mut e,"SELECT nextval('seq')")?.results[0] is .Rows { rows: after_close, .. } && after_close == [[.Some("2")]]
+        assert a.query_live(mut e,"ALTER SEQUENCE seq RESTART WITH 2 MAXVALUE 2")?.results == [.Command("ALTER SEQUENCE")]
+        assert a.parse_live(mut e,"SELECT nextval('seq') FROM generate_series(1, 3)")?.results[0] is .Rows { rows: d3, .. } && d3.is_empty()
+        assert a.resolve_live(mut e,.Some(0))?.results[0] is .Rows { rows: d4, .. } && d4.is_empty()
+        let p_err = a.execute_live(mut e,2)?
+        assert p_err.results[0] is .Failure(Diagnostic { code: "2200H", .. }) &&
+            p_err.prefix is .Some(pref) && pref.rows == [[.Some("2")]]
+        assert a.sync_reply(mut e)?.state == .Idle
+        assert a.query_live(mut e,"ALTER SEQUENCE seq RESTART WITH 1 MAXVALUE 3")?.results == [.Command("ALTER SEQUENCE")]
+        assert a.query_live(mut e,"CREATE TABLE bp(p point); INSERT INTO bp VALUES('1,2'); CREATE INDEX bp_g ON bp USING gist(p)")?.results.len() == 3
+        assert a.query_live(mut e,"SET enable_indexscan = off; SET enable_bitmapscan = off; BEGIN")?.results.len() == 3
+        assert a.parse_live(mut e,"SELECT p FROM bp WHERE p <@ box '(0,0),(5,5)'",[],"g")?.results[0] is .Rows { .. }
+        assert a.resolve_live(mut e,.Some(0),.{},"g","gp")?.results[0] is .Rows { .. }
+        assert a.sync_reply(mut e)?.state == .InTrans
+        assert a.query_live(mut e,"RESET enable_indexscan; RESET enable_bitmapscan; DROP INDEX bp_g")?.results ==
+            [.Command("RESET"),.Command("RESET"),.Command("DROP INDEX")]
+        assert a.execute_live(mut e,0,"gp")?.results[0] is .Rows { rows: bound_heap, .. } && bound_heap == [[.Some("(1,2)")]]
+        assert a.sync_reply(mut e)?.state == .InTrans
+        assert a.query_live(mut e,"COMMIT")?.state == .Idle
+
+        assert a.query(mut e,1,"CREATE TABLE p(k int PRIMARY KEY); INSERT INTO p VALUES(1); CREATE TABLE ch(k int); INSERT INTO ch VALUES(1)")?.results ==
+            [.Command("CREATE TABLE"),.Command("INSERT 0 1"),.Command("CREATE TABLE"),.Command("INSERT 0 1")]
+        // ShareRowExclusiveLock on NOT VALID FK is compatible with FOR KEY SHARE (RowShareLock)
+        // while blocking concurrent RowExclusiveLock writes until commit.
+        assert b.query(mut e,2,"BEGIN; SELECT k FROM p WHERE k=1 FOR KEY SHARE; SELECT k FROM ch WHERE k=1 FOR KEY SHARE")?.state == .InTrans
+        assert a.query(mut e,3,"BEGIN; ALTER TABLE ch ADD CONSTRAINT ch_fk FOREIGN KEY(k) REFERENCES p(k) NOT VALID")?.results ==
+            [.Command("BEGIN"),.Command("ALTER TABLE")]
+        assert c.query(mut e,4,"INSERT INTO ch VALUES(1)")?.waiting
+        assert a.query(mut e,5,"COMMIT")?.state == .Idle
+        assert c.resume(mut e,6)?.results == [.Command("INSERT 0 1")]
+        assert b.query(mut e,7,"COMMIT")?.state == .Idle
+        // ShareUpdateExclusiveLock on VALIDATE CONSTRAINT allows concurrent reads and writes.
+        assert a.query(mut e,8,"BEGIN; ALTER TABLE ch VALIDATE CONSTRAINT ch_fk")?.results == [.Command("BEGIN"),.Command("ALTER TABLE")]
+        assert b.query(mut e,9,"SELECT count(*) FROM ch")?.results[0] is .Rows { rows, .. } && rows == [[.Some("2")]]
+        assert c.query(mut e,10,"INSERT INTO ch VALUES(1)")?.results == [.Command("INSERT 0 1")]
+        assert a.query(mut e,11,"COMMIT")?.state == .Idle
+
+        // Sequence DDL ShareRowExclusiveLock blocks concurrent nextval across rollback and commit.
+        assert a.query(mut e,13,"BEGIN; ALTER SEQUENCE seq MAXVALUE 2")?.results == [.Command("BEGIN"),.Command("ALTER SEQUENCE")]
+        assert b.query(mut e,14,"SELECT nextval('seq')")?.waiting
+        assert a.query(mut e,15,"ROLLBACK")?.state == .Idle
+        assert b.resume(mut e,16)?.results[0] is .Rows { rows: seq_r1, .. } && seq_r1 == [[.Some("1")]]
+        assert b.query(mut e,17,"SELECT nextval('seq')")?.results[0] is .Rows { rows: seq_r2, .. } && seq_r2 == [[.Some("2")]]
+        assert b.query(mut e,18,"SELECT nextval('seq')")?.results[0] is .Rows { rows: seq_r3, .. } && seq_r3 == [[.Some("3")]]
+
+        // REINDEX TABLE CONCURRENTLY rebuilds corrupted secondary index postings.
+        assert a.query(mut e,20,"CREATE TABLE ri(k int PRIMARY KEY, v int); CREATE INDEX ri_v ON ri(v); INSERT INTO ri VALUES(1, 10); CREATE VIEW ri_view AS SELECT * FROM ri")?.results ==
+            [.Command("CREATE TABLE"),.Command("CREATE INDEX"),.Command("INSERT 0 1"),.Command("CREATE VIEW")]
+        let raw_tx = e.begin(0,.ReadCommitted,false)?
+        e.start_at(raw_tx,21)?
+        let post_group = catalog.postings("ri", "ri_v", .Int4)?
+        let erased = 0u64
+        for entry in e.scan(raw_tx, post_group.lower, post_group.upper)? {
+            let _ = e.lock(raw_tx, entry.key, .Wait)?
+            e.stage(raw_tx, .{ key: entry.key.clone(), value: .None })?
+            erased += 1
+        }
+        assert erased == 1
+        e.end_statement(raw_tx)?
+        let _ = e.commit_tx(raw_tx,21)?
+        assert a.query(mut e,22,"SELECT k FROM ri WHERE v = 10")?.results[0] is .Rows { rows: missing_idx, .. } && missing_idx.is_empty()
+        assert a.query(mut e,23,"SET enable_indexscan = off; SET enable_bitmapscan = off; SELECT k FROM ri WHERE v = 10; RESET enable_indexscan; RESET enable_bitmapscan")?.results[2] is .Rows { rows: heap_hit, .. } && heap_hit == [[.Some("1")]]
+        assert a.query(mut e,24,"BEGIN; REINDEX TABLE CONCURRENTLY ri")?.results[1] is .Failure(Diagnostic { code: "25001", .. })
+        assert a.query(mut e,25,"ROLLBACK")?.state == .Idle
+        assert a.query(mut e,26,"REINDEX TABLE ri_view")?.results[0] is .Failure(Diagnostic { code: "42809", .. })
+        assert a.query(mut e,27,"REINDEX TABLE CONCURRENTLY ri")?.results == [.Command("REINDEX")]
+        assert a.query(mut e,28,"SELECT k FROM ri WHERE v = 10")?.results[0] is .Rows { rows: rebuilt_hit, .. } && rebuilt_hit == [[.Some("1")]]
+        // A concurrent DELETE committing while REINDEX waits must never resurrect deleted mappings.
+        assert a.query(mut e,29,"INSERT INTO ri VALUES(2, 20)")?.results == [.Command("INSERT 0 1")]
+        assert b.query(mut e,30,"BEGIN; DELETE FROM ri WHERE k = 1")?.state == .InTrans
+        assert a.query(mut e,31,"REINDEX TABLE ri")?.waiting
+        assert b.query(mut e,32,"COMMIT")?.state == .Idle
+        assert a.resume(mut e,33)?.results == [.Command("REINDEX")]
+        assert a.query(mut e,34,"SELECT k FROM ri WHERE k = 1")?.results[0] is .Rows { rows: del_pk, .. } && del_pk.is_empty()
+        assert a.query(mut e,35,"SELECT k FROM ri WHERE v = 10")?.results[0] is .Rows { rows: del_sec, .. } && del_sec.is_empty()
+        assert a.query(mut e,36,"SELECT k FROM ri WHERE k = 2")?.results[0] is .Rows { rows: kept_pk, .. } && kept_pk == [[.Some("2")]]
+        assert b.query(mut e,37,"BEGIN; DELETE FROM ri WHERE k = 2")?.state == .InTrans
+        assert a.query(mut e,38,"REINDEX TABLE CONCURRENTLY ri")?.waiting
+        assert b.query(mut e,39,"COMMIT")?.state == .Idle
+        assert a.resume(mut e,40)?.results == [.Command("REINDEX")]
+        assert a.query(mut e,41,"SELECT k FROM ri WHERE k = 2")?.results[0] is .Rows { rows: del_conc, .. } && del_conc.is_empty()
+        // FOR UPDATE followed by concurrent REINDEX and then DELETE must serialize without deadlocking.
+        assert a.query(mut e,42,"INSERT INTO ri VALUES(3, 30)")?.results == [.Command("INSERT 0 1")]
+        assert b.query(mut e,43,"BEGIN; SELECT k FROM ri WHERE k = 3 FOR UPDATE")?.state == .InTrans
+        assert a.query(mut e,44,"REINDEX TABLE CONCURRENTLY ri")?.waiting
+        assert b.query(mut e,45,"DELETE FROM ri WHERE k = 3; COMMIT")?.results == [.Command("DELETE 1"), .Command("COMMIT")]
+        assert a.resume(mut e,46)?.results == [.Command("REINDEX")]
+        assert a.query(mut e,47,"SELECT k FROM ri WHERE k = 3")?.results[0] is .Rows { rows: no_deadlock, .. } && no_deadlock.is_empty()
+    }
+}

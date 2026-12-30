@@ -61,7 +61,7 @@ tlc_jobs=$(nproc 2>/dev/null || echo 2)
 if (( tlc_jobs > 6 )); then tlc_jobs=6; fi
 tlc_models=()
 tlc_pids=()
-for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SerialPivot SafeSnapshot TupleLockChain SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart ArchiveClose Quorum Handoff PeerDecision TcpDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SerialPivot SafeSnapshot TupleLockChain AsyncNotify SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart ArchiveClose Quorum Handoff PeerDecision TcpDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     tlc_models+=("$model")
     mkdir -p "$work/tlc-$model"
     cp "$model.tla" "$model.cfg" "$work/tlc-$model/"
@@ -183,6 +183,13 @@ done
 for witness in 'keyshare retains pre-commit snapshot' 'conflicting key update aborts rr/s with 40001' 'conflicting key update skips row under rc' 'conflicting update triggers rc epq' 'traversed keyshare blocks follow-up delete'; do
     grep -Fxq "\"$witness\"" "$work/TupleLockChain.log" || {
         echo "Missing TupleLockChain witness: $witness" >&2
+        exit 1
+    }
+done
+
+for witness in 'committed notify delivered in order' 'savepoint rollback discards inner notify' 'uncommitted listen isolated before commit'; do
+    grep -Fxq "\"$witness\"" "$work/AsyncNotify.log" || {
+        echo "Missing AsyncNotify witness: $witness" >&2
         exit 1
     }
 done

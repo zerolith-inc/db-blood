@@ -26,7 +26,11 @@ priv fn column_names(table: catalog.Table) -> ColumnNames {
 priv fn append_column(mut table: catalog.Table, col: parser.Column, mut known: ColumnNames) fails { Diagnostic } {
     if system_column(col.name).is_some() || !known.names.insert(col.name.clone()) { fail Diagnostic { code: "42701" } }
     if known.primary && col.primary { fail Diagnostic { code: "42P16" } }
-    if col.primary { known.primary = true }
+    if col.primary {
+        known.primary = true
+        table.primary_deferrable = col.primary_deferrable
+        table.primary_deferred = col.primary_deferred
+    }
     if table.columns.len()+table.dropped.len() >= 1600 { fail Diagnostic { code: "54011" } }
     let field = column_field(col)
     field.primary = col.primary
@@ -182,6 +186,7 @@ priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails
         .Select { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessShare),
         .Create { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .AddReference { table, schema, .. } => (schema.clone(), table.clone(), .TableShareRowExclusive),
+        .AlterColumn { table, schema, action: .Validate, .. } => (schema.clone(), table.clone(), .TableShareUpdateExclusive),
         .Add { table, schema, .. } | .AlterColumn { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .Index { table, schema, .. } => (schema.clone(), table.clone(), .TableShare),
         .Merge(schema,table,_) | .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
@@ -232,13 +237,26 @@ priv fn decode_table_schema(name: str, bytes: Vec<u8>) -> catalog.Table fails { 
 
 priv fn cached_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32,
     mut cache: SchemaCache) -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let (schema, _) = portal_schema(mut e, tx, name, key, position, false, .None, mut cache)?
+    schema
+}
+
+priv fn portal_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32,
+    keep_raw: bool, bound: Option<Box<BoundSelect>>, mut cache: SchemaCache)
+    -> (catalog.Table, Vec<u8>) fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let bytes = load_schema_bytes(mut e, tx, key, position)?
-    if cache.tables.get_view(name) is .Some(entry) && entry.0 == bytes { return entry.1.clone() }
+    if !keep_raw && bound is .Some(plan) && plan.view().key == key && plan.view().raw == bytes {
+        return (plan.view().schema.clone(), [])
+    }
+    if cache.tables.get_view(name) is .Some(entry) && entry.0 == bytes {
+        return (entry.1.clone(), if keep_raw { move bytes } else { [] })
+    }
     let schema = decode_table_schema(name, bytes)?
     if cache.tables.len() >= 8 { cache.tables.clear() }
+    let kept = if keep_raw { bytes.clone() } else { [] }
     cache.tables.insert(name.clone(), (move bytes, schema.clone()))
     cache.owner = ""
-    schema
+    (schema, kept)
 }
 
 priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32)
@@ -303,32 +321,15 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         return .Some(result)
     }
     if stmt is .Catalog(query) {
-        if phase == .Simple && params.decoded.simple is .Some((prior, fields, cells)) && prior == query {
+        if phase == .Parse && (try query.get("fromClause")) is .Err(_) {
+            try { infer_query_parameters(query, .{}, mut params)? } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+        }
+        if phase == .Simple && setting(s, "extra_float_digits").is_none() && params.decoded.simple is .Some((prior, fields, cells)) && prior == query {
             e.start_at(tx, now)?
             for i in 0..fields.len() { fetch.sources.push(i) }
             fetch.data.push(.{ id: 0, values: cells.clone() })
             let result = take_rows(mut fetch, fields)?
             e.end_statement(tx)?
-            return .Some(move result)
-        }
-        if params.constants.is_some() || params.projection.is_some() {
-            if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
-            let (fields, cells) = if params.projection is .Some((columns, expressions)) {
-                // Preserve Bind-time conversion and arithmetic errors.
-                let row = if phase == .Describe { [] } else { projection_cells(s, expressions, params.values)? }
-                (columns.clone(), move row)
-            } else {
-                let .Some((columns, row)) = params.constants else { fail catalog.Error.Corrupt }
-                (columns.clone(), if analyzing(phase) { [] } else { row.clone() })
-            }
-            let result: Output = if analyzing(phase) {
-                .Rows { tag: "", fields: move fields, rows: [], path: .Heap }
-            } else {
-                for i in 0..fields.len() { fetch.sources.push(i) }
-                fetch.data.push(.{ id: 0, values: move cells })
-                take_rows(mut fetch, fields)?
-            }
-            if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
             return .Some(move result)
         }
         let resumed = parser.has_modifying_cte(query) && e.resume_write(tx)?
@@ -338,6 +339,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
         }
         let changes = modifying_ctes(mut e,s,now,query,phase,mut params,mut refs,mut command_started)?
+        if !fetch.bound_scan { fetch.bitmap_only = !direct_index_enabled(s) && bitmap_scan_enabled(s) }
         let (result, bound_indexes) = catalog_bound_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
             phase is .Bind(_) && s.target is .Live(_), phase == .Parse, phase == .Simple)?
         if binding is .Reads(bound) {
@@ -345,7 +347,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             for idx in move bound_indexes { if !names.contains(idx) { names.push(move idx) } }
             binding = .Reads(move names)
         }
-        for (owner,index) in refs.unique { check_unique(mut e,tx,owner,index)? }
+        for (owner, index, temp) in refs.unique { check_unique(mut e, tx, owner, index, temp)? }
         for check in refs.immediate { require_parent(mut e,tx,check.child,check.fk,check.value)? }
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
@@ -377,9 +379,12 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     if at.update_lock.is_some() {
         mode = if phase == .Parse || phase == .Describe { .TableAccessShare } else { .TableRowShare }
     }
-    if space.is_empty() && setting(s, "search_path").is_some() && !(stmt is .Create { temporary: true, .. }) {
-        if phase == .Execute && binding is .Scan { table, .. } { name = table.clone() }
-        else { name = path_relation(mut e, s, name, stmt is .Create { .. }, at.relation)? }
+    if phase == .Execute && binding is .Scan { table, .. } {
+        // RESET search_path must not redirect a portal bound in another schema.
+        name = table.clone()
+        if name.contains(".") { let (schema, _) = relation_parts(name); space = schema }
+    } else if space.is_empty() && setting(s, "search_path").is_some() && !(stmt is .Create { temporary: true, .. }) {
+        name = path_relation(mut e, s, name, stmt is .Create { .. }, at.relation)?
         if name.contains(".") { let (schema, _) = relation_parts(name); space = schema }
     }
     let key = catalog.table_key(name)?
@@ -451,7 +456,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     let output = try {
         dispatch(mut e, s, now, name, key, stmt, at, temporary, path, phase, mut binding, mut params, mut fetch, mut command_started, mut refs)?
     } catch {
-        Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
+        Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } => {
             if schema == "public" && code != "23503" && code != "23001" {
                 let (owner, relation) = relation_parts(table)
                 table = relation
@@ -462,7 +467,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
                 let .Some(ns) = temporary_namespace(mut e, tx)? else { fail catalog.Error.Corrupt }
                 schema = "pg_temp_$ns"
             }
-            fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position }
+            fail Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position }
         },
         _ => ?,
     }
@@ -471,7 +476,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     }
     // Like PostgreSQL AFTER ROW triggers, process references only after
     // the statement has checked all immediate uniqueness constraints.
-    for (owner, index) in refs.unique { check_unique(mut e,tx,owner,index)? }
+    for (owner, index, temp) in refs.unique { check_unique(mut e, tx, owner, index, temp)? }
     for check in refs.immediate { require_parent(mut e, tx, check.child, check.fk, check.value)? }
     if (phase is .Bind(_) || fetch.lock_has_more) && stmt is .Select { .. } { e.hold_portal(tx, portal, portal_depth)? }
     else { e.end_statement(tx)? }
@@ -510,6 +515,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             if !columns[i].primary { continue }
             if primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
             primary = .Some(i)
+            definition.primary_deferrable = columns[i].primary_deferrable
+            definition.primary_deferred = columns[i].primary_deferred
         }
         let table_primary: Option<parser.TableKey> = .None
         for rule in constraints {
@@ -534,6 +541,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             for pos in definition.primary_tail { definition.columns[pos].required = true }
             definition.columns[i].primary = true
             definition.columns[i].required = true
+            definition.primary_deferrable = rule.deferrable
+            definition.primary_deferred = rule.deferred
             primary = .Some(i)
         }
         if primary is .Some(i) {
@@ -627,7 +636,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
         return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
-    let schema = cached_schema(mut e, tx, name, key, relation_position(stmt, at), mut params.decoded)?
+    let (schema, schema_raw) = portal_schema(mut e, tx, name, key, relation_position(stmt, at),
+        analyzing(phase), fetch.bound_select, mut params.decoded)?
     if stmt is .CopyFile { input, columns, path: file, .. } {
         if !schema.view.is_empty() { fail Diagnostic { code: "0A000" } }
         return copy_file(mut e,s,now,schema,columns,file,input,mut params,mut fetch,mut refs)?
@@ -659,6 +669,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         _ => ("owner", false, false, false),
     }
     let access = row_access(mut e, s, schema, action, select, unqualified, at.relation, update)?
+    let unaliased_schema: Option<catalog.Table> = .None
     if stmt is .Select { .. } && !at.target_columns.is_empty() {
         let label = if at.target_alias.is_empty() { local_name(schema.name) } else { at.target_alias.clone() }
         if at.target_columns.len() > schema.columns.len() {
@@ -667,11 +678,12 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 message: "table \"$label\" has ${schema.columns.len()} columns available but ${at.target_columns.len()} columns specified",
             }
         }
+        if analyzing(phase) { unaliased_schema = .Some(schema.clone()) }
         schema = schema.clone()
         for j in 0..at.target_columns.len() { schema.columns[j].name = at.target_columns[j].clone() }
     }
     if stmt is .AlterColumn { field, action, .. } {
-        if !temporary { check_pending_references(s, name)? }
+        check_pending_references(s, name, temporary)?
         if action is .Drop(_) || action is .Type(_, _) || action is .Rename(_) {
             let slot = attribute_number(schema, column(schema, field, 0)?)
             check_views(mut e, s, schema, temporary, .Some(slot), action is .Drop(true), !(action is .Drop(_)),
@@ -703,10 +715,24 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         }
         joined = .Some(move source)
     } else { check_qualifiers(schema, stmt, at, temporary)? }
+    params.subqueries.clear()
+    if stmt is .Insert { rows, .. } {
+        if temporary && !rows.is_empty() { e.use_temporary(tx, false)? }
+        for row in rows { for value in row { write_subquery(mut e,s,value,true,mut params)? } }
+        if temporary && !rows.is_empty() { e.use_temporary(tx, true)? }
+    } else if stmt is .Update { value, extra, .. } {
+        // Analyze assignment subqueries for type and arity checks first.
+        // Only a qualifying target row executes the subquery at runtime.
+        if temporary { e.use_temporary(tx, false)? }
+        write_subquery(mut e,s,value,true,mut params)?
+        for (_,cell,_,_) in extra { write_subquery(mut e,s,cell,true,mut params)? }
+        if temporary { e.use_temporary(tx, true)? }
+    }
     let selected: Option<Vec<Vec<parser.Literal>>> = .None
     if stmt is .Insert { source: .Some(query), targets, .. } {
-        if temporary { fail Diagnostic { code: "0A000" } }
+        if temporary { e.use_temporary(tx, false)? }
         selected = .Some(insert_select(mut e, s, query, schema, targets, analyzing(phase), mut params)?)
+        e.use_temporary(tx, temporary)?
     }
     if analyzing(phase) {
         let (filter, projection) = resolve_operands(schema, stmt, at, phase, mut params)?
@@ -714,25 +740,45 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             let _ = write_expression(schema, at.condition, at.target_alias, mut params, false, true)?
         }
         if phase is .Bind(_) && s.target is .Live(_) {
-            binding = bind_plan(mut e, tx, schema, stmt, filter, mut params)?
+            binding = bind_plan(mut e, s, tx, schema, stmt, filter, mut params)?
             if projection.width != 0 && !(stmt is .Select { .. }) {
                 fetch.bound_returning = .Some(projection.clone())
             }
         }
         if return_list(schema,at)? is .Some(output) { return .Rows { fields: output.fields.clone(), rows: [], tag: "", path: .Heap } }
         if projection.width > std.i16.MAX.to_u64() { return wide_returning(schema, projection) }
-        if stmt is .Select { count: true, .. } { return .Rows { fields: count_fields(at.count_name), rows: [], tag: "", path: .Heap } }
-        if stmt is .Select { .. } || projection.width != 0 {
-            let targets = if stmt is .Select { targets, .. } { targets.clone() } else { [] }
-            return .Rows { fields: row_fields(schema, if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }, projection.sources, targets), rows: [], tag: "", path: .Heap }
+        if stmt is .Select { count, targets, .. } {
+            if count { return .Rows { fields: count_fields(at.count_name), rows: [], tag: "", path: .Heap } }
+            let oid = if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }
+            let fields = row_fields(schema, oid, projection.sources, targets)
+            // Native comparisons only. Custom casts can observe the current
+            // role, clock or output settings, and locking reads may restart.
+            if phase is .Bind(_) && binding is .Scan { .. } && at.update_lock.is_none() &&
+                schema.view.is_empty() && !access.enabled && filter.oid.is_none() &&
+                (for col in schema.columns { if custom_field(col) { break false } } else { true }) {
+                let needed = select_columns(schema, projection.sources, filter.scan, filter.sort, access, false)
+                let saved_schema = unaliased_schema ?? schema.clone()
+                fetch.bound_select = .Some(Box.new(BoundSelect {
+                    key: key.clone(), raw: move schema_raw, schema: move saved_schema,
+                    projection: move projection, filter: move filter, oid, needed,
+                }))
+            }
+            return .Rows { fields: move fields, rows: [], tag: "", path: .Heap }
+        }
+        if projection.width != 0 {
+            let oid = if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }
+            return .Rows { fields: row_fields(schema, oid, projection.sources), rows: [], tag: "", path: .Heap }
         }
         return .Empty
     }
     // ADD COLUMN can change the width of a bound row type.
     // Writes still maintain the indexes visible at execution.
     if binding is .Insert(width) && width != schema.columns.len() { fail Diagnostic { code: "42804" } }
+    let direct_index = direct_index_enabled(s)
+    let allow_index = direct_index || bitmap_scan_enabled(s)
+    if !fetch.bound_scan { fetch.bitmap_only = !direct_index && allow_index }
     let plan: Plan = match binding {
-        .Scan { path: selected, .. } => .{ path: selected.clone(), writes: [] },
+        .Scan { path: selected, .. } => .{ path: selected.clone(), forced: path.is_some() || (!fetch.bound_scan && !allow_index), writes: [] },
         .NoRows => {
             if stmt is .Select { .. } {
                 return select_rows(mut e, tx, schema, access, stmt, .{ writes: [] }, binding, at, origins, mut params, mut fetch)?
@@ -743,7 +789,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             fetch.command = command
             return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
         },
-        _ => plan_statement(mut e, tx, schema, stmt, path, binding, mut params.decoded)?,
+        _ => plan_statement(mut e, tx, schema, stmt, path, binding, mut params.decoded, allow_index)?,
     }
     match stmt {
         .AddReference { rule, .. } => {
@@ -753,6 +799,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             .Command("ALTER TABLE")
         },
         .Add { column: col, .. } => {
+            check_pending_references(s, name, temporary)?
             if col.serial && e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
             let known = column_names(schema)
             append_column(mut schema, col, mut known)?
@@ -777,7 +824,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 if col.primary {
                     schema.columns[pos].primary_oid = oid + 2
                     let constraint = reserve_constraint(mut e, tx, schema, oid, pos, owner, oid + 2, col.primary_name)?
-                    let item = WriteIndex { oid, index: .{ name: constraint.clone(), column: pos }, primary: true }
+                    let item = WriteIndex { oid, index: .{ name: constraint.clone(), column: pos, deferrable: schema.primary_deferrable, deferred: schema.primary_deferred }, primary: true }
                     let seen: Set<Vec<u8>> = Set.new()
                     let bound = StoredExpressions {}
                     for row in rows {
@@ -813,7 +860,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 fail Diagnostic { code: if system_sortable(kind) { "0A000" } else { "42704" } }
             }
             let first = column(schema, field, 0)?
-            let idx = catalog.Index { hash: method == "hash", name: idx_name.clone(), column: first, unique, pattern: pattern.clone(),
+            let idx = catalog.Index { gist: method == "gist", hash: method == "hash", name: idx_name.clone(), column: first, unique, pattern: pattern.clone(),
                 lower, tail: key_tail(schema,first,tail)?, include: key_tail(schema,first,include)?, predicate: predicate.clone() }
             check_stored(schema, predicate, params.time_zone)?
             if lower && field_oid(schema.columns[first]) != 25 && field_oid(schema.columns[first]) != 1043 { fail Diagnostic { code: "42883" } }
@@ -870,15 +917,15 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         },
         .Insert { targets, rows, returning, conflict, .. } => {
             if selected is .Some(input) {
-                return insert_rows(mut e, tx, now, schema, access, plan.writes, targets, input, conflict, returning,
-                    at, origins, mut params, mut fetch, mut command_started, mut refs)?
+                return insert_rows(mut e, s, tx, now, schema, access, plan.writes, targets, input, conflict, returning,
+                    at, origins, mut params, mut fetch, mut command_started, mut refs, temporary)?
             }
-            insert_rows(mut e, tx, now, schema, access, plan.writes, targets, rows, conflict, returning,
-                at, origins, mut params, mut fetch, mut command_started, mut refs)?
+            insert_rows(mut e, s, tx, now, schema, access, plan.writes, targets, rows, conflict, returning,
+                at, origins, mut params, mut fetch, mut command_started, mut refs, temporary)?
         },
         .Update { column: field, value, predicate, excluded, returning, extra, .. } =>
-            modify(mut e, tx, now, schema, access, joined, plan, predicate, excluded, .Some(.{ column: field.clone(), value: value.clone() }), extra, returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
-        .Delete { predicate, excluded, returning, .. } => modify(mut e, tx, now, schema, access, joined, plan, predicate, excluded, .None, [], returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
+            modify(mut e, s, tx, now, schema, temporary, access, joined, plan, predicate, excluded, .Some(.{ column: field.clone(), value: value.clone() }), extra, returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
+        .Delete { predicate, excluded, returning, .. } => modify(mut e, s, tx, now, schema, temporary, access, joined, plan, predicate, excluded, .None, [], returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
         _ => fail Diagnostic { code: "0A000" },
     }
 }
@@ -998,4 +1045,132 @@ priv fn maintain(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.M
     }
     e.end_statement(tx)?
     .Command(if cmd.vacuum { "VACUUM" } else { "ANALYZE" })
+}
+
+priv fn clear_index_range(mut e: transactions.Engine, tx: u64, group: keys.Group, live: bool)
+    fails { transactions.Error, branches.Error } {
+    let entries = if live { e.reference_rows(tx, group.lower, group.upper)? } else { e.scan(tx, group.lower, group.upper)? }
+    for entry in entries {
+        if entry.value.is_some() { put(mut e, tx, entry.key, .None)? }
+    }
+}
+
+priv fn live_reindex_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, concurrently: bool)
+    -> Vec<Record> fails { catalog.Error, transactions.Error, branches.Error } {
+    let group = catalog.heap_group(table.name)?
+    let rows: Vec<Record> = []
+    for entry in e.reference_rows(tx, group.lower, group.upper)? {
+        if entry.value.is_none() { continue }
+        let raw = if concurrently {
+            e.reference_lock(tx, entry.key, .Share)?
+            let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
+            current
+        } else {
+            let .Some(current) = entry.value else { continue }
+            current
+        }
+        rows.push(.{ id: catalog.locator(entry.key)?, values: catalog.decode_row(table, raw)? })
+    }
+    rows
+}
+
+// Rebuild every primary and secondary index on a table from its live heap
+// tuples and refresh the stored relation and index tuple/page estimates.
+priv fn reindex_table(mut e: transactions.Engine, s: Session, now: u64, schema_name: str, table_name: str, concurrently: bool, multi: bool)
+    -> Output needs { Pglz, std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let tx = s.tx
+    if concurrently && (s.state != .Idle || multi) {
+        fail Diagnostic { code: "25001", message: "REINDEX CONCURRENTLY cannot run inside a transaction block" }
+    }
+    if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
+    let mode = if concurrently { locks.Mode.TableShareUpdateExclusive } else { locks.Mode.TableShare }
+    let locked_key: Option<Vec<u8>> = if e.pending_relation(tx)? is .Some(pending_key) {
+        if !e.relation(tx, pending_key, mode)? { fail transactions.Error.Waiting }
+        .Some(pending_key)
+    } else { .None }
+    let resumed = e.resume_write(tx)?
+    if !resumed { e.start_at(tx, now)? }
+    let state = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
+    let user = current_user(s)
+    e.use_temporary(tx, false)?
+    let (name, temporary) = utility_name(mut e, s, schema_name, table_name)?
+    if !temporary && (s.read_only || s.target is .Historical(_, _)) { fail Diagnostic { code: "25006" } }
+    if s.credential.is_some() && (s.rights & branches.SCHEMA) == 0 && !(temporary && (s.rights & branches.WRITE) != 0) {
+        fail Diagnostic { code: "42501" }
+    }
+    let (space, _) = relation_parts(name)
+    if !temporary {
+        if (schema_name.is_empty() || space == "pg_catalog") && catalog.system_relation(table_name).is_some() {
+            fail Diagnostic { code: "0A000" }
+        }
+        if !schema_exists(mut e, tx, space)? { fail Diagnostic { code: "3F000" } }
+        if !catalog.allowed(state, user, true, space, "usage") {
+            fail Diagnostic { code: if schema_name.is_empty() { "42P01" } else { "42501" } }
+        }
+    }
+    let key = catalog.table_key(name)?
+    e.use_temporary(tx, temporary)?
+    if !e.relation_exists(tx, key)? { fail Diagnostic { code: "42P01" } }
+    if !temporary && !resumed && locked_key != .Some(key.clone()) {
+        e.end_statement(tx)?
+        if !e.relation(tx, key, mode)? { fail transactions.Error.Waiting }
+        e.start_at(tx, now)?
+        state = catalog.authorization(e.reference_value(tx, catalog.authorization_key())?)?
+    }
+    if in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
+    let .Some(bytes) = if temporary { e.get(tx, key)? } else { e.reference_value(tx, key)? }
+        else { fail Diagnostic { code: "42P01" } }
+    if bytes.is_empty() {
+        fail Diagnostic { code: "42809", message: "\"${local_name(name)}\" is not a table or materialized view" }
+    }
+    let table = catalog.decode(bytes)?
+    if !table.view.is_empty() {
+        fail Diagnostic { code: "42809", message: "\"${local_name(name)}\" is not a table or materialized view" }
+    }
+    if !temporary && !catalog.allowed(state, user, false, name, "maintain") {
+        fail Diagnostic { code: "42501" }
+    }
+    let indexes = table_indexes(mut e, tx, table, !temporary)?
+    // Lock live heap rows before touching any index entries so concurrent
+    // writers follow the same heap-then-index lock order without deadlocking.
+    let rows = if temporary { records(mut e, tx, table, .All, .Heap)? } else { live_reindex_rows(mut e, tx, table, concurrently)? }
+    clear_index_range(mut e, tx, catalog.primary_group(table.name)?, !temporary)?
+    for item in indexes {
+        if item.primary { continue }
+        clear_index_range(mut e, tx, catalog.postings(table.name, item.index.name, table.columns[item.index.column].kind)?, !temporary)?
+        if item.index.unique { clear_index_range(mut e, tx, catalog.primary_group(item.index.name)?, !temporary)? }
+    }
+    let heap_size = RelationSize {}
+    let index_sizes: Vec<RelationSize> = Vec.filled(indexes.len(), RelationSize {})
+    let seen_unique: Vec<Set<Vec<u8>>> = []
+    for _ in 0..indexes.len() { seen_unique.push(Set.new()) }
+    let bound = StoredExpressions {}
+    for row in rows {
+        check_time(e.deadline())?
+        add_heap_tuple(mut heap_size, row.values)?
+        for idx_pos in 0..indexes.len() {
+            let item = indexes[idx_pos]
+            if uniqueness_key(table, item, row, mut bound)? is .Some(ukey) && !seen_unique[idx_pos].insert(ukey) {
+                let (rel_space, rel_local) = relation_parts(table.name)
+                fail Diagnostic { code: "23505", schema: rel_space, table: rel_local, constraint: local_name(item.index.name) }
+            }
+            if !item.primary && index_member(table, item.index, row, mut bound)? {
+                let values = key_values(row.values, item.index.column, item.index.tail)
+                values[0] = index_value(table, item.index, row)?
+                for pos in item.index.include { values.push(row.values[pos].clone()) }
+                pack_tuple(mut index_sizes[idx_pos], values, true)?
+            }
+        }
+        index_row(mut e, tx, table, indexes, row, true, mut bound)?
+    }
+    for idx_pos in 0..indexes.len() {
+        if !indexes[idx_pos].primary {
+            save_index_size(mut e, tx, indexes[idx_pos].oid, index_sizes[idx_pos])?
+        }
+    }
+    if heap_size.tuples != 0 { record_size(mut e, s, now, table, key, heap_size)? }
+    if temporary { e.use_temporary(tx, false)? }
+    e.end_statement(tx)?
+    .Command("REINDEX")
 }
