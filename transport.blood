@@ -148,6 +148,10 @@ priv fn read_worker_context(lane: ReadLane, slot: u64) -> ReadWorkerContext {
     .{ slot, enabled: lane.enabled }
 }
 
+priv fn wake_read_lane(wake: std.sync.Shared<std.sync.Atomic<bool>>, waker: std.sys.Waker) {
+    if !(wake.with { flag => flag.swap(true, .AcqRel) }) { waker.wake() }
+}
+
 priv fn read_response(move work: ReadWork, mut worker: transactions.Engine, mut cache: branches.ReadCache,
     waker: std.sys.Waker, replies: std.sync.Channel<ReadReply>) needs { std.sys.Clock, std.sys.Fs } {
     let ReadWork { id, branch, cut, scan, image, cancel, wake, query } = move work
@@ -171,7 +175,7 @@ priv fn read_response(move work: ReadWork, mut worker: transactions.Engine, mut 
             },
         }
     }
-    if !(wake.with { flag => flag.swap(true, .AcqRel) }) { waker.wake() }
+    wake_read_lane(wake, waker)
 }
 
 priv fn run_read_worker(ctx: ReadWorkerContext, waker: std.sys.Waker,
@@ -298,8 +302,15 @@ priv fn send_read_replies(enabled: bool, jobs: std.sync.Channel<Vec<ReadSend>>, 
         }
         // The owner never lends another batch before taking this one.
         if done.try_send(move batch) is .Err(_) { return }
-        if !(wake.with { flag => flag.swap(true, .AcqRel) }) { waker.wake() }
+        wake_read_lane(wake, waker)
     }
+}
+
+priv fn send_inline_read(mut c: Client, i: u64, mut active: Vec<u64>, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, tls.OpenSsl } fails { std.sys.IoError } {
+    if !transfer(mut c, true) { abandon_client(mut c) }
+    update_watch(mut c, mut poll)?
+    activate(mut active, mut c, i)
 }
 
 priv fn drain_read_lane(mut lane: ReadLane, replies: std.sync.Channel<ReadReply>,
@@ -365,11 +376,17 @@ priv fn drain_read_lane(mut lane: ReadLane, replies: std.sync.Channel<ReadReply>
             clients[i].query = .SendingRead
             continue
         }
-        if !transfer(mut clients[i], true) { abandon_client(mut clients[i]) }
-        update_watch(mut clients[i], mut poll)?
-        activate(mut active, mut clients[i], i)
+        send_inline_read(mut clients[i], i, mut active, mut poll)?
     }
-    if !lane.batch.is_empty() && lane.writer is .Some(w) {
+    // An outstanding scan may leave just one ready point. Avoid two
+    // channel transfers and a wakeup for that single send.
+    if lane.batch.len() == 1 {
+        let job = lane.batch.pop() ?? fail branches.Error.Corrupt
+        let i = slots.lookup(job.id.pid.to_u64()) ?? fail branches.Error.Corrupt
+        clients[i].query = .Complete
+        clients[i].output = move job.bytes
+        send_inline_read(mut clients[i], i, mut active, mut poll)?
+    } else if !lane.batch.is_empty() && lane.writer is .Some(w) {
         let batch = std.mem.replace(mut lane.batch, [])
         if w.jobs.try_send(move batch) is .Err(_) { fail branches.Error.Corrupt }
         lane.sending = true

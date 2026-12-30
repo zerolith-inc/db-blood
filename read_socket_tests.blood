@@ -43,9 +43,12 @@ test "parked read leaves queued bytes in the socket and arms an edge only on new
     }
 }
 
-priv layer ShortWrite(short_fd: i32, blocked_fd: i32): std.sys.Net needs { std.sys.Net } {
+priv layer ShortWrite(short_fd: i32, blocked_fd: i32, entered: std.sync.Channel<()>,
+    resume: std.sync.Channel<()>): std.sys.Net needs { std.sys.Net } {
     fn send_from(fd: std.os.Fd, buf: std.bytes.Bytes, start: u64) -> u64 fails { std.sys.IoError } {
         if fd.borrow().raw_fd() == short_fd {
+            let _ = entered.send(())
+            let _ = try resume.recv()
             let prefix = std.bytes.Bytes.from_vec(buf.view_of()[start..start + 2].to_vec())
             return std.sys.Net.send_from(fd, prefix, 0)?
         }
@@ -100,18 +103,32 @@ test "read send handoff returns unsent bytes, isolates disconnect and preserves 
         drain_read_lane(mut lane, replies, mut clients, mut active, slots, mut e, mut poll)?
         assert lane.sending && lane.outstanding == 0 && jobs.len() == 1
         for c in clients { assert c.query is .SendingRead && c.output.is_empty() }
-        assert !cancel_inflight_read(mut lane, mut clients[0], mut e, 1)?
         std.sync.Channel.close(jobs)
-        // A reset during a loan cannot release the socket to another client.
-        clients[2].closing = true
-        activate(mut active, mut clients[2], 2)
-        let (_, line) = pgwire.mint()?
-        let verifier = pgwire.Verifier.parse(line)?
-        service_clients(mut clients, mut active, mut slots, verifier, .None, mut e, mut poll, mut lane)?
-        assert clients.len() == 4 && slots.lookup(3) == .Some(2)
-        assert !prepare(mut clients[0], 2) && clients[0].queued == 0
-        provide { ShortWrite(clients[0].fd, clients[1].fd) } {
-            send_read_replies(true, jobs, done, wake, waker)
+        let entered = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move entered)
+        let resume = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move resume)
+        let short_fd = clients[0].fd
+        let blocked_fd = clients[1].fd
+        scope {
+            let sender = fork {
+                provide { ShortWrite(short_fd, blocked_fd, entered, resume) } {
+                    send_read_replies(true, jobs, done, wake, waker)
+                }
+            }
+            defer std.tasks.Task.join_ok(move sender)
+            defer std.sync.Channel.close(resume)
+            let _ = entered.recv()?
+            // Cancellation and reset must leave the borrowed descriptors
+            // alone until the sender returns even a partial write.
+            assert !cancel_inflight_read(mut lane, mut clients[0], mut e, 1)?
+            clients[2].closing = true
+            activate(mut active, mut clients[2], 2)
+            let (_, line) = pgwire.mint()?
+            let verifier = pgwire.Verifier.parse(line)?
+            service_clients(mut clients, mut active, mut slots, verifier, .None, mut e, mut poll, mut lane)?
+            assert clients.len() == 4 && slots.lookup(3) == .Some(2)
+            assert !prepare(mut clients[0], 2) && clients[0].queued == 0
         }
         drain_read_lane(mut lane, replies, mut clients, mut active, slots, mut e, mut poll)?
         assert !lane.sending && active.len() == 4
@@ -126,5 +143,77 @@ test "read send handoff returns unsent bytes, isolates disconnect and preserves 
         assert std.bytes.eq(received.view_of(), full)
         let frames = decode_wire_frames(full)?
         assert frames.len() == 4 && frames[1] == ('D', [0, 1, 0, 0, 0, 1, '7']) && frames[3] == ('Z', ['I'])
+    }
+}
+
+@tag("native")
+test "abandoned committing socket stops repeated readiness while waiting for WAL" {
+    provide { runtime.Live, tls.OpenSsl } {
+        let listener = std.sys.Net.listen(.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let peer = std.sys.Net.connect(.localhost(std.sys.Net.local_port(listener)?), .None)?
+        let c = read_client(8, "COMMIT")
+        c.fd = accept_registered_raw(listener, mut poll, 8) ?? {
+            std.sys.Net.close_quiet(move peer)
+            fail NotFound {}
+        }
+        defer close_socket(c.fd, mut c.stream)
+        c.query = .Committing(1)
+        c.queued = 0
+        std.sys.Net.close_quiet(move peer)
+        let events = Vec.with_capacity(std.sys.POLL_BATCH)
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(1000000000))? == 1
+        // Match the terminal error path, which abandons without notifying.
+        abandon_client(mut c)
+        update_watch(mut c, mut poll)?
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0
+    }
+}
+
+@tag("native")
+test "a single ready point bypasses the sender while a scan is pending" {
+    provide { runtime.Live, tls.OpenSsl, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = transactions.Engine.new(branches.Database.open(path, .Create, .{ bytes: [4; 16] })?)
+        defer transactions.Engine.close(move e)
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let waker = std.sys.Poller.waker(mut poll, .{ raw: WAL_WAKE_TOKEN })?
+        defer std.sys.Waker.release(move waker)
+        let (lane, fast, scans, replies) = open_read_lane(false, true)
+        defer release_read_lane(move lane, move fast, move scans, move replies)
+        let (jobs, done, wake) = open_read_writer(mut lane)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Sink.release(move done)
+        defer std.sync.Shared.release_atomic(move wake)
+        let listener = std.sys.Net.listen(.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.Net.connect(.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let clients: Vec<Client> = [read_client(1, "SELECT sum(k) FROM t"), read_client(2, "SELECT k FROM t WHERE k=7")]
+        clients[1].fd = accept_registered_raw(listener, mut poll, 2)?
+        defer close_socket(clients[1].fd, mut clients[1].stream)
+        let _ = clients[1].session.query_live(mut e, "CREATE TABLE t(k int PRIMARY KEY); INSERT INTO t VALUES(7)")?
+        let slots: Map<u64, u64> = Map.new()
+        let active: Vec<u64> = []
+        for i in 0..2u64 {
+            slots.insert(i + 1, i)
+            assert dispatch_read(mut lane, fast, scans, mut clients[i], mut e, 0, true)
+        }
+        assert lane.scans == 1 && lane.outstanding == 2
+        stop_read_lane(fast, scans)
+        run_read_worker(read_worker_context(lane, 0), waker, fast, scans, replies)
+        drain_read_lane(mut lane, replies, mut clients, mut active, slots, mut e, mut poll)?
+        assert lane.outstanding == 1 && lane.scans == 1
+        assert !lane.sending && jobs.len() == 0 && clients[1].query is .Complete
+        let received = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut received, 256)? > 0
+        assert cancel_inflight_read(mut lane, mut clients[0], mut e, 1)?
     }
 }
