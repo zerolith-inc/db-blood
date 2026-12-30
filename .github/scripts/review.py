@@ -586,8 +586,6 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
             if dispute:
                 return False, False, None
             if ensure_commit(before) and is_ancestor(before, head):
-                if is_tooling_only(changed_paths(old_base, before)) and not inputs.get("tooling_only"):
-                    return False, False, None
                 delta_out, overflow = bounded_git_output(
                     ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", before, head],
                     MAX_INPUT_BYTES,
@@ -612,8 +610,6 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
         code_same = old_code == new_code
 
         old_files = changed_paths(old_base, before)
-        if is_tooling_only(old_files) and not inputs.get("tooling_only"):
-            return False, False, None
         base_files = changed_paths(old_base, base)
         dir_to_pkg, edges = blood_dependency_graph((old_base, base, head))
         rev_edges = {}
