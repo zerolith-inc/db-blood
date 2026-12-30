@@ -15,25 +15,53 @@ priv struct SerializableState {
 // A reader that finishes without writing can only close the structure
 // if it saw W. Its snapshot therefore substitutes for its commit version.
 priv struct SerializableCommit {
+    id: u64,
     branch: u64,
     cut: u64,
     version: u64,
     first_out: u64,
     points: Set<Vec<u8>> = Set.new(),
     reads: Vec<branches.ReadSpan>,
-    writes: Vec<Vec<u8>>,
+    writes: Set<Vec<u8>>,
 }
 
 priv fn serial_peer(tx: Transaction, branch: u64) -> bool {
     tx.level is .Serializable && !tx.ssi.safe && tx.reader != 0 && tx.branch == branch
 }
 
-priv fn forget_serial_commits(mut e: Engine, branch: u64) {
-    let oldest = std.u64.MAX
-    for tx in e.active {
-        if serial_peer(tx, branch) && tx.ssi.cut < oldest { oldest = tx.ssi.cut }
+// A read-only witness can arrive out of version order and share a cut
+// with other readers. Writer versions, in contrast, strictly increase.
+priv struct SerialHistory {
+    cuts: std.BTreeSet<(u64, u64)> = std.BTreeSet.new(),
+    expiry: std.BTreeSet<(u64, u64)> = std.BTreeSet.new(),
+    peers: Map<u64, SerializableCommit> = Map.new(),
+    writers: Map<Vec<u8>, KeyWriters> = Map.new(),
+}
+
+@derive(Copy)
+priv struct Writer { version: u64, cut: u64, first_out: u64 }
+priv struct KeyWriters { begin: u64 = 0, entries: Vec<Writer> = [] }
+
+priv fn forget_serial_commits(mut e: Engine, i: u64) {
+    let branch = e.active[i].branch
+    let .Some(history) = e.serial.remove(branch) else { return }
+    let _ = history.cuts.remove((e.active[i].ssi.cut, e.active[i].id))
+    let .Some((oldest, _)) = history.cuts.first_cloned() else { return }
+    while history.expiry.first_cloned() is .Some((version, id)) && version <= oldest {
+        let _ = history.expiry.remove((version, id))
+        let .Some(peer) = history.peers.remove(id) else { continue }
+        for key in peer.writes.items_view() {
+            let .Some(writers) = history.writers.remove(key) else { continue }
+            writers.begin += 1
+            if writers.begin == writers.entries.len() { continue }
+            if writers.begin * 2 >= writers.entries.len() {
+                writers.entries = writers.entries.view_of()[writers.begin..].to_vec()
+                writers.begin = 0
+            }
+            history.writers.insert(key.clone(), move writers)
+        }
     }
-    e.serial.retain { peer => peer.branch != branch || peer.version > oldest }
+    e.serial.insert(branch, move history)
 }
 
 priv fn covers(span: branches.ReadSpan, key: Vec<u8>) -> bool {
@@ -41,33 +69,61 @@ priv fn covers(span: branches.ReadSpan, key: Vec<u8>) -> bool {
     span.lower <= key
 }
 
+priv fn reads_span(reads: [branches.ReadSpan], key: Vec<u8>) -> bool {
+    let at = reads.partition_point { span => span.lower <= key }
+    at > 0 && covers(reads[at - 1], key)
+}
+
 priv fn reads_key(points: Set<Vec<u8>>, reads: [branches.ReadSpan], key: Vec<u8>) -> bool {
-    if points.contains(key) { return true }
-    for span in reads {
-        if covers(span, key) { return true }
+    points.contains(key) || reads_span(reads, key)
+}
+
+// Merge touching half-open intervals even when the scan returned no rows.
+// A missing upper bound dominates every finite endpoint.
+priv fn record_span(mut reads: Vec<branches.ReadSpan>, move span: branches.ReadSpan) {
+    if span.upper is .Some(end) && span.lower >= end { return }
+    let first = reads.view_of().partition_point { r => r.upper is .Some(end) && end < span.lower }
+    let after = first
+    while after < reads.len() {
+        if span.upper is .Some(end) && end < reads[after].lower { break }
+        if reads[after].lower < span.lower { span.lower = reads[after].lower.clone() }
+        if span.upper is .Some(end) && (reads[after].upper.is_none() || (reads[after].upper is .Some(hi) && end < hi)) {
+            span.upper = reads[after].upper.clone()
+        }
+        after += 1
     }
-    false
+    if first == after {
+        let inserted = try reads.insert(first, move span)
+        assert inserted.is_ok()
+        return
+    }
+    reads[first] = move span
+    if after == first + 1 { return }
+    let removed = after - first - 1
+    for j in after..reads.len() { reads.swap(j - removed, j) }
+    reads.truncate(reads.len() - removed)
 }
 
 // If another publication replaced the version R saw before P took
 // its snapshot, that publication already carries the edge from R.
 priv fn same_version(e: Engine, branch: u64, key: Vec<u8>, reader: u64, writer: u64) -> bool {
     if reader >= writer { return true }
-    for peer in e.serial {
-        if peer.branch == branch && peer.version > reader && peer.version <= writer && peer.writes.contains(key) {
-            return false
-        }
-    }
-    true
+    let .Some(history) = e.serial.get_view(branch) else { return true }
+    let .Some(writers) = history.writers.get_view(key) else { return true }
+    let live = writers.entries.view_of()[writers.begin..]
+    let at = live.partition_point { w => w.version <= reader }
+    at == live.len() || live[at].version > writer
 }
 
 // Check for an incoming edge to P from a reader that did not finish
 // before W. An active READ WRITE reader can still make writes of its own.
 priv fn incoming(e: Engine, pivot: Transaction, key: Vec<u8>) -> bool {
     let out = pivot.ssi.first_out
-    for peer in e.serial {
-        if peer.branch == pivot.branch && peer.version >= out && reads_key(peer.points, peer.reads, key) &&
-            same_version(e, pivot.branch, key, peer.cut, pivot.ssi.cut) { return true }
+    if e.serial.get_view(pivot.branch) is .Some(history) {
+        for peer in history.peers.values_view() {
+            if peer.version >= out && reads_key(peer.points, peer.reads, key) &&
+                same_version(e, pivot.branch, key, peer.cut, pivot.ssi.cut) { return true }
+        }
     }
     for tx in e.active {
         if tx.id == pivot.id || !serial_peer(tx, pivot.branch) || tx.ssi.doomed { continue }
@@ -158,13 +214,16 @@ priv fn serial_point_read(mut e: Engine, i: u64, move key: Vec<u8>) fails { Erro
     let cut = e.active[i].ssi.cut
     let read_only = e.active[i].read_only
     let first = 0u64
-    for peer in e.serial {
-        if peer.branch != branch || peer.version <= cut || !peer.writes.contains(key) { continue }
-        if peer.first_out != 0 && (!read_only || peer.first_out <= cut) {
-            if !same_version(e, branch, key, cut, peer.cut) { continue }
-            return reject_dependency(mut e, i, 2)?
+    if e.serial.get_view(branch) is .Some(history) && history.writers.get_view(key) is .Some(writers) {
+        let live = writers.entries.view_of()[writers.begin..]
+        let at = live.partition_point { w => w.version <= cut }
+        for peer in live[at..] {
+            if peer.first_out != 0 && (!read_only || peer.first_out <= cut) {
+                if !same_version(e, branch, key, cut, peer.cut) { continue }
+                return reject_dependency(mut e, i, 2)?
+            }
+            if first == 0 { first = peer.version }
         }
-        if first == 0 || peer.version < first { first = peer.version }
     }
     if first != 0 && !read_only && !e.active[i].ssi.doomed {
         mark_out(mut e, i, first)
@@ -190,16 +249,18 @@ priv fn serial_read(mut e: Engine, i: u64, move span: branches.ReadSpan) fails {
     let cut = e.active[i].ssi.cut
     let read_only = e.active[i].read_only
     let first = 0u64
-    for peer in e.serial {
-        if peer.branch != branch || peer.version <= cut { continue }
-        for key in peer.writes {
-            if !covers(span, key) { continue }
-            if peer.first_out != 0 && (!read_only || peer.first_out <= cut) {
-                if !same_version(e, branch, key, cut, peer.cut) { continue }
-                return reject_dependency(mut e, i, 2)?
+    if e.serial.get_view(branch) is .Some(history) {
+        for peer in history.peers.values_view() {
+            if peer.version <= cut { continue }
+            for key in peer.writes.items_view() {
+                if !covers(span, key) { continue }
+                if peer.first_out != 0 && (!read_only || peer.first_out <= cut) {
+                    if !same_version(e, branch, key, cut, peer.cut) { continue }
+                    return reject_dependency(mut e, i, 2)?
+                }
+                if first == 0 || peer.version < first { first = peer.version }
+                break
             }
-            if first == 0 || peer.version < first { first = peer.version }
-            break
         }
     }
     if first != 0 && !read_only && !e.active[i].ssi.doomed {
@@ -214,7 +275,7 @@ priv fn serial_read(mut e: Engine, i: u64, move span: branches.ReadSpan) fails {
         if out == 0 || (read_only && cut < out) { continue }
         if writes_span(e, e.active[j], span, cut) { e.active[j].ssi.doomed = true }
     }
-    e.active[i].reads.push(move span)
+    record_span(mut e.active[i].reads, move span)
 }
 
 // Capture keys, never row values. Only make the witness visible after
@@ -222,34 +283,44 @@ priv fn serial_read(mut e: Engine, i: u64, move span: branches.ReadSpan) fails {
 priv fn serial_witness(mut e: Engine, i: u64, changes: [types.Change]) -> Option<SerializableCommit> {
     let branch = e.active[i].branch
     if !serial_peer(e.active[i], branch) { return .None }
-    for j in 0..e.active.len() {
-        if i == j || !serial_peer(e.active[j], branch) { continue }
-        let cut = e.active[i].ssi.cut
-        if changes.is_empty() && e.active[j].ssi.cut >= cut { continue }
-        let keys: Vec<Vec<u8>> = []
-        for change in changes { keys.push(change.key.clone()) }
-        let points = std.mem.replace(mut e.active[i].points, Set.new())
-        let reads = std.mem.replace(mut e.active[i].reads, [])
-        return .Some(.{ branch, cut, version: cut, first_out: e.active[i].ssi.first_out, points, reads, writes: keys })
-    }
-    .None
+    let .Some(history) = e.serial.get_view(branch) else { return .None }
+    let cut = e.active[i].ssi.cut
+    if history.cuts.len() < 2 { return .None }
+    if changes.is_empty() && history.cuts.first_cloned() is .Some((oldest, _)) && oldest >= cut { return .None }
+    let keys: Set<Vec<u8>> = Set.new()
+    for change in changes { let _ = keys.insert(change.key.clone()) }
+    let points = std.mem.replace(mut e.active[i].points, Set.new())
+    let reads = std.mem.replace(mut e.active[i].reads, [])
+    .Some(.{ id: e.active[i].id, branch, cut, version: cut, first_out: e.active[i].ssi.first_out, points, reads, writes: keys })
 }
 
 priv fn remember_commit(mut e: Engine, move witness: Option<SerializableCommit>, version: u64 = 0) {
     let .Some(peer) = move witness else { return }
     if version != 0 { peer.version = version }
-    e.serial.push(move peer)
-    if version == 0 { return }
-    let last = e.serial.len() - 1
-    for i in 0..e.active.len() {
-        if !serial_peer(e.active[i], e.serial[last].branch) || e.active[i].read_only { continue }
-        for key in e.serial[last].writes {
-            if reads_key(e.active[i].points, e.active[i].reads, key) {
-                mark_out(mut e, i, version)
-                break
+    let branch = peer.branch
+    let id = peer.id
+    let history = e.serial.remove(branch) ?? SerialHistory {}
+    let _ = history.expiry.insert((peer.version, id))
+    for key in peer.writes.items_view() {
+        let writers = history.writers.remove(key) ?? KeyWriters {}
+        writers.entries.push(.{ version, cut: peer.cut, first_out: peer.first_out })
+        history.writers.insert(key.clone(), move writers)
+    }
+    let readers: Vec<u64> = []
+    if version != 0 {
+        for i in 0..e.active.len() {
+            if !serial_peer(e.active[i], branch) || e.active[i].read_only { continue }
+            for key in peer.writes.items_view() {
+                if reads_key(e.active[i].points, e.active[i].reads, key) {
+                    readers.push(i)
+                    break
+                }
             }
         }
     }
+    history.peers.insert(id, move peer)
+    e.serial.insert(branch, move history)
+    for i in readers { mark_out(mut e, i, version) }
 }
 
 // A deferrable reader waits only for read-write peers that already had a
@@ -261,8 +332,9 @@ priv fn waiting_for_writer(reader: Transaction, peer: Transaction) -> bool {
 
 priv fn unsafe_snapshot(e: Engine, reader: Transaction) -> bool {
     let cut = reader.ssi.cut
-    for peer in e.serial {
-        if peer.branch == reader.branch && peer.version > cut && peer.first_out != 0 && peer.first_out <= cut && !peer.writes.is_empty() {
+    let .Some(history) = e.serial.get_view(reader.branch) else { return false }
+    for peer in history.peers.values_view() {
+        if peer.version > cut && peer.first_out != 0 && peer.first_out <= cut && !peer.writes.is_empty() {
             return true
         }
     }
@@ -303,5 +375,5 @@ pub fn Engine.safe_snapshot(mut e: Engine, id: u64, now: u64)
     // No predicate tracking or SSI failure is possible on a safe cut.
     e.active[i].safe_wait.clear()
     e.active[i].ssi.safe = true
-    forget_serial_commits(mut e, branch)
+    forget_serial_commits(mut e, i)
 }
