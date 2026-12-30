@@ -36,6 +36,66 @@ test "LISTEN and UNLISTEN roll back and busy listeners drain only at transaction
         let result = a.query(mut e,5,"ROLLBACK")?
         assert result.notifications == [.{ pid: b.connection.to_u32(), channel: "a", payload: "yes" }]
         assert a.query(mut e,6,"UNLISTEN *; NOTIFY a")?.notifications.is_empty()
+
+        // Deferred group-commit writes publish notifications before a later synchronous notify-only commit.
+        assert a.query(mut e,7,"LISTEN ord; CREATE TABLE n_ord(k int)")?.results == [.Command("LISTEN"),.Command("CREATE TABLE")]
+        let writer = Session.new(0)
+        writer.set_defer_commit(true)
+        assert writer.query(mut e,8,"BEGIN; INSERT INTO n_ord VALUES(1); NOTIFY ord, 'first'; COMMIT")?.results.is_empty()
+        assert writer.has_deferred_commit()
+        assert b.query(mut e,9,"SELECT pg_notify('ord', 'second')")?.results[0] is .Rows { .. }
+        let outcomes = e.finish_queued_commits(9, [])?
+        assert outcomes.is_empty()
+        assert a.take_notifications(mut e, 9) == [
+            .{ pid: writer.connection.to_u32(), channel: "ord", payload: "first" },
+            .{ pid: b.connection.to_u32(), channel: "ord", payload: "second" },
+        ]
+
+        // Expired credentials and revoked grants stop idle listener delivery immediately.
+        let admin = branches.Actor { principal: "admin" }
+        let grant_exp = try { e.request(10, admin, "g_exp", .Grant(.{
+            principal: "listener1", role: "writer", target: .Branch(0),
+            rights: branches.CONNECT | branches.READ | branches.WRITE,
+        }))? } catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        let cred_exp = try { e.request(10, admin, "c_exp", .Issue(.{
+            grant_id: grant_exp.version, ttl: 5, run: .None, verifier: "v_exp",
+        }))? } catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        let .Some(login_exp) = e.login(10, cred_exp.version)? else { fail branches.Error.Invalid }
+        let exp_listener = Session.new(0)
+        exp_listener.restrict(login_exp)
+        assert exp_listener.query(mut e, 11, "LISTEN auth_ch")?.results == [.Command("LISTEN")]
+        assert b.query(mut e, 16, "NOTIFY auth_ch, 'after_expiry'")?.results == [.Command("NOTIFY")]
+        assert exp_listener.take_notifications(mut e, 16).is_empty()
+
+        let grant_rev = try { e.request(17, admin, "g_rev", .Grant(.{
+            principal: "listener2", role: "writer", target: .Branch(0),
+            rights: branches.CONNECT | branches.READ | branches.WRITE,
+        }))? } catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        let cred_rev = try { e.request(17, admin, "c_rev", .Issue(.{
+            grant_id: grant_rev.version, ttl: 50, run: .None, verifier: "v_rev",
+        }))? } catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        let .Some(login_rev) = e.login(17, cred_rev.version)? else { fail branches.Error.Invalid }
+        let rev_listener = Session.new(0)
+        rev_listener.restrict(login_rev)
+        assert rev_listener.query(mut e, 18, "LISTEN auth_ch")?.results == [.Command("LISTEN")]
+        assert b.query(mut e, 19, "NOTIFY auth_ch, 'before_revoke'")?.results == [.Command("NOTIFY")]
+        let _ = try { e.request(20, admin, "r_rev", .RevokeGrant(grant_rev.version))? }
+            catch { transactions.ClockBehind {} => fail branches.Error.Invalid, _ => ? }
+        assert rev_listener.take_notifications(mut e, 20).is_empty()
+
+        // Sustained publication while a listener holds an open transaction fails cleanly with 54000.
+        assert a.query(mut e, 21, "BEGIN")?.state == .InTrans
+        let big = std.text.repeat("z", 7900)
+        let hit_limit = false
+        for idx in 0..80 {
+            let sent = b.query(mut e, 22, "NOTIFY ord, '$idx:$big'")?
+            if sent.results[0] is .Failure(Diagnostic { code: "54000", .. }) {
+                hit_limit = true
+                break
+            }
+        }
+        assert hit_limit
+        assert a.query(mut e, 23, "ROLLBACK")?.notifications.len() > 0
     }
 }
 
@@ -53,6 +113,22 @@ test "deferred duplicate primary key fails at Sync and releases the implicit tra
         let err = s.sync_reply(mut e)?
         assert err.state == .Idle && err.results[0] is .Failure(Diagnostic { code: "23505", detail: "Key (k)=(2) already exists.", .. })
         assert s.query_live(mut e,"SELECT * FROM t")?.results[0] is .Rows { rows, .. } && rows.is_empty()
+        // Pipelining multiple commands (INSERT + SET LOCAL + INSERT) keeps implicit transaction state until Sync.
+        assert s.parse_live(mut e,"INSERT INTO t VALUES(10)")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+        assert s.parse_live(mut e,"SET LOCAL application_name = 'piped'")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0))?.results == [.Empty]
+        let set_rep = s.execute_live(mut e)?
+        assert set_rep.results == [.SetApplicationName(.Some("piped"))] && set_rep.application_name == .Some("piped")
+        assert s.parse_live(mut e,"INSERT INTO t VALUES(20)")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0))?.results == [.Empty]
+        let second_ins = s.execute_live(mut e)?
+        assert second_ins.results == [.Command("INSERT 0 1")] && second_ins.application_name == .Some("piped")
+        let piped = s.sync_reply(mut e)?
+        assert piped.state == .Idle && piped.application_name == .None
+        assert s.query_live(mut e,"SELECT k FROM t ORDER BY k")?.results[0] is .Rows { rows: ok_rows, .. } &&
+            ok_rows == [[.Some("10")],[.Some("20")]]
     }
 }
 
@@ -202,5 +278,19 @@ test "NOT VALID and VALIDATE foreign key locks, sequence DDL locks, portal nextv
         assert a.query(mut e,26,"REINDEX TABLE ri_view")?.results[0] is .Failure(Diagnostic { code: "42809", .. })
         assert a.query(mut e,27,"REINDEX TABLE CONCURRENTLY ri")?.results == [.Command("REINDEX")]
         assert a.query(mut e,28,"SELECT k FROM ri WHERE v = 10")?.results[0] is .Rows { rows: rebuilt_hit, .. } && rebuilt_hit == [[.Some("1")]]
+        // A concurrent DELETE committing while REINDEX waits must never resurrect deleted mappings.
+        assert a.query(mut e,29,"INSERT INTO ri VALUES(2, 20)")?.results == [.Command("INSERT 0 1")]
+        assert b.query(mut e,30,"BEGIN; DELETE FROM ri WHERE k = 1")?.state == .InTrans
+        assert a.query(mut e,31,"REINDEX TABLE ri")?.waiting
+        assert b.query(mut e,32,"COMMIT")?.state == .Idle
+        assert a.resume(mut e,33)?.results == [.Command("REINDEX")]
+        assert a.query(mut e,34,"SELECT k FROM ri WHERE k = 1")?.results[0] is .Rows { rows: del_pk, .. } && del_pk.is_empty()
+        assert a.query(mut e,35,"SELECT k FROM ri WHERE v = 10")?.results[0] is .Rows { rows: del_sec, .. } && del_sec.is_empty()
+        assert a.query(mut e,36,"SELECT k FROM ri WHERE k = 2")?.results[0] is .Rows { rows: kept_pk, .. } && kept_pk == [[.Some("2")]]
+        assert b.query(mut e,37,"BEGIN; DELETE FROM ri WHERE k = 2")?.state == .InTrans
+        assert a.query(mut e,38,"REINDEX TABLE CONCURRENTLY ri")?.waiting
+        assert b.query(mut e,39,"COMMIT")?.state == .Idle
+        assert a.resume(mut e,40)?.results == [.Command("REINDEX")]
+        assert a.query(mut e,41,"SELECT k FROM ri WHERE k = 2")?.results[0] is .Rows { rows: del_conc, .. } && del_conc.is_empty()
     }
 }

@@ -1006,11 +1006,31 @@ priv fn maintain(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.M
     .Command(if cmd.vacuum { "VACUUM" } else { "ANALYZE" })
 }
 
-priv fn clear_index_range(mut e: transactions.Engine, tx: u64, group: keys.Group)
+priv fn clear_index_range(mut e: transactions.Engine, tx: u64, group: keys.Group, live: bool)
     fails { transactions.Error, branches.Error } {
-    for entry in e.scan(tx, group.lower, group.upper)? {
+    let entries = if live { e.reference_rows(tx, group.lower, group.upper)? } else { e.scan(tx, group.lower, group.upper)? }
+    for entry in entries {
         if entry.value.is_some() { put(mut e, tx, entry.key, .None)? }
     }
+}
+
+priv fn live_reindex_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, concurrently: bool)
+    -> Vec<Record> fails { catalog.Error, transactions.Error, branches.Error } {
+    let group = catalog.heap_group(table.name)?
+    let rows: Vec<Record> = []
+    for entry in e.reference_rows(tx, group.lower, group.upper)? {
+        if entry.value.is_none() { continue }
+        let raw = if concurrently {
+            e.reference_lock(tx, entry.key, .KeyShare)?
+            let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
+            current
+        } else {
+            let .Some(current) = entry.value else { continue }
+            current
+        }
+        rows.push(.{ id: catalog.locator(entry.key)?, values: catalog.decode_row(table, raw)? })
+    }
+    rows
 }
 
 // Rebuild every primary and secondary index on a table from its live heap
@@ -1023,7 +1043,13 @@ priv fn reindex_table(mut e: transactions.Engine, s: Session, now: u64, schema_n
         fail Diagnostic { code: "25001", message: "REINDEX CONCURRENTLY cannot run inside a transaction block" }
     }
     if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
-    if !e.resume_write(tx)? { e.start_at(tx, now)? }
+    let mode = if concurrently { locks.Mode.TableShareUpdateExclusive } else { locks.Mode.TableShare }
+    let locked_key: Option<Vec<u8>> = if e.pending_relation(tx)? is .Some(pending_key) {
+        if !e.relation(tx, pending_key, mode)? { fail transactions.Error.Waiting }
+        .Some(pending_key)
+    } else { .None }
+    let resumed = e.resume_write(tx)?
+    if !resumed { e.start_at(tx, now)? }
     let state = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
     let user = current_user(s)
     e.use_temporary(tx, false)?
@@ -1045,9 +1071,13 @@ priv fn reindex_table(mut e: transactions.Engine, s: Session, now: u64, schema_n
     let key = catalog.table_key(name)?
     e.use_temporary(tx, temporary)?
     if !e.relation_exists(tx, key)? { fail Diagnostic { code: "42P01" } }
-    if !temporary {
-        e.reference_lock(tx, key, if concurrently { .TableShareUpdateExclusive } else { .TableShare })?
+    if !temporary && !resumed && locked_key != .Some(key.clone()) {
+        e.end_statement(tx)?
+        if !e.relation(tx, key, mode)? { fail transactions.Error.Waiting }
+        e.start_at(tx, now)?
+        state = catalog.authorization(e.reference_value(tx, catalog.authorization_key())?)?
     }
+    if in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
     let .Some(bytes) = if temporary { e.get(tx, key)? } else { e.reference_value(tx, key)? }
         else { fail Diagnostic { code: "42P01" } }
     if bytes.is_empty() {
@@ -1061,13 +1091,13 @@ priv fn reindex_table(mut e: transactions.Engine, s: Session, now: u64, schema_n
         fail Diagnostic { code: "42501" }
     }
     let indexes = table_indexes(mut e, tx, table, !temporary)?
-    clear_index_range(mut e, tx, catalog.primary_group(table.name)?)?
+    clear_index_range(mut e, tx, catalog.primary_group(table.name)?, !temporary)?
     for item in indexes {
         if item.primary { continue }
-        clear_index_range(mut e, tx, catalog.postings(table.name, item.index.name, table.columns[item.index.column].kind)?)?
-        if item.index.unique { clear_index_range(mut e, tx, catalog.primary_group(item.index.name)?)? }
+        clear_index_range(mut e, tx, catalog.postings(table.name, item.index.name, table.columns[item.index.column].kind)?, !temporary)?
+        if item.index.unique { clear_index_range(mut e, tx, catalog.primary_group(item.index.name)?, !temporary)? }
     }
-    let rows = records(mut e, tx, table, .All, .Heap)?
+    let rows = if temporary { records(mut e, tx, table, .All, .Heap)? } else { live_reindex_rows(mut e, tx, table, concurrently)? }
     let heap_size = RelationSize {}
     let index_sizes: Vec<RelationSize> = Vec.filled(indexes.len(), RelationSize {})
     let seen_unique: Vec<Set<Vec<u8>>> = []

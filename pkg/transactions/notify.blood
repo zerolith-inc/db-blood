@@ -1,5 +1,7 @@
 namespace transactions
 
+pub const NOTIFY_QUEUE_LIMIT: u64 = 8192 * 64
+
 @derive(Eq, Show)
 pub struct Notice { pid: u32, channel: str, payload: str }
 
@@ -10,10 +12,72 @@ priv struct Listener {
     channels: Set<str> = Set.new(), unread: Vec<Notice> = [], bytes: u64 = 0,
 }
 
+priv fn branch_queue_bytes(e: Engine, branch: u64, database: str) -> u64 {
+    let bytes = 0u64
+    for l in e.listeners {
+        if l.branch == branch && l.database == database && l.bytes > bytes { bytes = l.bytes }
+    }
+    bytes
+}
+
+priv fn has_branch_listeners(e: Engine, branch: u64, database: str) -> bool {
+    for l in e.listeners {
+        if l.branch == branch && l.database == database { return true }
+    }
+    false
+}
+
+pub fn Engine.async_session(mut e: Engine, id: u64, connection: u64, database: str) fails { Error } {
+    let i = index(e, id)?
+    e.active[i].connection = connection
+    e.active[i].database = database.clone()
+}
+
+pub fn Engine.has_async(e: Engine, id: u64) -> bool fails { Error } {
+    !e.active[index(e, id)?].actions.is_empty()
+}
+
+pub fn Engine.listener_active(e: Engine, now: u64, branch: u64, credential: Option<u64>) -> bool {
+    e.db.listener_active(now, .Branch(branch), credential)
+}
+
 pub fn Engine.stage_async(mut e: Engine, id: u64, move action: AsyncAction) fails { Error } {
     let i = index(e, id)?
     if e.active[i].failed { fail Error.Failed }
+    if action is .Send(channel, payload) {
+        let seen: Set<(str, str)> = Set.new()
+        let staged = 0u64
+        for existing in e.active[i].actions {
+            if existing is .Send(ch, pay) && seen.insert((ch.clone(), pay.clone())) {
+                staged += 20 + ch.len() + pay.len()
+            }
+        }
+        if seen.insert((channel.clone(), payload.clone())) {
+            staged += 20 + channel.len() + payload.len()
+        }
+        let branch = e.active[i].branch
+        let database = e.active[i].database.clone()
+        let queued = if has_branch_listeners(e, branch, database) { branch_queue_bytes(e, branch, database) } else { 0u64 }
+        if staged > NOTIFY_QUEUE_LIMIT || queued + staged > NOTIFY_QUEUE_LIMIT {
+            fail Error.BudgetExceeded
+        }
+    }
     e.active[i].actions.push(move action)
+}
+
+priv fn detach_committed_async(mut e: Engine, i: u64) -> Option<(u64, str, u64, Vec<AsyncAction>)> {
+    if e.active[i].actions.is_empty() || e.active[i].access.reader().is_some() { return .None }
+    let branch = e.active[i].branch
+    let database = e.active[i].database.clone()
+    let conn = if e.active[i].connection != 0 { e.active[i].connection } else { e.active[i].id }
+    let actions = std.mem.replace(mut e.active[i].actions, [])
+    .Some((branch, database, conn, move actions))
+}
+
+priv fn publish_committed_async(mut e: Engine, i: u64) {
+    if detach_committed_async(mut e, i) is .Some((branch, database, conn, actions)) {
+        e.publish_async(branch, database, conn, actions)
+    }
 }
 
 // Detach effects before the transaction handle is consumed. Only a successful
@@ -56,9 +120,14 @@ pub fn Engine.publish_async(mut e: Engine, branch: u64, database: str, connectio
         if listener.branch != branch || listener.database != database { continue }
         for n in messages {
             // Every listener advances over the shared stream, even on
-            // channels it does not subscribe to.
-            listener.bytes += 20 + n.channel.len() + n.payload.len()
-            if listener.channels.contains(n.channel) { listener.unread.push(n.clone()) }
+            // channels it does not subscribe to, bounded by NOTIFY_QUEUE_LIMIT.
+            let size = 20 + n.channel.len() + n.payload.len()
+            if listener.bytes + size <= NOTIFY_QUEUE_LIMIT {
+                listener.bytes += size
+                if listener.channels.contains(n.channel) { listener.unread.push(n.clone()) }
+            } else {
+                listener.bytes = NOTIFY_QUEUE_LIMIT
+            }
         }
     }
 }
@@ -74,12 +143,7 @@ pub fn Engine.take_notices(mut e: Engine, connection: u64) -> Vec<Notice> {
 }
 
 pub fn Engine.queue_bytes(e: Engine, id: u64, database: str) -> u64 fails { Error } {
-    let branch = e.active[index(e,id)?].branch
-    let bytes = 0u64
-    for l in e.listeners {
-        if l.branch == branch && l.database == database && l.bytes > bytes { bytes = l.bytes }
-    }
-    bytes
+    branch_queue_bytes(e, e.active[index(e,id)?].branch, database)
 }
 
 pub fn Engine.has_listeners(e: Engine) -> bool { !e.listeners.is_empty() }

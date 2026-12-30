@@ -146,7 +146,6 @@ priv struct DeferredCommit {
     tx: u64,
     now: u64,
     cost: transactions.LogicalCost,
-    actions: Vec<transactions.AsyncAction> = [],
     settings: Map<str, Option<str>>,
     updates: Vec<types.Change>,
     results: Vec<Output> = [],
@@ -960,7 +959,6 @@ priv fn validate_commit(mut s: Session, mut e: transactions.Engine, now: u64, ba
 priv struct DetachedFinish {
     tx: u64,
     cost: transactions.LogicalCost,
-    actions: Vec<transactions.AsyncAction>,
     settings: Map<str, Option<str>>,
     updates: Vec<types.Change>,
 }
@@ -975,12 +973,11 @@ priv fn detach_finishing_tx(mut s: Session, mut e: transactions.Engine, now: u64
     s.state = .Idle
     if tx == 0 { return .None }
     s.saved_settings = []
-    let actions = e.take_async(tx)?
     let settings = std.mem.replace(mut s.settings, .{}).session
     let cost = e.logical_cost(tx)?
     e.swap_temporary(tx, mut s.temporary)?
     let updates = e.temporary_updates(tx)?
-    .Some(.{ tx, cost, actions, settings, updates })
+    .Some(.{ tx, cost, settings, updates })
 }
 
 priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u64, is_sync: bool, extended: bool,
@@ -991,7 +988,6 @@ priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u
     e.enqueue_commit(detached.tx, now, s.actor, s.credential)?
     s.deferred = .Some(.{
         tx: detached.tx, now, cost: detached.cost,
-        actions: move detached.actions,
         settings: move detached.settings, updates: move detached.updates,
         pending_warning: move pending_warning,
         pending_output: move pending_output,
@@ -999,8 +995,8 @@ priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u
     })
 }
 
-priv fn finalize_commit_state(mut s: Session, mut e: transactions.Engine, outcome: transactions.Resolution, cost: transactions.LogicalCost,
-    move actions: Vec<transactions.AsyncAction>, move settings: Map<str, Option<str>>, move updates: Vec<types.Change>) {
+priv fn finalize_commit_state(mut s: Session, outcome: transactions.Resolution, cost: transactions.LogicalCost,
+    move settings: Map<str, Option<str>>, move updates: Vec<types.Change>) {
     end_cursors(mut s, !(outcome is .RolledBack))
     if outcome is .Published(_) || (outcome is .ReadOnly && !updates.is_empty()) {
         // Telemetry must never wrap or fail a published commit.
@@ -1008,7 +1004,6 @@ priv fn finalize_commit_state(mut s: Session, mut e: transactions.Engine, outcom
         s.committed.write_bytes = std.u64.saturating_add(s.committed.write_bytes, cost.write_bytes)
     }
     if !(outcome is .RolledBack) {
-        if !actions.is_empty() && s.target is .Live(branch) { e.publish_async(branch, s.database, s.connection, actions) }
         s.temporary.install(move updates)
         for key in settings.keys() {
             if settings.get_cloned(key) is .Some(.Some(value)) {
@@ -1024,11 +1019,11 @@ pub fn Session.complete_deferred_commit(mut s: Session, mut e: transactions.Engi
     if outcome is .RolledBack && !(d.pending_output == .Some(.Command("COMMIT"))) {
         fail transactions.Error.Invalid
     }
-    finalize_commit_state(mut s, mut e, outcome, d.cost, move d.actions, move d.settings, move d.updates)
+    finalize_commit_state(mut s, outcome, d.cost, move d.settings, move d.updates)
     if d.is_sync {
         let results = s.take_completed()
         let synced = reply(s, move results)
-        synced.notifications = s.take_notifications(mut e)
+        synced.notifications = s.take_notifications(mut e, d.now)
         return .Sync(move synced)
     }
     let results = move d.results
@@ -1038,7 +1033,7 @@ pub fn Session.complete_deferred_commit(mut s: Session, mut e: transactions.Engi
     }
     let response = reply(s, move results)
     response.prefix = move d.prefix
-    response.notifications = s.take_notifications(mut e)
+    response.notifications = s.take_notifications(mut e, d.now)
     .Query(move response)
 }
 
@@ -1075,7 +1070,7 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
         e.abort(detached.tx)?
         transactions.Resolution.ReadOnly
     } else { e.commit_tx(detached.tx, now, s.actor)? }
-    finalize_commit_state(mut s, mut e, outcome, detached.cost, move detached.actions, move detached.settings, move detached.updates)
+    finalize_commit_state(mut s, outcome, detached.cost, move detached.settings, move detached.updates)
     outcome
 }
 
@@ -1317,6 +1312,7 @@ priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: 
     if s.actor is .Some(by) { e.identify(s.tx, by.principal)? }
     if s.connection == 0 { s.connection = s.tx }
     e.advisory_session(s.tx, s.connection)?
+    if !historical { e.async_session(s.tx, s.connection, s.database)? }
     if s.peer is .Some(peer) { e.backend(s.connection, peer.pid) }
     if !chain {
         s.isolation = if historical { "repeatable read" } else { default_level(s) }
@@ -1494,7 +1490,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Some(.Command("UNLISTEN"))
             } else if stmt is .Notify(channel,payload) {
                 if payload.len() >= 8000 { fail Diagnostic { code: "22023", message: "payload string too long" } }
-                e.stage_async(s.tx, .Send(channel.clone(),payload.clone()))?
+                stage_notify(mut e, s.tx, channel.clone(), payload.clone())?
                 .Some(.Command("NOTIFY"))
             } else if stmt is .LockTable(targets, mode, nowait) {
                 let prior = s.state
@@ -1772,7 +1768,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if !validate_commit(mut s, mut e, end, batch, mut results)? { return }
             }
             let pinned_read = !(s.isolation == "serializable" && s.target is .Live(_)) &&
-                output_fields(output).is_some() && !e.has_writes(s.tx)?
+                output_fields(output).is_some() && !e.has_writes(s.tx)? && !e.has_async(s.tx)?
             // A read can finish its admitted fetch through a deadline.
             if pinned_read { e.observe(end)? } else { observe_dispatch(mut s, mut e, end)? }
             if s.defer_commit && !pinned_read && s.tx != 0 && e.can_batch_commit(s.tx)? {

@@ -20,7 +20,7 @@ Undo == /\ ~published /\ saved > 0
         /\ pending' = SubSeq(pending,1,saved-1)
         /\ saved' = 0
         /\ UNCHANGED <<listening, staged, busy, published, inbox, delivered, eligible, busyDelivered>>
-Publish == /\ ~published /\ published' = TRUE
+Publish == /\ ~published /\ pending # <<>> /\ published' = TRUE
            /\ eligible' = IF listening THEN At(pending) ELSE {}
            /\ inbox' = IF listening THEN pending ELSE <<>>
            /\ pending' = <<>> /\ saved' = 0
@@ -46,5 +46,5 @@ Unique == /\ Len(pending) = Cardinality(At(pending))
           /\ Len(delivered) = Cardinality(At(delivered))
 Cases == /\ (delivered = <<1, 2>>) => PrintT("committed notify delivered in order")
          /\ (delivered = <<1>> /\ 2 \in discarded) => PrintT("savepoint rollback discards inner notify")
-         /\ (~listening /\ staged /\ busy /\ pending = <<>>) => PrintT("uncommitted listen isolated before commit")
+         /\ (~listening /\ staged /\ busy /\ published /\ inbox = <<>> /\ delivered = <<>>) => PrintT("uncommitted listen isolated before commit")
 =============================================================================
