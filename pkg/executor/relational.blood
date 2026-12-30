@@ -13,7 +13,7 @@ priv fn image_indexes(image: Image) -> Vec<WriteIndex> {
     let result: Vec<WriteIndex> = []
     for i in 0..image.table.columns.len() {
         if !image.table.columns[i].primary { continue }
-        result.push(.{ oid: 0, primary: true, index: .{ name: primary_index(image), column: i, tail: image.table.primary_tail.clone() } })
+        result.push(.{ oid: 0, primary: true, index: .{ name: primary_index(image), column: i, tail: image.table.primary_tail.clone(), include: image.table.primary_include.clone() } })
     }
     for item in image.indexes { result.push(.{ oid: item.id.oid, primary: false, index: item.index.clone() }) }
     result
@@ -41,47 +41,128 @@ priv fn parent_position(images: [Image], fk: catalog.ForeignKey) -> Option<u64> 
     .None
 }
 
-// The parent's encoded primary key, or None when MATCH SIMPLE or an
-// all-NULL MATCH FULL key references nothing.
-priv fn reference_target(parent: Image, child: catalog.Table, fk: catalog.ForeignKey, row: [keys.Value]) -> Option<Vec<u8>>
+// Resolve the parent's primary key or standalone non-deferrable unique index
+// covering fk's target columns, returning (index_name, index_cols, fk_cols).
+priv fn image_reference_index(parent: Image, child: catalog.Table, fk: catalog.ForeignKey)
+    -> (str, Vec<u64>, Vec<u64>) fails { Diagnostic, catalog.Error } {
+    let first = column(parent.table, fk.target, 0) ?? fail foreign_error(child.name, fk)
+    let tail = key_tail(parent.table, first, fk.targets) ?? fail foreign_error(child.name, fk)
+    let fk_cols: Vec<u64> = [first]
+    for pos in tail { fk_cols.push(pos) }
+    let child_cols: Vec<u64> = [fk.column]
+    for pos in fk.tail { child_cols.push(pos) }
+    if fk_cols.len() != child_cols.len() { fail foreign_error(child.name, fk) }
+    for i in 0..fk_cols.len() {
+        if !comparable_keys(parent.table.columns[fk_cols[i]], child.columns[child_cols[i]]) {
+            fail foreign_error(child.name, fk)
+        }
+    }
+    let pk = catalog.primary_columns(parent.table)?
+    if pk.len() == fk_cols.len() && (for col in pk { if !fk_cols.contains(col) { break false } } else { true }) {
+        return (parent.table.name.clone(), pk, fk_cols)
+    }
+    let ordered = parent.indexes.clone()
+    ordered.sort_by { a, b => a.id.oid.cmp(b.id.oid) }
+    for item in ordered {
+        let idx = item.index
+        if !idx.unique || idx.deferrable || idx.lower || !idx.predicate.is_empty() || idx.tail.len() != tail.len() { continue }
+        let cols: Vec<u64> = [idx.column]
+        for col in idx.tail { cols.push(col) }
+        if for col in cols { if !fk_cols.contains(col) { break false } } else { true } {
+            return (idx.name.clone(), cols, fk_cols)
+        }
+    }
+    fail foreign_error(child.name, fk)
+}
+
+// The parent's encoded key in supporting-index column order, or None when
+// MATCH SIMPLE or an all-NULL MATCH FULL key references nothing.
+priv fn reference_target(parent: Image, child: catalog.Table, fk: catalog.ForeignKey,
+    index_name: str, idx_cols: [u64], fk_cols: [u64], row: [keys.Value]) -> Option<Vec<u8>>
     fails { Diagnostic, catalog.Error } {
     let value = key_values(row, fk.column, fk.tail)
     if value.contains(.Null) {
         if fk.full { for part in value { if !(part is .Null) { fail foreign_error(child.name, fk) } } }
         return .None
     }
-    let positions = catalog.primary_columns(parent.table)?
-    if positions.len() != value.len() { fail foreign_error(child.name, fk) }
     let kinds: Vec<keys.Kind> = []
     let cast: Vec<keys.Value> = []
-    for i in 0..positions.len() {
-        let field = parent.table.columns[positions[i]]
-        let target = if i == 0 { fk.target } else { fk.targets[i-1] }
-        if field.name != target { fail foreign_error(child.name, fk) }
+    for col in idx_cols {
+        let slot = for j in 0..fk_cols.len { if fk_cols[j] == col { break j } } else { fail foreign_error(child.name, fk) }
+        let field = parent.table.columns[col]
         kinds.push(field.kind)
         // A child wider than its parent can hold a value no parent has.
-        let .Ok(cell) = try reference_cast(key_cell(field, value[i])?, field.kind) else { fail foreign_error(child.name, fk) }
+        let .Ok(cell) = try reference_cast(key_cell(field, value[slot])?, field.kind) else { fail foreign_error(child.name, fk) }
         cast.push(cell)
     }
-    .Some(catalog.composite(fk.parent, kinds, cast)?)
+    .Some(catalog.composite(index_name, kinds, cast)?)
 }
 
-priv fn primary_entries(parent: Image) -> Set<Vec<u8>> fails { catalog.Error, Diagnostic } {
-    let positions = catalog.primary_columns(parent.table)?
+priv fn parent_entries(parent: Image, index_name: str, positions: [u64]) -> Set<Vec<u8>> fails { catalog.Error, Diagnostic } {
     let kinds: Vec<keys.Kind> = []
     for pos in positions { kinds.push(parent.table.columns[pos].kind) }
     let result: Set<Vec<u8>> = Set.new()
     for row in parent.rows {
+        if for pos in positions { if row[pos] is .Null { break true } } else { false } { continue }
         let values: Vec<keys.Value> = []
         for pos in positions { values.push(key_cell(parent.table.columns[pos], row[pos])?) }
-        result.insert(catalog.composite(parent.table.name, kinds, values)?)
+        result.insert(catalog.composite(index_name, kinds, values)?)
     }
     result
+}
+
+priv fn check_view_acyclic(images: [Image], name: str, depth: u64) fails { catalog.Error } {
+    if depth > images.len { fail catalog.Error.Invalid }
+    let item = for img in images { if img.storage == name { break img } } else { fail catalog.Error.Invalid }
+    if item.table.view.is_empty() { return }
+    for src in view_source_names(item.table) {
+        if src == name { fail catalog.Error.Invalid }
+        check_view_acyclic(images, src, depth + 1)?
+    }
+}
+
+priv fn validate_query_view(images: [Image], image: Image) fails { catalog.Error } {
+    let table = image.table
+    if !image.rows.is_empty() || !image.indexes.is_empty() || !table.checks.is_empty() || table.reference.is_some() ||
+        table.columns.is_empty() || table.slots.len() != table.columns.len() { fail catalog.Error.Invalid }
+    for i in 0..table.slots.len() { if table.slots[i] != i + 1 { fail catalog.Error.Invalid } }
+    let (query, sources) = view_query(table) ?? fail catalog.Error.Invalid
+    check_view_acyclic(images, image.storage, 0)?
+    let need = CatalogNeeds {}
+    if (try catalog_dependencies(query, mut need)) is .Err(_) { fail catalog.Error.Invalid }
+    let data = CatalogData { describing: true, types: catalog_types() }
+    let defaults = Session.new(0)
+    for key in ["application_name","datestyle","intervalstyle","timezone","search_path","client_min_messages",
+        "standard_conforming_strings","default_transaction_isolation","transaction_isolation","transaction_deferrable",
+        "transaction_read_only","default_transaction_read_only","server_version_num","server_version","client_encoding",
+        "server_encoding","integer_datetimes","max_identifier_length"] {
+        let (_, value) = show_setting(defaults, key) ?? fail catalog.Error.Invalid
+        data.configuration.insert(key.clone(), value)
+    }
+    for source in sources {
+        if source.temporary || source.name == table.name { fail catalog.Error.Invalid }
+        let target = for item in images { if item.storage == source.name { break item.table } } else { fail catalog.Error.Invalid }
+        let descriptor = CatalogRows {}
+        for col in target.columns {
+            descriptor.columns.push(.{ collation: col.collation.clone(), field: .{ name: col.name.clone(), oid: field_oid(col), modifier: field_modifier(col) } })
+        }
+        if !descriptor.columns.is_empty() {
+            descriptor.columns[0].missing = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"]
+        }
+        data.heaps.insert(source.position, move descriptor)
+    }
+    let output: Option<CatalogRows> = try catalog_select(data, query, [], [], true)
+    let .Some(output) = move output else { fail catalog.Error.Invalid }
+    if output.columns.len() != table.columns.len() { fail catalog.Error.Invalid }
+    for i in 0..table.columns.len() {
+        if field_oid(table.columns[i]) != output.columns[i].field.oid { fail catalog.Error.Invalid }
+    }
 }
 
 priv fn validate_definition(images: [Image], image: Image) fails { Diagnostic, catalog.Error } {
     let table = image.table
     if !table.view.is_empty() {
+        if table.view.starts_with(QUERY_VIEW) { return validate_query_view(images, image)? }
         let base = for item in images { if item.storage == table.view { break item } } else { fail catalog.Error.Invalid }
         if !base.table.view.is_empty() || !image.rows.is_empty() || !image.indexes.is_empty() { fail catalog.Error.Invalid }
         for slot in table.slots {
@@ -91,7 +172,10 @@ priv fn validate_definition(images: [Image], image: Image) fails { Diagnostic, c
         return
     }
     validate_expressions(table)?
-    if table.reference is .Some(fk) && parent_position(images, fk).is_none() { fail foreign_error(table.name, fk) }
+    if table.reference is .Some(fk) {
+        let .Some(at) = parent_position(images, fk) else { fail foreign_error(table.name, fk) }
+        let _ = image_reference_index(images[at], table, fk)?
+    }
 }
 
 // NOT VALID constraints bind only rows written since. "changed" names those
@@ -126,8 +210,9 @@ priv fn validate_rows(images: [Image], image: Image, changed: Set<u64>) needs { 
     }
     let .Some(fk) = table.reference else { return }
     let .Some(at) = parent_position(images, fk) else { fail foreign_error(table.name, fk) }
-    let parents = primary_entries(images[at])?
+    let (index_name, idx_cols, fk_cols) = image_reference_index(images[at], table, fk)?
+    let parents = parent_entries(images[at], index_name, idx_cols)?
     for row in image.rows {
-        if reference_target(images[at], table, fk, row)? is .Some(key) && !parents.contains(key) { fail foreign_error(table.name, fk) }
+        if reference_target(images[at], table, fk, index_name, idx_cols, fk_cols, row)? is .Some(key) && !parents.contains(key) { fail foreign_error(table.name, fk) }
     }
 }

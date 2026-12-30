@@ -167,9 +167,9 @@ LockExclusion ==
     ~(lState = "locked" /\ wState = "active" /\ ConflictsWithWrite(mode, wLock))
 
 KeyShareSnapshotRetention ==
-    (lSnapBeforeCommit /\ mode = "KeyShare" /\ lState \in {"locked", "committed"} /\
+    (lSnapBeforeCommit /\ mode = "KeyShare" /\ lState \in {"locked", "committed", "done_empty", "aborted_40001"} /\
      (wState # "committed" \/ (head # <<>> /\ head[1] = 1)))
-        => lObserved = <<1, 1>>
+        => (lState \in {"locked", "committed"} /\ lObserved = <<1, 1>>)
 
 ConflictingUpdateResolution ==
     /\ (lSnapBeforeCommit /\ wState = "committed" /\ ChainConflicts(mode, <<1, 1>>, head) /\ level \in {"RR", "S"})
@@ -190,7 +190,7 @@ TraversedLockProtectsSuccessor ==
         => (w2Blocked <=> (w2Op \in {"key", "delete"}))
 
 Cases ==
-    /\ (Done /\ lSnapBeforeCommit /\ mode = "KeyShare" /\ wState = "committed" /\
+    /\ (Done /\ lSnapBeforeCommit /\ mode = "KeyShare" /\ level \in {"RR", "S"} /\ wState = "committed" /\
         head = <<1, 2>> /\ lState = "committed" /\ lObserved = <<1, 1>>)
        => PrintT("keyshare retains pre-commit snapshot")
     /\ (Done /\ lSnapBeforeCommit /\ mode = "KeyShare" /\ wState = "committed" /\

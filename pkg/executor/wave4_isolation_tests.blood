@@ -193,3 +193,58 @@ test "a concurrent successor reevaluates serial DEFAULT once after an advisory w
         assert b.resume(mut e, 4)?.results[0] is .Rows { rows, .. } && rows == [[.Some("4")]]
     }
 }
+
+@tag("native")
+test "recheck re-evaluates changed advisory arguments and extended Parse and Bind honor statement_timeout" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, k int, v text); INSERT INTO t VALUES(1,1,'orig')")?
+        assert a.query_live(mut e, "SELECT pg_try_advisory_lock(2)")?.results[0] is .Rows { rows, .. } && rows == [[.Some("t")]]
+        assert a.query_live(mut e, "BEGIN; UPDATE t SET k=2 WHERE id=1")?.state is .InTrans
+        assert b.query_live(mut e, "UPDATE t SET v='changed' WHERE pg_try_advisory_lock(k)")?.waiting
+        assert a.query_live(mut e, "COMMIT")?.state is .Idle
+        assert b.resume_live(mut e)?.results == [.Command("UPDATE 0")]
+        assert a.query_live(mut e, "SELECT k, v FROM t")?.results[0] is .Rows { rows, .. } && rows == [[.Some("2"), .Some("orig")]]
+
+        assert b.parse_live(mut e, "SELECT * FROM t", [], "sel")?.results[0] is .Rows { .. }
+        assert b.query_live(mut e, "SET statement_timeout = '2s'; SET lock_timeout = 0")?.results == [.Command("SET"), .Command("SET")]
+        assert a.query_live(mut e, "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE")?.state is .InTrans
+        assert b.parse_live(mut e, "SELECT * FROM t", [], "blocked_parse")?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        assert b.resume_live(mut e)?.results == [.Failure(.{ code: "57014", message: "canceling statement due to statement timeout" })]
+        let _ = b.sync_reply(mut e)?
+        assert b.resolve_live(mut e, .Some(0), .{}, "sel", "p1")?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        assert b.resume_live(mut e)?.results == [.Failure(.{ code: "57014", message: "canceling statement due to statement timeout" })]
+        let _ = b.sync_reply(mut e)?
+        assert a.query_live(mut e, "ROLLBACK")?.state is .Idle
+    }
+}
+
+@tag("native")
+test "DROP INDEX enforces standalone unique FK dependencies and PRIMARY KEY and ADD UNIQUE preserve INCLUDE" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE TABLE p(id int, note text, code int, PRIMARY KEY (id) INCLUDE (note)); CREATE UNIQUE INDEX p_u ON p(code); CREATE TABLE c(code int REFERENCES p(code))")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("CREATE TABLE")]
+        assert s.query(mut e, 2, "ALTER TABLE p ADD UNIQUE (id) INCLUDE (code)")?.results == [.Command("ALTER TABLE")]
+        let defs = s.query(mut e, 3, "SELECT conname, pg_get_constraintdef(oid), pg_get_indexdef(conindid) FROM pg_constraint WHERE conrelid = 'p'::regclass AND contype IN ('p','u') ORDER BY contype")?
+        assert defs.results[0] is .Rows { rows, .. } && rows == [
+            [.Some("p_pkey"), .Some("PRIMARY KEY (id) INCLUDE (note)"), .Some("CREATE UNIQUE INDEX p_pkey ON public.p USING btree (id) INCLUDE (note)")],
+            [.Some("p_id_code_key"), .Some("UNIQUE (id) INCLUDE (code)"), .Some("CREATE UNIQUE INDEX p_id_code_key ON public.p USING btree (id) INCLUDE (code)")],
+        ]
+        assert s.query(mut e, 4, "DROP INDEX p_u")?.results[0] is .Failure(err) && err.code == "2BP01"
+        assert s.query(mut e, 5, "INSERT INTO p VALUES (1, 'n', 10); INSERT INTO c VALUES (10)")?.results ==
+            [.Command("INSERT 0 1"), .Command("INSERT 0 1")]
+        assert s.query(mut e, 6, "DELETE FROM p WHERE id = 1")?.results[0] is .Failure(fk_err) && fk_err.code == "23503"
+        assert s.query(mut e, 7, "DROP INDEX p_u CASCADE; DELETE FROM p WHERE id = 1")?.results ==
+            [.Command("DROP INDEX"), .Command("DELETE 1")]
+    }
+}

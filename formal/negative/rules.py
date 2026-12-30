@@ -254,6 +254,8 @@ RULES = [
     ("NamedBindings", "[bound EXCEPT ![p] = Vacant]", "bound", "Closed"),
     ("TupleLockChain", "ELSE IF ~ChainConflicts(mode, lSnapRow, head)\n               THEN /\\ lState' = \"locked\"\n                    /\\ lObserved' = lSnapRow",
      "ELSE IF ~ChainConflicts(mode, lSnapRow, head)\n               THEN /\\ lState' = \"locked\"\n                    /\\ lObserved' = head", "KeyShareSnapshotRetention"),
+    ("TupleLockChain", "ELSE IF ~ChainConflicts(mode, lSnapRow, head)\n               THEN /\\ lState' = \"locked\"\n                    /\\ lObserved' = lSnapRow",
+     "ELSE IF ~ChainConflicts(mode, lSnapRow, head) /\\ level = \"RC\"\n               THEN /\\ lState' = \"locked\"\n                    /\\ lObserved' = lSnapRow", "KeyShareSnapshotRetention"),
     ("TupleLockChain", "ELSE IF level \\in {\"RR\", \"S\"}\n                    THEN /\\ lState' = \"aborted_40001\"",
      "ELSE IF FALSE /\\ level \\in {\"RR\", \"S\"}\n                    THEN /\\ lState' = \"aborted_40001\"", "ConflictingUpdateResolution"),
     ("TupleLockChain", "~(wState = \"active\" /\\ ConflictsWithWrite(mode, wLock))",
