@@ -1,10 +1,33 @@
 namespace transactions
 
-// Both namespaces keep their own log and ordered index. Each position
-// belongs to exactly one key and is visible only below the caller's cut.
+priv const NO_LINK: u64 = std.u64.MAX
+
+@derive(Copy)
+priv enum LinkSeek { Hit(u64) }
+
+priv fn seek_link(tree: std.BTreeMap<Vec<u8>, u64>, key: Vec<u8>) -> u64 {
+    try {
+        tree.for_each_range(.Included(key.clone()), .Unbounded) { _, slot => fail LinkSeek.Hit(slot) }
+        NO_LINK
+    } catch { LinkSeek.Hit(slot) => slot }
+}
+
+priv struct EditNode {
+    key: Vec<u8>,
+    positions: Vec<u64>,
+    prev: u64 = NO_LINK,
+    next: u64 = NO_LINK,
+}
+
+// Both namespaces keep their own log and key-ordered doubly-linked index so
+// forward and reverse bounded scans seek once in O(log N) and step in O(1).
 priv struct EditLog {
     entries: Vec<types.Change> = [],
-    places: std.BTreeMap<Vec<u8>, Vec<u64>> = std.BTreeMap.new(),
+    places: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new(),
+    keys: Vec<EditNode> = [],
+    head: u64 = NO_LINK,
+    tail: u64 = NO_LINK,
+    free: Vec<u64> = [],
 }
 
 priv fn visible_position(positions: Vec<u64>, before: u64) -> Option<u64> {
@@ -14,14 +37,25 @@ priv fn visible_position(positions: Vec<u64>, before: u64) -> Option<u64> {
 }
 
 priv fn last_edit(log: EditLog, key: Vec<u8>, before: u64) -> Option<u64> {
-    let .Some(positions) = log.places.get_view(key) else { return .None }
-    visible_position(positions, before)
+    let .Some(slot) = log.places.get_cloned(key) else { return .None }
+    visible_position(log.keys[slot].positions, before)
 }
 
 priv fn push_edit(mut log: EditLog, move change: types.Change) {
-    let positions = log.places.remove(change.key) ?? []
-    positions.push(log.entries.len())
-    log.places.insert(change.key.clone(), move positions)
+    let entry_pos = log.entries.len()
+    if log.places.get_cloned(change.key) is .Some(slot) {
+        log.keys[slot].positions.push(entry_pos)
+        log.entries.push(move change)
+        return
+    }
+    let next = seek_link(log.places, change.key)
+    let prev = if next == NO_LINK { log.tail } else { log.keys[next].prev }
+    let slot = log.free.pop() ?? log.keys.len()
+    let node = EditNode { key: change.key.clone(), positions: [entry_pos], prev, next }
+    if slot == log.keys.len() { log.keys.push(move node) } else { log.keys[slot] = move node }
+    if prev == NO_LINK { log.head = slot } else { log.keys[prev].next = slot }
+    if next == NO_LINK { log.tail = slot } else { log.keys[next].prev = slot }
+    log.places.insert(change.key.clone(), slot)
     log.entries.push(move change)
 }
 
@@ -30,27 +64,63 @@ priv fn truncate_edits(mut log: EditLog, size: u64) {
     // precede size. Never rescan that prefix for later discarded edits.
     for i in size..log.entries.len() {
         let key = log.entries[i].key
-        let .Some(current) = log.places.get_view(key) else { continue }
-        if current[current.len() - 1] < size { continue }
-        let positions = log.places.remove(key) ?? []
-        let end = positions.view_of().partition_point { at => at < size }
+        let .Some(slot) = log.places.get_cloned(key) else { continue }
+        let len = log.keys[slot].positions.len()
+        if log.keys[slot].positions[len - 1] < size { continue }
+        let end = log.keys[slot].positions.view_of().partition_point { at => at < size }
         if end != 0 {
-            positions.truncate(end)
-            log.places.insert(key.clone(), move positions)
+            log.keys[slot].positions.truncate(end)
+        } else {
+            let _ = log.places.remove(key)
+            let prev = log.keys[slot].prev
+            let next = log.keys[slot].next
+            if prev == NO_LINK { log.head = next } else { log.keys[prev].next = next }
+            if next == NO_LINK { log.tail = prev } else { log.keys[next].prev = prev }
+            log.keys[slot] = .{ key: [], positions: [] }
+            log.free.push(slot)
         }
     }
     log.entries.truncate(size)
 }
 
+priv fn edit_start_slot(log: EditLog, lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) -> u64 {
+    if log.places.is_empty() { return NO_LINK }
+    if upper is .Some(end) && std.bytes.cmp(lower, end) != .Less { return NO_LINK }
+    if !reverse {
+        let slot = if lower.is_empty() { log.head } else { seek_link(log.places, lower) }
+        if slot != NO_LINK && upper is .Some(end) && std.bytes.cmp(log.keys[slot].key, end) != .Less {
+            return NO_LINK
+        }
+        return slot
+    }
+    let slot = if upper is .Some(end) {
+        let next = seek_link(log.places, end)
+        if next == NO_LINK { log.tail } else { log.keys[next].prev }
+    } else { log.tail }
+    if slot != NO_LINK && std.bytes.cmp(log.keys[slot].key, lower) == .Less { return NO_LINK }
+    slot
+}
+
+priv fn step_edit_slot(log: EditLog, slot: u64, lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) -> u64 {
+    let next = if reverse { log.keys[slot].prev } else { log.keys[slot].next }
+    if next == NO_LINK { return NO_LINK }
+    if reverse {
+        if std.bytes.cmp(log.keys[next].key, lower) == .Less { return NO_LINK }
+    } else if upper is .Some(end) && std.bytes.cmp(log.keys[next].key, end) != .Less {
+        return NO_LINK
+    }
+    next
+}
+
 priv fn edits_in_range(log: EditLog, lower: Vec<u8>, upper: Option<Vec<u8>>, before: u64) -> Vec<types.Change> {
     let rows: Vec<types.Change> = []
     if before == 0 { return rows }
-    let hi: std.Bound<Vec<u8>> = match upper {
-        .Some(key) => .Excluded(key.clone()),
-        .None => .Unbounded,
-    }
-    log.places.for_each_range(.Included(lower.clone()), hi) { _, positions =>
-        if visible_position(positions, before) is .Some(pos) { rows.push(log.entries[pos].clone()) }
+    let slot = edit_start_slot(log, lower, upper, false)
+    while slot != NO_LINK {
+        if visible_position(log.keys[slot].positions, before) is .Some(pos) {
+            rows.push(log.entries[pos].clone())
+        }
+        slot = step_edit_slot(log, slot, lower, upper, false)
     }
     rows
 }
