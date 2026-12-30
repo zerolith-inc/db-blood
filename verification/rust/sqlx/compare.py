@@ -1,15 +1,14 @@
 """Compare one locked SQLx client on two disposable SCRAM loopback servers."""
 import os
 from pathlib import Path
-import runpy
 import subprocess
 import sys
 import tempfile
 
 import psycopg
 
-ROOT = Path(__file__).resolve().parents[3]
-local = runpy.run_path(str(ROOT / "formal/local_process.py"))
+from harness.local import HOST, configure, free_port, postgres_reference, running
+from harness.sql import local_dsn
 
 
 CONNECTED = "connected 180007"
@@ -81,7 +80,7 @@ def compare(client, reference_port, target_port, database="main"):
     controls(reference)
     check(reference, observe(client, target_port, database))
     if database != "main":
-        dsn = local["client"]["local_dsn"](local["HOST"], target_port)
+        dsn = local_dsn(HOST, target_port)
         with psycopg.connect(dsn, autocommit=True) as parent:
             result = parent.pgconn.exec_(b"SELECT * FROM sqlx_pool")
             check(b"42P01", result.error_field(psycopg.pq.DiagnosticField.SQLSTATE))
@@ -93,11 +92,11 @@ def main(client, executable):
             del os.environ[name]
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        with local["postgres_reference"](root, port):
-            target = local["free_port"]()
-            with local["running"](executable, root / "db", target):
+        configure(root)
+        port = free_port()
+        with postgres_reference(root, port):
+            target = free_port()
+            with running(executable, root / "db", target):
                 compare(client, port, target)
         print("Blood main matched SQLx prepared transactions, rollback, reuse and reconnect.")
 

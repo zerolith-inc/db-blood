@@ -215,7 +215,7 @@
               models = pkgs.mkShell {
                 packages = with pkgs; [
                   lean4 tlaplus alloy6 z3
-                  (python3.withPackages (p: [ p.hypothesis ]))
+                  (python3.withPackages (p: [ common.harness p.hypothesis ]))
                   jq git cacert coreutils
                 ];
               };

@@ -75,6 +75,52 @@ def exercise(conn):
                 if tag == b"Z":
                     break
             observed.append(("EXECUTE", fmt, lim, frames))
+        conn.execute("CREATE TABLE wire_other(x integer)")
+        conn.execute("INSERT INTO wire_other VALUES (99)")
+        for idx, (case, middle) in enumerate((
+            ("dealloc", "DEALLOCATE dyn"),
+            ("replace_col", "DEALLOCATE dyn; PREPARE dyn AS SELECT k AS renamed FROM wire_rel WHERE k=1"),
+            ("replace_join", "DEALLOCATE dyn; PREPARE dyn AS SELECT wire_other.x FROM wire_other, wire_rel WHERE wire_rel.k=1"),
+            ("replace_width", "DEALLOCATE dyn; PREPARE dyn AS SELECT k, k FROM wire_rel WHERE k=1"),
+            ("replace_mod", "DEALLOCATE dyn; PREPARE dyn AS SELECT 'a'::varchar(5)"),
+            ("replace_type", "DEALLOCATE dyn; PREPARE dyn AS SELECT 'hi'::text"),
+        )):
+            if idx > 0 and case != "replace_col":
+                conn.execute("DEALLOCATE dyn")
+            conn.execute("PREPARE dyn AS SELECT 'a'::varchar(3)" if case == "replace_mod" else "PREPARE dyn AS SELECT k FROM wire_rel WHERE k=1")
+            conn.execute("BEGIN")
+            raw.sendall(wire.parse("", "EXECUTE dyn") + wire.bind("p_dyn", "", outputs=[1]) + wire.describe(b"P", "p_dyn") + wire.message(b"S"))
+            while wire.receive(reader)[0] != b"Z":
+                pass
+            conn.execute(middle)
+            raw.sendall(wire.execute("p_dyn") + wire.message(b"S"))
+            frames = []
+            while True:
+                tag, body = wire.receive(reader)
+                frames.append((tag, [f for f in body if f.startswith(b"C")] if tag == b"E" else body))
+                if tag == b"Z":
+                    break
+            observed.append((case, frames))
+            conn.execute("ROLLBACK")
+        conn.execute("DEALLOCATE dyn")
+        conn.execute("BEGIN")
+        raw.sendall(wire.parse("", "EXECUTE late") + wire.bind("p_late", "", outputs=[1]) + wire.describe(b"P", "p_late") + wire.message(b"S"))
+        late_bind = []
+        while True:
+            tag, body = wire.receive(reader)
+            late_bind.append((tag, body))
+            if tag == b"Z":
+                break
+        conn.execute("PREPARE late AS SELECT 7")
+        raw.sendall(wire.execute("p_late") + wire.message(b"S"))
+        late_exec = []
+        while True:
+            tag, body = wire.receive(reader)
+            late_exec.append((tag, body))
+            if tag == b"Z":
+                break
+        observed.append(("bind_before_prepare", late_bind, late_exec))
+        conn.execute("ROLLBACK")
     return observed
 
 
