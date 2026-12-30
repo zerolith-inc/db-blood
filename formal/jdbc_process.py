@@ -1,6 +1,4 @@
 """Compare session-private tables and the unchanged pgJDBC pool transcript."""
-import os
-import socket
 import sys
 import tempfile
 from functools import partial
@@ -23,9 +21,7 @@ def keys(conn, name, expected, state="IDLE"):
 def bound_views(conn):
     # Bind the permanent table, then shadow it. A second portal sees
     # the temporary table as of Bind even after the same session writes.
-    session = wire.WireSession(socket.socket(fileno=os.dup(conn.pgconn.socket)), handshake=False)
-    try:
-        session.sock.settimeout(5)
+    with wire.WireSession.borrowed(conn.pgconn) as session:
         exchange = partial(session.sync, status=b"T")
 
         def bind(name):
@@ -42,8 +38,6 @@ def bound_views(conn):
         simple('INSERT INTO "Draft" VALUES (4)', "INSERT 0 1")
         for name, value in [("before", b"9"), ("after", b"3")]:
             exchange(wire.execute(name), wire.row(value), wire.complete("SELECT 1"))
-    finally:
-        session.close(terminate=False)
 
 
 def readback(conn):

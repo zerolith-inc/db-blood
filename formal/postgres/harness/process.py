@@ -1,4 +1,5 @@
-"""Drive the pause gate and shared process, CLI, Unix admin HTTP and S3 helpers."""
+"""Drive the pause gate and shared process, CLI, Unix admin HTTP, TCP relay and S3 helpers."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import http.client
 import json
@@ -9,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+from threading import Thread
 import time
 
 
@@ -122,3 +124,52 @@ def invoke(db, action, expected=None):
 def interrupt(db, action, stop):
     with paused([sys.argv[1], db, action, stop]):
         invoke(db, "inspect")  # Exclusive even across a generation change.
+
+
+class TcpRelay:
+    """Loopback TCP relay supporting live traffic drops (cut/heal) and synchronous interception."""
+
+    def __init__(self, stack, target, *, host="127.0.0.1"):
+        self.host, self.target, self.up, self.epoch = host, target, True, 0
+        self.listener = stack.enter_context(socket.create_server((host, 0)))
+        self.port = self.listener.getsockname()[1]
+        stack.callback(self.listener.shutdown, socket.SHUT_RDWR)
+        Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                peer, _ = self.listener.accept()
+            except OSError:
+                return
+            epoch = self.epoch if self.up else None
+            try:
+                upstream = socket.create_connection((self.host, self.target), timeout=5)
+            except OSError:
+                peer.close()
+                continue
+            upstream.settimeout(None)
+            for source, sink in ((peer, upstream), (upstream, peer)):
+                Thread(target=self._pump, args=(source, sink, epoch), daemon=True).start()
+
+    def _pump(self, source, sink, epoch):
+        try:
+            while data := source.recv(65536):
+                if epoch == self.epoch:
+                    sink.sendall(data)
+            sink.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def cut(self):
+        self.up, self.epoch = False, self.epoch + 1
+
+    def heal(self):
+        self.up = True
+
+    @staticmethod
+    @contextmanager
+    def intercept(host="127.0.0.1", port=0, *, timeout=10):
+        with socket.create_server((host, port)) as proxy, ThreadPoolExecutor(1) as pool:
+            proxy.settimeout(timeout)
+            yield proxy, pool

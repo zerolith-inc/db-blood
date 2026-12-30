@@ -25,7 +25,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Event
 import time
 import tomllib
 
@@ -36,7 +36,7 @@ sys.path.insert(0, str(HERE))
 from client_history import History, brief, incomplete
 from harness.checksum import crc32c
 from harness.local import postgres_reference
-from harness.process import admin_api, compare, rclone_s3, zerolith_cli
+from harness.process import TcpRelay, admin_api, compare, rclone_s3, zerolith_cli
 from harness.sql import expect_raises, local_dsn, psql
 
 EVIDENCE = Path("target/evidence")
@@ -480,49 +480,6 @@ def single_fork_in_flight(root, stack, port):
     single["record_point"](nested / f"store/zdb/database-v2/{DATABASE}/selected-v2", 15)
 
 
-class Link:
-    """A TCP link to one voter. cut() keeps both processes alive but drops their traffic."""
-
-    def __init__(self, stack, target):
-        self.target, self.up, self.epoch = target, True, 0
-        self.listener = stack.enter_context(socket.create_server((HOST, 0)))
-        self.port = self.listener.getsockname()[1]
-        # Wake accept before ExitStack closes the listener.
-        stack.callback(self.listener.shutdown, socket.SHUT_RDWR)
-        Thread(target=self.accept, daemon=True).start()
-
-    def accept(self):
-        while True:
-            try:
-                peer, _ = self.listener.accept()
-            except OSError:
-                return
-            epoch = self.epoch if self.up else None
-            try:
-                voter = socket.create_connection((HOST, self.target), timeout=5)
-            except OSError:
-                peer.close()
-                continue
-            voter.settimeout(None)
-            for source, sink in ((peer, voter), (voter, peer)):
-                Thread(target=self.pump, args=(source, sink, epoch), daemon=True).start()
-
-    def pump(self, source, sink, epoch):
-        try:
-            while data := source.recv(65536):
-                if epoch == self.epoch:
-                    sink.sendall(data)
-            sink.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-
-    def cut(self):
-        self.up, self.epoch = False, self.epoch + 1
-
-    def heal(self):
-        self.up = True
-
-
 def lead(stack, root, member, epoch, peer, address, remote):
     """Create at epoch 1 or recover the selected member with one voter."""
     port = local["free_port"]()
@@ -570,7 +527,7 @@ def ha_partition(root, stack, port):
     stop, voter = ha["stop"], partial(ha["voter"], stack, root)
     standby, _ = voter(2, [])
     witness, address = voter(3, [])
-    link = Link(stack, address)
+    link = TcpRelay(stack, address, host=HOST)
     selector = root / f"store/zdb/database-v2/{DATABASE}/selected-v2"
     original, old = lead(stack, root, 1, 1, 3, link.port, port)
     require((selector.parent / "cluster-v1").is_file(), "missing cluster claim")

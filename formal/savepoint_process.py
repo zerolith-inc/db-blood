@@ -277,15 +277,11 @@ def scenario(dsn, reference):
             check("PostgreSQL", observer.server_version, 180007)
         extended.execute(observer, "CREATE TABLE cycles(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
         extended.execute(observer, "INSERT INTO cycles VALUES(1),(2)", {"tag": "INSERT 0 2"})
-        session = wire.WireSession(socket.socket(fileno=os.dup(owner.pgconn.socket)), handshake=False)
-        try:
-            session.sock.settimeout(5)
+        with wire.WireSession.borrowed(owner.pgconn) as session:
             savepoint_frames(session)
             failed_output(session, observer)
             named_scopes(session, observer)
             cancelled_portals(session, owner, other, reference)
-        finally:
-            session.close(terminate=False)
         savepoint_sessions(dsn, other, reference)
     print(("PostgreSQL 18.7" if reference else "Blood") + ": savepoint recovery, portals, settings and locks matched.")
 

@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 from base64 import b64decode
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -20,7 +19,7 @@ from pathlib import Path
 import psycopg
 
 from harness import local
-from harness.process import wait_until
+from harness.process import TcpRelay, wait_until
 from harness.sql import expect_raises, local_dsn, psql
 
 observations = runpy.run_path(str(Path(__file__).with_name("register.py")))["observations"]
@@ -321,8 +320,7 @@ def delayed(stack, roots, traffic):
     # Hold the initial election decision. A duplicate cannot reuse the first challenge.
     leader = Member(stack, roots[0], 1, traffic)
     witness, port = voter(stack, roots[2], 3, traffic)
-    with socket.create_server((HOST, 0)) as proxy, ThreadPoolExecutor(1) as pool:
-        proxy.settimeout(10)
+    with TcpRelay.intercept(HOST) as (proxy, pool):
         request = f"tcp 1 3 {HOST}:{proxy.getsockname()[1]}"
         result = pool.submit(leader.send, request)
         for expected in (b"probe", b"promise", b"follow", b"probe", b"decide"):
@@ -416,8 +414,7 @@ def commit(stack, roots, traffic, cut):
     stop(witness)
     before = recovered(stack, roots, 3, traffic)
     kill_leader = cut in ("delayed-request", "lost-echo", "delayed-echo")
-    with socket.create_server((HOST, port)) as proxy, ThreadPoolExecutor(1) as pool:
-        proxy.settimeout(10)
+    with TcpRelay.intercept(HOST, port) as (proxy, pool):
         witness, upstream = voter(stack, roots[2], 3, traffic, recover=True)
         request = command("COMMIT")
         result = pool.submit(leader.send, request)

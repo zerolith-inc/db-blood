@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run all official PostgreSQL 18.7 regression and isolation tests against Zerolith DB."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import argparse
 import json
@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 import psycopg
 
@@ -21,28 +20,14 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from harness.local import HOST, command, configure, free_port, server_env
+from harness.local import HOST, command, configure, free_port, server_env, terminate_process, wait_postgres
 from harness.reference import clear_pg_env, endpoint
 from harness.sql import check, expect_raises
 import official_manifest as official  # noqa: E402
 
 CAPPED_PREFIX = ("bash", "-c", 'ulimit -v 2097152 && exec "$@"', "zerolith-capped")
 PORT_LOCK = threading.Lock()
-
-
-def stop_zerolith(proc):
-    if proc is None:
-        return None
-    pre_exit = proc.poll()
-    if pre_exit is not None:
-        return pre_exit
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    return None
+stop_zerolith = terminate_process
 
 
 def reserve_port():
@@ -55,41 +40,27 @@ def start_zerolith(executable, data_dir, creds_dir):
     data_dir = Path(data_dir)
     env = {k: v for k, v in server_env().items() if not k.startswith("ZEROLITH_")}
     env["ZEROLITH_ADMIN_FILE"] = str(Path(creds_dir) / "operator")
-    proc = None
     err_path = data_dir.with_suffix(".stderr.log")
     for attempt in range(2):
         port = reserve_port()
-        dsn = (
-            f"host={HOST} port={port} user=postgres dbname=main "
-            f"passfile={Path(creds_dir) / 'pgpass'} sslmode=disable gssencmode=disable "
-            "client_encoding=UTF8 connect_timeout=3"
-        )
-        cmd = [*CAPPED_PREFIX, *command(str(executable), str(data_dir), port)]
+        dsn = (f"host={HOST} port={port} user=postgres dbname=main passfile={Path(creds_dir) / 'pgpass'} "
+               "sslmode=disable gssencmode=disable client_encoding=UTF8 connect_timeout=3")
         with err_path.open("wb") as err_out:
-            proc = subprocess.Popen(
-                cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_out
-            )
-        deadline = time.monotonic() + 15.0
-        ready = False
-        while proc.poll() is None:
-            try:
-                with closing(psycopg.connect(dsn, autocommit=True)):
-                    ready = True
-                    break
-            except psycopg.OperationalError as exc:
-                if time.monotonic() >= deadline:
-                    proc.kill()
-                    proc.wait()
-                    raise TimeoutError("Zerolith DB startup timed out") from exc
-                time.sleep(0.03)
-        if ready:
+            proc = subprocess.Popen([*CAPPED_PREFIX, *command(str(executable), str(data_dir), port)],
+                                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_out)
+        try:
+            conn = wait_postgres(proc, dsn, timeout=15.0, interval=0.03)
+        except TimeoutError as exc:
+            stop_zerolith(proc)
+            raise TimeoutError("Zerolith DB startup timed out") from exc
+        if conn is not None:
+            conn.close()
             break
         err_text = official.decode_display(err_path.read_bytes()) if err_path.is_file() else ""
         if attempt == 0 and ("Address already in use" in err_text or "EADDRINUSE" in err_text):
             shutil.rmtree(data_dir, ignore_errors=True)
             continue
         raise RuntimeError(f"Zerolith DB exited during startup with {proc.returncode}: {err_text.strip()}")
-
     try:
         yield proc, port, dsn
     finally:

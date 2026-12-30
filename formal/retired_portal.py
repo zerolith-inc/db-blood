@@ -2,7 +2,6 @@
 import os
 import runpy
 import signal
-import socket
 import sys
 import tempfile
 from contextlib import closing
@@ -47,9 +46,7 @@ def exercise(port, target, drained):
     rollback = wire.parse("", "ROLLBACK") + bind + execute
     with closing(psycopg.connect(workspace["dsn"](port, db), autocommit=True)) as conn:
         local["query"](conn, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
-        session = wire.WireSession(socket.socket(fileno=os.dup(conn.pgconn.socket)), handshake=False)
-        try:
-            session.sock.settimeout(5)
+        with wire.WireSession.borrowed(conn.pgconn) as session:
             session.sync(select + bind, wire.PARSED, wire.BOUND, status=b"T")
             if drained:
                 session.sync(execute, wire.row(b"7"), wire.complete("SELECT 1"), status=b"T")
@@ -70,8 +67,6 @@ def exercise(port, target, drained):
             session.sock.sendall(select + bind + execute + sync)
             retired(session.reader)
             check(session.receive(), wire.IDLE)
-        finally:
-            session.close(terminate=False)
 
 
 if __name__ == "__main__":

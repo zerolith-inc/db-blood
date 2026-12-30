@@ -1,4 +1,7 @@
 """PostgreSQL frontend frames and bounded response decoding."""
+from contextlib import contextmanager
+import os
+from socket import AF_UNIX, socket
 from struct import pack, unpack
 
 
@@ -71,7 +74,7 @@ SUSPENDED = b"s", b""
 NO_DATA = b"n", b""
 
 
-def receive(reader, *, fatal=False):
+def receive(reader, *, fatal=False, sqlstate_only=False):
     tag = reader.read(1)
     if not tag:
         raise AssertionError("unexpected end of PostgreSQL responses")
@@ -83,7 +86,7 @@ def receive(reader, *, fatal=False):
     body = reader.read(length - 4)
     if len(body) != length - 4:
         raise AssertionError(("truncated frame", tag, length, body))
-    if tag == b"N":
+    if tag == b"N" and not sqlstate_only:
         if not body.endswith(b"\0\0"):
             raise AssertionError(("unterminated NoticeResponse", body))
         # Only the PostgreSQL source file, line and routine are engine-specific.
@@ -94,7 +97,10 @@ def receive(reader, *, fatal=False):
             raise AssertionError(("unterminated ErrorResponse", body))
         if fatal and b"VFATAL" not in body[:-2].split(b"\0"):
             raise AssertionError(("expected fatal severity", body))
-        body = sorted(f for f in body[:-2].split(b"\0") if f[:1] in b"CPstcdn")
+        if sqlstate_only:
+            body = next(f[1:] for f in body[:-2].split(b"\0") if f.startswith(b"C"))
+        else:
+            body = sorted(f for f in body[:-2].split(b"\0") if f[:1] in b"CPstcdn")
     return tag, body
 
 
@@ -147,8 +153,6 @@ class WireSession:
 
     @classmethod
     def connect_unix(cls, directory, *, port=5432, timeout=10, **kwargs):
-        import os
-        from socket import AF_UNIX, socket
         if not os.path.isabs(directory):
             raise AssertionError("expected private Unix socket directory")
         sock = socket(AF_UNIX)
@@ -156,19 +160,19 @@ class WireSession:
         sock.connect(os.path.join(directory, f".s.PGSQL.{port}"))
         return cls(sock, **kwargs)
 
+    @classmethod
+    @contextmanager
+    def borrowed(cls, pgconn, *, timeout=5, **kwargs):
+        sock = socket(fileno=os.dup(pgconn.socket))
+        sock.settimeout(timeout)
+        session = cls(sock, handshake=False, **kwargs)
+        try:
+            yield session
+        finally:
+            session.close(terminate=False)
+
     def receive(self, *, fatal=False):
-        if not self.sqlstate_only:
-            return receive(self.reader, fatal=fatal)
-        tag = self.reader.read(1)
-        if not tag:
-            raise AssertionError("unexpected end of PostgreSQL responses")
-        length, = unpack("!I", self.reader.read(4))
-        body = self.reader.read(length - 4)
-        if len(body) != length - 4:
-            raise AssertionError(("truncated frame", tag, length, body))
-        if tag == b"E":
-            body = next(field[1:] for field in body.split(b"\0") if field.startswith(b"C"))
-        return tag, body
+        return receive(self.reader, fatal=fatal, sqlstate_only=self.sqlstate_only)
 
     def exchange(self, requests, *expected):
         self.sock.sendall(requests)

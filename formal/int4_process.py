@@ -1,6 +1,4 @@
 """Compare ordinary integer columns on PostgreSQL 18.7 and a restarted Blood server."""
-import os
-import socket
 import sys
 from struct import pack
 
@@ -48,12 +46,8 @@ def readback(conn):
 
 
 def sync(pg, request, *expected, ready=b"I"):
-    session = wire.WireSession(socket.socket(fileno=os.dup(pg.socket)), handshake=False)
-    try:
-        session.sock.settimeout(5)
+    with wire.WireSession.borrowed(pg) as session:
         session.sync(request, *expected, status=ready)
-    finally:
-        session.close(terminate=False)
 
 
 def update_plans(conn, index_statistics=False, *, reopened=False):

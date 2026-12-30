@@ -1498,9 +1498,7 @@ def transcript(conn, observer, oid, reference):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
 
-    session = wire.WireSession(socket.socket(fileno=os.dup(conn.socket)), handshake=False)
-    try:
-        session.sock.settimeout(5)
+    with wire.WireSession.borrowed(conn) as session:
         session.flush(unnamed_portal(SELECT), PARSED, BOUND, wire.columns(oid))
         session.sync(fetch(""), row(b"1", None), row(b"2", b""), complete("SELECT 2"))
         reject_mutations(session, observer, server)
@@ -1554,8 +1552,6 @@ def transcript(conn, observer, oid, reference):
         session.sync(bind("left", "取得", [b"3"]) + bind("right", "取得", [b"4"]), BOUND, BOUND, status=b"T")
         conn.finish()
         check("after Terminate", session.reader.read(1), b"")
-    finally:
-        session.close(terminate=False)
 
 
 def check_committed(conn, rows):

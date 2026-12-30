@@ -1,5 +1,5 @@
 """Drive two SQL sessions and a fork through three local voting processes."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import runpy
@@ -110,11 +110,10 @@ def handoff(stack, root, traffic, one, two, three, cut):
     query(two, three, SELECT, CHILD, 2)
     query(two, three, "UPDATE items SET label='new' WHERE id=1", ["UPDATE 1"])
     if not cut:
-        query(one, None, SELECT, "unavailable", 1)
-        query(one, None, "COMMIT", "unavailable")
-        query(one, None, SELECT, "unavailable", 1)
-    query(two, None, SELECT, "unavailable")
-    query(two, None, "UPDATE items SET label='lost' WHERE id=1", "unavailable")
+        for statement, session in ((SELECT, 1), ("COMMIT", 0), (SELECT, 1)):
+            query(one, None, statement, "unavailable", session)
+    for statement in (SELECT, "UPDATE items SET label='lost' WHERE id=1"):
+        query(two, None, statement, "unavailable")
     query(two, three, SELECT, PARENT)
     one = restart(stack, root, one, traffic)
     require(json.loads(one.send("inspect"))["entries"], agreed)
@@ -225,6 +224,17 @@ def retained(stack, root, traffic, one, two, three, operation):
         exchange(one, None, "admit", "unavailable")
 
 
+@contextmanager
+def trial(failure, case, **variant):
+    traffic = []
+    try:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            yield stack, Path(directory), traffic
+    except Exception:
+        failure.write_text(json.dumps(dict(case=case.__name__, **variant, traffic=traffic)) + "\n")
+        raise
+
+
 if __name__ == "__main__":
     failure = Path("target/evidence/quorum-sql-failure.json")
     failure.parent.mkdir(parents=True, exist_ok=True)
@@ -236,13 +246,7 @@ if __name__ == "__main__":
                            (agreement, (True, False)),
                            (retained, ("read", "head", "changed", "resume", "retry"))):
         for variant in variants:
-            traffic = []
-            try:
-                with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-                    root = Path(directory)
-                    members = [Member(stack, root, i, traffic) for i in (1, 2, 3)]
-                    case(stack, root, traffic, *members, variant)
-            except Exception:
-                failure.write_text(json.dumps(dict(case=case.__name__, variant=variant, traffic=traffic)) + "\n")
-                raise
+            with trial(failure, case, variant=variant) as (stack, root, traffic):
+                members = [Member(stack, root, i, traffic) for i in (1, 2, 3)]
+                case(stack, root, traffic, *members, variant)
     print("Replicated SQL: 3 handoffs, 2 corrupt selections, rollback, retained access, wait retries, shared allocation rechecks and rejoin.")

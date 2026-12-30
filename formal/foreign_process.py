@@ -1,7 +1,5 @@
 """Compare single-column ORM references and row-lock schedules on clean main endpoints."""
-import os
 import select
-import socket
 import sys
 import time
 from pathlib import Path
@@ -47,14 +45,10 @@ def trials(conn, client):
 
 
 def sync_failure(conn):
-    session = wire.WireSession(socket.socket(fileno=os.dup(conn.pgconn.socket)), handshake=False)
-    try:
-        session.sock.settimeout(5)
+    with wire.WireSession.borrowed(conn.pgconn) as session:
         error = sorted([b"C23503", b"spublic", b"tbooks", b"n" + constraint("django").encode()])
         session.sync(wire.parse("", INSERT) + wire.bind("", "") + wire.execute(""),
                      wire.PARSED, wire.BOUND, wire.complete("INSERT 0 1"), (b"E", error))
-    finally:
-        session.close(terminate=False)
     check("after Sync", [], conn.execute("SELECT * FROM books").fetchall())
 
 
