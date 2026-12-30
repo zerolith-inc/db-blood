@@ -142,6 +142,7 @@ pub struct Session {
     priv state: State,
     priv pending: Option<Pending>,
     priv current_values: Map<u32,i64> = Map.new(),
+    priv decoded: SchemaCache = .{},
     priv prepared: Map<str, Prepared> = Map.new(),
     priv cursors: Map<str, SqlCursor> = Map.new(),
     priv portals: Map<str, Portal> = Map.new(),
@@ -847,7 +848,9 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
                         portal.returning = drained_tag(batch.statements[0].statement)
                         portal.temporary = batch.temporary
                         batch.fetch.formats = portal.formats.clone()
-                        portal.execution = .Ready(batch.clone())
+                        let empty = Pending { sql: "", statements: [], path: .None, at: 0,
+                            phase: batch.phase, portal: batch.portal.clone() }
+                        portal.execution = .Ready(std.mem.replace(mut batch, move empty))
                         portal.description = results[0].clone()
                         s.portals.insert(batch.portal.clone(), move portal)
                     }
@@ -976,7 +979,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         batch.fetch.time_zone = session_zone(s)
         batch.params.time_zone = session_zone(s)
         e.limit_time(s.until)
-        let located = batch.statements[i]
+        let located = batch.statements[i].clone()
         if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         let historical = s.target is .Historical(_, _)
         let locking = located.locking.is_some() && (historical || located.at.update_lock.is_some())
@@ -1086,6 +1089,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             // Keep the statement counter outside transactional settings.
             s.runtime.statement += 1
             s.runtime.key = std.bytes.of_str(s.entropy)
+            e.batch_allocations { mut e =>
             if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
             } else if stmt is .SequenceCall(op, name, label, value, called) {
@@ -1156,7 +1160,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 let .Some(sources) = read_sources(mut e, s, query, .Simple, mut batch.binding)? else { fail transactions.Error.Waiting }
                 e.start_at(s.tx, now)?
                 let fetch = Fetch { until: s.until, time_zone: session_zone(s), defer_errors: !hold }
-                let result = catalog_query(mut e, s, query, sources, false, mut batch.params, mut fetch)?
+                let result = catalog_query(mut e, s, query, sources, false, mut batch.params, mut fetch, Map.new(), batch.path is .Some(.Heap))?
                 e.end_statement(s.tx)?
                 let .Rows { fields, rows, .. } = move result else { fail Diagnostic { code: "0A000" } }
                 s.cursors.insert(name.clone(), .{ fields, rows, depth: s.saved_settings.len(), hold, binary: (options & 1) != 0,
@@ -1202,7 +1206,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                     }
                 }
                 let params = sql_arguments(prepared.batch.params, args)?
-                let result = catalog_query(mut e, s, query, sources, false, mut params, mut batch.fetch)?
+                let result = catalog_query(mut e, s, query, sources, false, mut params, mut batch.fetch, Map.new(), batch.path is .Some(.Heap))?
                 if !same_result(prepared.description, result) { fail Diagnostic { code: "0A000" } }
                 e.end_statement(s.tx)?
                 .Some(result)
@@ -1235,18 +1239,23 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                     batch.temporary = e.temporary_exists(s.tx, catalog.table_key(name)?)?
                 }
                 let resolved = if batch.temporary && located.shadow is .Some((_, ordinary)) { ordinary } else { stmt }
-                if stmt is .Copy { .. } {
+                if stmt is .Copy { .. } || stmt is .CopyFile { .. } {
                     batch.fetch.limit = 0
                     batch.fetch.formats = []
                     batch.fetch.input = std.mem.replace(mut batch.input, .None)
                 }
                 // Append events only once the entire statement has succeeded.
                 let refs = References { mode: s.settings.refs.mode }
-                let result = execute_one(mut e, s, now, resolved, located.at, batch.path, if stmt is .Copy { .. } { .Simple } else { batch.phase }, batch.portal,
+                // Lend the cache to this dispatch only. A suspended portal or
+                // saved prepared statement must not own session-wide state.
+                batch.params.decoded = std.mem.replace(mut s.decoded, .{})
+                defer { s.decoded = std.mem.replace(mut batch.params.decoded, .{}) }
+                let result = execute_one(mut e, s, now, resolved, located.at, batch.path, if stmt is .Copy { .. } || stmt is .CopyFile { .. } { .Simple } else { batch.phase }, batch.portal,
                     mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started, mut refs, mut results)?
                 for event in move refs.pending { s.settings.refs.pending.push(move event) }
                 result
             }
+            }?
         } catch {
             Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } =>
                 .Some(.Failure(.{

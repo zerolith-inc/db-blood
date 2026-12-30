@@ -6,19 +6,26 @@ pub enum Selector { Head, Version(u64), Time(u64) }
 pub const HISTORY_SECONDS: u64 = 86400
 
 priv fn initial() -> Catalog {
-    Catalog {
+    indexed(Catalog {
         version: 0, floor: 0, times: [0],
         nodes: [.{ id: 0, branch: 0, prior: 0, changes: [] }],
         live: [.{ id: 0, name: std.bytes.of_str("main"), cut: 0, protected: true }],
         pins: [], readers: [],
-    }
+    })
 }
 
 priv fn find_root(roots: Vec<Root>, id: u64) -> u64 fails { Error } {
-    for i in 0..roots.len() {
-        if roots[i].id == id { return i }
+    let i = roots.view_of().partition_point { root => root.id < id }
+    if i == roots.len() || roots[i].id != id { fail .Invalid }
+    i
+}
+
+priv fn live_root(c: Catalog, id: u64) -> u64 fails { Error } {
+    if c.index.nodes.len() == c.nodes.len() && c.index.live.len() == c.live.len() {
+        let i = root_slot(c.index.live, id)?
+        if i < c.live.len() && c.live[i].id == id { return i }
     }
-    fail .Invalid
+    find_root(c.live, id)?
 }
 
 priv fn free_name(roots: Vec<Root>, name: Vec<u8>, parent_id: Option<u64> = .None, pin_scope: Option<u64> = .None) fails { Error } {
@@ -41,7 +48,7 @@ priv enum Selection { Resolve, Recorded(u64, u64), Availability }
 // The selector is a database coordinate. A position on another branch
 // still resolves to this branch's last state through that position.
 priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64, selection: Selection = .Resolve) -> u64 fails { Error } {
-    let i = find_root(c.live, branch)?
+    let i = live_root(c, branch)?
     if expired(c.live[i], now) || now < c.times[c.version] { fail .Invalid }
     let limit = match selector {
         .Head => c.version,
@@ -60,9 +67,12 @@ priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64, selection
         return cut
     }
     if selection is .Availability { return c.live[i].cut }
-    let cut = c.live[i].cut
-    while cut > limit { cut = c.nodes[node_index(c, cut)].prior }
-    cut
+    if c.live[i].cut <= limit { return c.live[i].cut }
+    if c.index.nodes.len() != c.nodes.len() { return resolve(indexed(c.clone()), branch, selector, now, selection)? }
+    let line = c.index.branches.get_view(branch) ?? fail Error.Invalid
+    let end = line.cuts.view_of().partition_point { id => id <= limit }
+    if end == 0 { fail .Invalid }
+    line.cuts[end - 1]
 }
 
 // Resolve and validate before any journal I/O. Replay checks the same
@@ -84,12 +94,12 @@ priv fn validate(c: Catalog, version: u64, time: u64, edit: Edit) fails { Error 
             check_decision(c, version, time, item)?
         },
         .Write { branch, changes } | .Sql { branch, changes, .. } | .ChargedWrite { branch, changes, .. } => {
-            let i = find_root(c.live, branch)?
+            let i = live_root(c, branch)?
             if expired(c.live[i], time) || changes.is_empty() { fail .Invalid }
             if edit is .ChargedWrite { charge, .. } { validate_charge(c, charge)? }
         },
         .Drop(id) => {
-            if c.live[find_root(c.live, id)?].protected { fail .Invalid }
+            if c.live[live_root(c, id)?].protected { fail .Invalid }
         },
         .Release(id) => { let _ = find_root(c.pins, id)? },
         .Fork { name, source } | .Pin { name, source } => {
@@ -119,7 +129,7 @@ priv fn check_raw(c: Catalog, branch: u64, source: u64, name: Vec<u8>, now: u64,
 }
 
 priv fn check_source(c: Catalog, branch: u64, source: u64, now: u64, successor: Option<u64>) fails { Error } {
-    let i = find_root(c.live, branch)?
+    let i = live_root(c, branch)?
     if expired(c.live[i], now) { fail .Invalid }
     let floor = window_floor(c.times, oldest(now))
     if source >= floor || c.live[i].cut == source { return }
@@ -162,6 +172,12 @@ priv fn publish_validated(mut c: Catalog, version: u64, time: u64, edit: Edit) f
         }
         apply_effect(mut c, version, edit)?
     }
+    let last = c.nodes.len() - 1
+    if c.nodes[last].id == version { index_node(mut c.index, c.nodes[last], last) }
+    if c.live.len() > c.index.live.len() { c.index.live.insert(version, c.live.len() - 1) }
+    if c.live.len() < c.index.live.len() { c.index.live = root_slots(c.live) }
+    if c.pins.len() > c.index.pins.len() { c.index.pins.insert(version, c.pins.len() - 1) }
+    if c.pins.len() < c.index.pins.len() { c.index.pins = root_slots(c.pins) }
     c.times.push(time)
     c.version = version
 }
@@ -178,7 +194,7 @@ priv fn apply_effect(mut c: Catalog, version: u64, edit: Edit) fails { Error } {
     match edit {
         .Managed(_) | .Materialized { .. } => fail .Invalid,
         .Write { branch, changes } | .Sql { branch, changes, .. } | .ChargedWrite { branch, changes, .. } => {
-            let i = find_root(c.live, branch)?
+            let i = live_root(c, branch)?
             if sql_actor(edit) is .Some(actor) { c.writes.push(.{ version, branch, actor }) }
             let prior = c.live[i].cut
             c.nodes.push(.{ id: version, branch, prior, changes: changes.clone() })

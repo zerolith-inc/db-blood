@@ -1,0 +1,65 @@
+namespace commit
+
+// Journal.tail is a pure operation. Keep a read-only mapping of the
+// published prefix and at most one small buffer of subsequent frames.
+// Refreshing the mapping in batches avoids a mmap/munmap pair per commit.
+priv linear struct Tail {
+    prefix: std.SharedReadMap,
+    recent: Vec<u8> = [],
+}
+
+priv fn close_tail(move tail: Tail) {
+    let Tail { prefix, .. } = move tail
+    try { std.SharedReadMap.close(move prefix)? } catch { std.os.Errno { .. } => return }
+}
+
+priv fn map_tail(mut store: Store) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let prefix = std.sys.Fs.mmap_shm_ro_fd(store.log)?
+    errdefer close_tail(Tail { prefix: move prefix })
+    if prefix.len() != store.head.end { fail Error.Corrupt }
+    close_tail(std.mem.replace(mut store.tail, Tail { prefix: move prefix }))
+}
+
+priv fn extend_tail(mut store: Store, encoded: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if store.tail.recent.len() + encoded.len() > 65536 { map_tail(mut store)? }
+    else { store.tail.recent.push_bytes(encoded) }
+}
+
+priv fn mapped_frame(prefix: std.SharedReadMap, head: Head) -> Vec<u8> fails { Error } {
+    let header = Vec.zeroed_u8(wal.JOURNAL_PREFIX)
+    if prefix.copy_out(head.end, mut header[..]) != wal.JOURNAL_PREFIX { fail .Corrupt }
+    let .Ok(.Some(n)) = try wal.journal_frame_size(successor(head)?, head.checksum, header) else { fail .Corrupt }
+    if n > prefix.len() - head.end { fail .Corrupt }
+    let bytes = Vec.zeroed_u8(n)
+    if prefix.copy_out(head.end, mut bytes[..]) != n { fail .Corrupt }
+    move bytes
+}
+
+priv fn replay_event(mut head: Head, bytes: [u8]) -> Vec<u8> fails { Error } {
+    let snapshot = successor(head)?
+    let .Ok(.Some(frame)) = try wal.decode(snapshot, head.checksum, bytes) else { fail .Corrupt }
+    if frame.changes.len() != 1 || !frame.changes[0].key.is_empty() { fail .Corrupt }
+    head = Head { snapshot, end: head.end + frame.size, checksum: frame.checksum }
+    let .Some(value) = std.mem.replace(mut frame.changes[0].value, .None) else { fail .Corrupt }
+    move value
+}
+
+priv fn visit_tail(store: Store, apply: |Vec<u8>| fails E) fails { Error, E } {
+    let head = Head { snapshot: types.Snapshot { version: .{ value: 0 }, ..store.head.snapshot }, end: 0, checksum: 0 }
+    let n = store.tail.prefix.len()
+    while head.end < n {
+        let bytes = mapped_frame(store.tail.prefix, head)?
+        apply(replay_event(mut head, bytes)?)?
+    }
+    while head.end < store.head.end {
+        let start = head.end - n
+        apply(replay_event(mut head, store.tail.recent[start..])?)?
+    }
+    if head != store.head { fail .Corrupt }
+}
+
+priv fn read_tail(store: Store) -> Vec<Vec<u8>> fails { Error } {
+    let events: Vec<Vec<u8>> = []
+    visit_tail(store) { event => events.push(event.clone()) }?
+    events
+}

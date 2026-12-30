@@ -365,7 +365,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     let list = return_list(table,at,false,params.time_zone)?
     let action = if assignment.is_some() { "update" } else { "delete" }
     let condition = bind_predicate(table, at.condition, viewer(params))?
-    let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path, .Constant, access, action)?
+    let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path, .Constant, access, action, plan.forced && plan.path is .Heap)?
     let projection = if joined is .Some(source) { Projection { width: source.returning.len(), sources: source.returning.clone() } }
         else { returning_projection(table, returning, fetch)? }
     if !params.update_casts.is_empty() && candidates.is_empty() {
@@ -394,6 +394,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     } else { .None }
     let cond_wall = !at.condition.is_empty() && uses_wall_clock(condition)
     let expr_wall = if expression is .Some(ex) { uses_wall_clock(ex) } else { false }
+    let assign_default = assignment is .Some(set) && set.value is .Default
     for candidate in candidates {
         check_time(e.deadline())?
         if !at.condition.is_empty() {
@@ -402,22 +403,23 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             if cond_wall { cand_rt.wall_ns = std.sys.Clock.wall().ns }
             if evaluate_column(table,candidate.values,condition,params.time_zone,cand_rt,params.date_style,params.interval_style)? != .Some("t") { continue }
         }
-        for i in 0..changes.len() {
-            let use_default = if i == extra.len { assignment is .Some(set) && set.value is .Default }
-                else { let (_,item,_,_) = extra[i]; item is .Default }
-            if use_default {
-                let (slot,_) = changes[i]
-                changes[i] = (slot,row_default(mut e,tx,now,table,object.oid,slot,candidate.id,params)?)
-            }
-        }
         let matched = 0u64
         if joined is .Some(source) {
             let .Some((i, cell)) = join_match(source, candidate.values, table.columns[pos])? else { continue }
             matched = i
-            if assignment.is_some() { changes[changes.len()-1] = (pos, cell) }
+            if assignment.is_some() && !assign_default { changes[changes.len()-1] = (pos, cell) }
         }
-        // Validate the projected tuple before attempting the physical update.
-        if expression.is_none() && at.subscripts.is_empty() { for (field, cell) in changes { check_required(table, field, cell)? } }
+        // Validate non-DEFAULT projected cells before attempting the physical update.
+        if expression.is_none() && at.subscripts.is_empty() {
+            for i in 0..changes.len() {
+                let use_default = if i == extra.len { assign_default }
+                    else { let (_,item,_,_) = extra[i]; item is .Default }
+                if !use_default {
+                    let (field, cell) = changes[i]
+                    check_required(table, field, cell)?
+                }
+            }
+        }
         let key = catalog.heap(table.name, candidate.id)?
         let .Some(bytes) = locked(mut e, tx, key)? else { continue }
         let old = Record { id: candidate.id, values: catalog.decode_row(table, bytes)? }
@@ -434,7 +436,15 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             if old.values != candidate.values {
                 let .Some((i, cell)) = join_match(source, old.values, table.columns[pos])? else { continue }
                 matched = i
-                if assignment.is_some() { changes[changes.len()-1] = (pos, cell) }
+                if assignment.is_some() && !assign_default { changes[changes.len()-1] = (pos, cell) }
+            }
+        }
+        for i in 0..changes.len() {
+            let use_default = if i == extra.len { assign_default }
+                else { let (_,item,_,_) = extra[i]; item is .Default }
+            if use_default {
+                let (slot,_) = changes[i]
+                changes[i] = (slot,row_default(mut e,tx,now,table,object.oid,slot,old.id,params)?)
             }
         }
         if !at.subscripts.is_empty() && assignment is .Some(set) {
@@ -474,8 +484,11 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         count += 1
     }
     // Parent actions must also follow the last row's unique checks.
-    for (key, next) in parent_keys {
-        parent_change(mut e, tx, now, table, key, next, params, mut refs)?
+    if !parent_keys.is_empty() {
+        let children = referencing_tables(mut e, tx, table.name)?
+        for (key, next) in parent_keys {
+            parent_change(mut e, tx, now, table, children, key, next, params, mut refs)?
+        }
     }
     if list is .Some(output) {
         return transition_output(mut fetch,output,move data,if assignment.is_some() { "UPDATE" } else { "DELETE" })?

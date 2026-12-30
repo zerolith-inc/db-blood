@@ -195,13 +195,43 @@ priv fn check_system_relation(name: str, stmt: parser.Statement, at: parser.Loca
     }
 }
 
-priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32)
-    -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+// Always read the visible bytes through the transaction, even on a hit.
+// This covers private DDL, rollback, historical reads and temporary shadowing
+// without consulting a newer branch head or bypassing SSI read tracking.
+priv struct SchemaCache {
+    tables: Map<str,(Vec<u8>,catalog.Table)> = Map.new(),
+    definitions: Vec<types.Change> = [], indexes: Vec<catalog.Index> = [],
+    owner: str = "",
+}
+
+priv fn load_schema_bytes(mut e: transactions.Engine, tx: u64, key: Vec<u8>, position: i32)
+    -> Vec<u8> fails { Diagnostic, transactions.Error, branches.Error } {
     let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "42P01", position } }
     if bytes.is_empty() { fail Diagnostic { code: "42809", position } }
+    bytes
+}
+
+priv fn decode_table_schema(name: str, bytes: Vec<u8>) -> catalog.Table fails { catalog.Error } {
     let schema = catalog.decode(bytes)?
     if schema.name != name { fail catalog.Error.Corrupt }
     schema
+}
+
+priv fn cached_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32,
+    mut cache: SchemaCache) -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let bytes = load_schema_bytes(mut e, tx, key, position)?
+    if cache.tables.get_view(name) is .Some(entry) && entry.0 == bytes { return entry.1.clone() }
+    let schema = decode_table_schema(name, bytes)?
+    if cache.tables.len() >= 8 { cache.tables.clear() }
+    cache.tables.insert(name.clone(), (move bytes, schema.clone()))
+    cache.owner = ""
+    schema
+}
+
+priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32)
+    -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let bytes = load_schema_bytes(mut e, tx, key, position)?
+    decode_table_schema(name, bytes)?
 }
 
 // Tables and indexes share a namespace. Check only the relations
@@ -258,7 +288,13 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
         }
         let changes = modifying_ctes(mut e,s,now,query,phase,mut params,mut refs,mut command_started)?
-        let result = catalog_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch,changes)?
+        let (result, bound_indexes) = catalog_bound_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
+            phase is .Bind(_) && s.target is .Live(_))?
+        if binding is .Reads(bound) {
+            let names = bound.clone()
+            for idx in move bound_indexes { if !names.contains(idx) { names.push(move idx) } }
+            binding = .Reads(move names)
+        }
         for (owner,index) in refs.unique { check_unique(mut e,tx,owner,index)? }
         for check in refs.immediate { require_parent(mut e,tx,check.child,check.fk,check.value)? }
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
@@ -410,7 +446,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         if stmt is .Create { view: .Some(view), .. } {
             define_view(mut e,s,mut definition,view)?
             if view.materialize {
-                materialized = .Some(view_rows(mut e,tx,definition,.All,.{})?)
+                materialized = .Some(view_rows(mut e,tx,definition,.All,.{})?.0)
                 definition.view = ""
                 definition.slots = []
             }
@@ -527,7 +563,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         }
         return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
-    let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
+    let schema = cached_schema(mut e, tx, name, key, relation_position(stmt, at), mut params.decoded)?
     if stmt is .CopyFile { input, columns, path: file, .. } {
         if !schema.view.is_empty() { fail Diagnostic { code: "0A000" } }
         return copy_file(mut e,s,now,schema,columns,file,input,mut params,mut fetch,mut refs)?
@@ -624,7 +660,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             fetch.command = command
             return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
         },
-        _ => plan_statement(mut e, tx, schema, stmt, path, binding)?,
+        _ => plan_statement(mut e, tx, schema, stmt, path, binding, mut params.decoded)?,
     }
     match stmt {
         .AddReference { rule, .. } => {
@@ -705,7 +741,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             .Command("CREATE INDEX")
         },
         .Select { targets, predicate, excluded, order, descending, page, count, .. } =>
-            select_rows(mut e, tx, schema, access, targets, predicate, excluded, order, descending, page, count, plan.path, at, origins, mut params, mut fetch)?,
+            select_rows(mut e, tx, schema, access, targets, predicate, excluded, order, descending, page, count, plan.path, at, origins, mut params, mut fetch, plan.forced && plan.path is .Heap)?,
         .Insert { targets, rows, returning, conflict, .. } => {
             if selected is .Some((input, positions)) {
                 return insert_rows(mut e, tx, now, schema, access, plan.writes, targets, input, conflict, returning,

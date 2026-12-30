@@ -18,6 +18,7 @@ priv struct SerializableCommit {
     cut: u64,
     version: u64,
     first_out: u64,
+    points: Set<Vec<u8>> = Set.new(),
     reads: Vec<Span>,
     writes: Vec<Vec<u8>>,
 }
@@ -39,7 +40,8 @@ priv fn covers(span: Span, key: Vec<u8>) -> bool {
     span.lower <= key
 }
 
-priv fn reads_key(reads: [Span], key: Vec<u8>) -> bool {
+priv fn reads_key(points: Set<Vec<u8>>, reads: [Span], key: Vec<u8>) -> bool {
+    if points.contains(key) { return true }
     for span in reads {
         if covers(span, key) { return true }
     }
@@ -63,13 +65,13 @@ priv fn same_version(e: Engine, branch: u64, key: Vec<u8>, reader: u64, writer: 
 priv fn incoming(e: Engine, pivot: Transaction, key: Vec<u8>) -> bool {
     let out = pivot.ssi.first_out
     for peer in e.serial {
-        if peer.branch == pivot.branch && peer.version >= out && reads_key(peer.reads, key) &&
+        if peer.branch == pivot.branch && peer.version >= out && reads_key(peer.points, peer.reads, key) &&
             same_version(e, pivot.branch, key, peer.cut, pivot.ssi.cut) { return true }
     }
     for tx in e.active {
         if tx.id == pivot.id || !serial_peer(tx, pivot.branch) || tx.ssi.doomed { continue }
         if tx.read_only && tx.ssi.cut < out { continue }
-        if reads_key(tx.reads, key) && same_version(e, pivot.branch, key, tx.ssi.cut, pivot.ssi.cut) { return true }
+        if reads_key(tx.points, tx.reads, key) && same_version(e, pivot.branch, key, tx.ssi.cut, pivot.ssi.cut) { return true }
     }
     false
 }
@@ -128,6 +130,17 @@ priv fn mark_out(mut e: Engine, i: u64, version: u64) {
     }
 }
 
+priv fn writes_key(e: Engine, tx: Transaction, key: Vec<u8>, cut: u64) -> bool {
+    if find_edit(tx.places, key, tx.edits.len()).is_some() && same_version(e, tx.branch, key, cut, tx.ssi.cut) {
+        return true
+    }
+    if tx.counters.lookup(key) is .Some(pos) && !(tx.ranges[pos].kind is .Shared) &&
+        same_version(e, tx.branch, key, cut, tx.ssi.cut) {
+        return true
+    }
+    false
+}
+
 priv fn writes_span(e: Engine, tx: Transaction, span: Span, cut: u64) -> bool {
     for change in tx.edits {
         if covers(span, change.key) && same_version(e, tx.branch, change.key, cut, tx.ssi.cut) { return true }
@@ -136,6 +149,34 @@ priv fn writes_span(e: Engine, tx: Transaction, span: Span, cut: u64) -> bool {
         if !(r.kind is .Shared) && covers(span, r.key) && same_version(e, tx.branch, r.key, cut, tx.ssi.cut) { return true }
     }
     false
+}
+
+priv fn serial_point_read(mut e: Engine, i: u64, move key: Vec<u8>) fails { Error, branches.Error } {
+    let branch = e.active[i].branch
+    let cut = e.active[i].ssi.cut
+    let read_only = e.active[i].read_only
+    let first = 0u64
+    for peer in e.serial {
+        if peer.branch != branch || peer.version <= cut || !peer.writes.contains(key) { continue }
+        if peer.first_out != 0 && (!read_only || peer.first_out <= cut) {
+            if !same_version(e, branch, key, cut, peer.cut) { continue }
+            return reject_dependency(mut e, i, 2)?
+        }
+        if first == 0 || peer.version < first { first = peer.version }
+    }
+    if first != 0 && !read_only && !e.active[i].ssi.doomed {
+        mark_out(mut e, i, first)
+        if e.active[i].ssi.doomed {
+            reject_dependency(mut e, i, 3)?
+        }
+    }
+    for j in 0..e.active.len() {
+        if i == j || !serial_peer(e.active[j], branch) { continue }
+        let out = e.active[j].ssi.first_out
+        if out == 0 || (read_only && cut < out) { continue }
+        if writes_key(e, e.active[j], key, cut) { e.active[j].ssi.doomed = true }
+    }
+    let _ = e.active[i].points.insert(move key)
 }
 
 // A read can also discover a writer after it committed, or complete an
@@ -184,8 +225,9 @@ priv fn serial_witness(mut e: Engine, i: u64, changes: [types.Change]) -> Option
         if changes.is_empty() && e.active[j].ssi.cut >= cut { continue }
         let keys: Vec<Vec<u8>> = []
         for change in changes { keys.push(change.key.clone()) }
+        let points = std.mem.replace(mut e.active[i].points, Set.new())
         let reads = std.mem.replace(mut e.active[i].reads, [])
-        return .Some(.{ branch, cut, version: cut, first_out: e.active[i].ssi.first_out, reads, writes: keys })
+        return .Some(.{ branch, cut, version: cut, first_out: e.active[i].ssi.first_out, points, reads, writes: keys })
     }
     .None
 }
@@ -199,7 +241,7 @@ priv fn remember_commit(mut e: Engine, move witness: Option<SerializableCommit>,
     for i in 0..e.active.len() {
         if !serial_peer(e.active[i], e.serial[last].branch) || e.active[i].read_only { continue }
         for key in e.serial[last].writes {
-            if reads_key(e.active[i].reads, key) {
+            if reads_key(e.active[i].points, e.active[i].reads, key) {
                 mark_out(mut e, i, version)
                 break
             }
