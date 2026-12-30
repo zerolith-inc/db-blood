@@ -186,3 +186,43 @@ python3 -I -m harness.cases local focused >log
 sed -n 's/^Python passed: //p' log | diff -u formal/vectors/python_cases.tsv -
 cmp local-template focused-template
 [[ ! -e $(cat local-template) ]]
+
+# parallel-blood must stop probe-runtime when build-probes fails and must never
+# mask a failed unit stage behind a passing sibling lane or subsequent stage.
+parallel_tmp=$(mktemp -d)
+trap 'rm -rf "$tmp" "$parallel_tmp"' EXIT
+mkdir -p "$parallel_tmp/tools"
+cp tools/parallel-blood "$parallel_tmp/tools/parallel-blood"
+cat >"$parallel_tmp/tools/verify" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "ran:$1"
+echo "$1" >>"$STUB_TRACE"
+if [[ "${FAIL_STAGE:-}" == "$1" ]]; then
+    echo "failed:$1" >&2
+    exit 17
+fi
+SH
+chmod +x "$parallel_tmp/tools/verify"
+STUB_TRACE="$parallel_tmp/trace" "$parallel_tmp/tools/parallel-blood" >"$parallel_tmp/out"
+for stage in blood-units fault-units branch-units build-probes probe-runtime; do
+    grep -Fxq "$stage" "$parallel_tmp/trace"
+    grep -Fxq "ran:$stage" "$parallel_tmp/out"
+done
+for fail_stage in blood-units fault-units branch-units build-probes probe-runtime; do
+    rm -f "$parallel_tmp/trace"
+    if FAIL_STAGE="$fail_stage" STUB_TRACE="$parallel_tmp/trace" "$parallel_tmp/tools/parallel-blood" >"$parallel_tmp/out" 2>&1; then
+        echo "parallel-blood masked failure in $fail_stage" >&2
+        exit 1
+    fi
+    grep -Fxq "failed:$fail_stage" "$parallel_tmp/out"
+    if [[ "$fail_stage" == build-probes ]] && grep -Fxq probe-runtime "$parallel_tmp/trace"; then
+        echo "parallel-blood ran probe-runtime after build-probes failed" >&2
+        exit 1
+    fi
+    if [[ "$fail_stage" == blood-units ]] && grep -Fxq fault-units "$parallel_tmp/trace"; then
+        echo "parallel-blood continued unit stages after blood-units failed" >&2
+        exit 1
+    fi
+done
+[[ -z "$(find "$parallel_tmp/target/evidence" -name 'probe-lane.*.log' 2>/dev/null)" ]]

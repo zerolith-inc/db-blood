@@ -7,11 +7,23 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
-# These probes include cold builds, failover or real-time expiry schedules.
-# Submit them first so short SQL comparisons can fill the remaining slots.
-LONG_PROBES = {"formal/ha_server.py", "formal/single_server.py",
-               "formal/negative/blood_rules.py", "formal/negative/quorum_failure.py",
-               "formal/s3_restore.py"}
+# These probes include cold builds, failover, quorum schedules or real-time
+# expiry waits. Submit the longest probes first so short SQL comparisons fill
+# the remaining worker slots without leaving a long tail.
+LONG_PROBES = (
+    "formal/negative/blood_rules.py",
+    "formal/ha_server.py",
+    "formal/single_server.py",
+    "formal/s3_restore.py",
+    "formal/quorum_process.py",
+    "formal/quorum_sql.py",
+    "formal/local_process.py",
+    "formal/orm_process.py",
+    "formal/negative/quorum_failure.py",
+    "formal/negative/quorum_tcp_failure.py",
+    "formal/psql_process.py",
+)
+PROBE_PRIORITY = {path: rank for rank, path in enumerate(LONG_PROBES)}
 REFERENCE_GROUPS = {"local", "focused"}
 
 
@@ -49,7 +61,7 @@ def main(*groups):
             from harness.local import init_cluster
             # A pristine, never-started cluster belongs to this invocation only.
             init_cluster(tmp)
-        order = sorted(lines, key=lambda line: line.split()[1] not in LONG_PROBES)
+        order = sorted(lines, key=lambda line: PROBE_PRIORITY.get(line.split()[1], len(LONG_PROBES)))
         pending = {line: pool.submit(run_case, line, tmp) for line in order}
         for line in lines:
             result = pending.pop(line).result()
