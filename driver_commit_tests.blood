@@ -1,0 +1,213 @@
+namespace zerolith
+
+// Match libpq's unnamed extended exchange or reuse a named statement after
+// a separate Parse/Sync. Describe the portal before Execute in both cases.
+priv fn driver_parse(name: str, sql: str) -> Vec<u8> {
+    let packet: Vec<u8> = ['P']
+    packet.push_u32_be((name.len() + sql.len() + 8).to_u32())
+    packet.push_str(name)
+    packet.push(0)
+    packet.push_str(sql)
+    packet.push(0)
+    packet.push_u16_be(0)
+    move packet
+}
+
+priv fn driver_packet(sql: str, name: str = "") -> Vec<u8> {
+    let packet: Vec<u8> = if name.is_empty() { driver_parse("", sql) } else { [] }
+    packet.push('B')
+    packet.push_u32_be((name.len() + 12).to_u32())
+    packet.push(0)
+    packet.push_str(name)
+    packet.push(0)
+    packet.push_u16_be(0)
+    packet.push_u16_be(0)
+    packet.push_u16_be(0)
+    packet.push_str("D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04")
+    move packet
+}
+
+priv fn driver_done(mut c: SqlClient, tag: str, status: u8 = 'I')
+    needs { std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError } {
+    let frames = read_until_ready(mut c)?
+    let .Ok(tags) = try command_tags(frames) else { fail std.sys.io(.Invalid, "driver completion") }
+    assert sqlstate_of(frames).is_none()
+    assert tags.len() == 1 && tags[0] == tag
+    assert frames[frames.len() - 1].1 == [status]
+}
+
+priv fn expect_no_ready(mut c: SqlClient) needs { std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError } {
+    while read_backend_frame(c.fd, mut c.buf)? is .Some((tag, _)) { assert tag != 'Z' }
+}
+
+priv fn driver_writers(port: u16, password: str, salt: str, iterations: u32,
+    listening: std.sync.Channel<()>, entered: std.sync.Channel<()>, release: std.sync.Channel<()>,
+    probe: std.sync.Shared<ServerProbeState>) -> Vec<u64>
+    needs { std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError } {
+    let _ = try listening.recv()
+    let ctl = connect_sql(port, password, salt, iterations)?
+    defer std.sys.Net.close_quiet(move ctl.fd)
+    let writers: Vec<SqlClient> = []
+    defer { for w in move writers { std.sys.Net.close_quiet(move w.fd) } }
+    send_query_frame(ctl.fd, "CREATE TABLE items(k int PRIMARY KEY, v int); INSERT INTO items VALUES (0,0),(1,0),(2,0)")?
+    let _ = read_until_ready(mut ctl)?
+    for i in 0..2 {
+        writers.push(connect_sql(port, password, salt, iterations)?)
+        let parse = driver_parse("inc", "UPDATE items SET v=v+1 WHERE k=$i")
+        parse.push_str("S\0\0\0\x04")
+        std.sys.Net.send(writers[i].fd, parse)?
+        let frames = read_until_ready(mut writers[i])?
+        assert frames.len() == 2 && frames[0].0 == '1'
+    }
+
+    let syncs: Vec<u64> = []
+    for mode in ["simple", "extended", "prepared", "mixed parse", "mixed bind", "same key", "split", "explicit", "failure"] {
+        if mode == "split" {
+            // Flush exposes CommandComplete, but neither update is committed.
+            for i in 0..2 { send_extended_uncommitted(mut writers[i], "UPDATE items SET v=v+1 WHERE k=$i")? }
+        } else if mode == "explicit" {
+            for i in 0..2 {
+                send_query_frame(writers[i].fd, "BEGIN")?
+                driver_done(mut writers[i], "BEGIN", 'T')?
+                std.sys.Net.send(writers[i].fd, driver_packet("", "inc"))?
+                driver_done(mut writers[i], "UPDATE 1", 'T')?
+            }
+        }
+        let before = probe.with { s => s.wal_syncs.load(.Acquire) }
+        probe.with { s => s.gate_arm.store(true, .Release) }
+        send_query_frame(ctl.fd, "UPDATE items SET v=v+1 WHERE k=2")?
+        let _ = try entered.recv()
+        // The reactor is in the control commit. Both sends precede intake.
+        for i in 0..2 {
+            let sql = "UPDATE items SET v=v+1 WHERE k=$i"
+            if mode == "simple" || (i == 0 && mode.starts_with("mixed")) { send_query_frame(writers[i].fd, sql)? }
+            else if mode == "split" { send_sync_frame(writers[i].fd)? }
+            else {
+                let packet = match mode {
+                    "prepared" | "mixed bind" => driver_packet("", "inc"),
+                    "explicit" => driver_packet("COMMIT"),
+                    "same key" => driver_packet("UPDATE items SET v=v+1 WHERE k=0"),
+                    _ => driver_packet(sql),
+                }
+                std.sys.Net.send(writers[i].fd, packet)?
+            }
+        }
+        if mode == "failure" { probe.with { s => s.arm_fail_stage.store(1, .Release) } }
+        let _ = release.send(())
+        driver_done(mut ctl, "UPDATE 1")?
+        for w in mut writers {
+            if mode == "failure" {
+                // Execute can report a prefix. Successful Sync cannot escape
+                // when durability fails before the first write.
+                expect_no_ready(mut w)?
+            } else if mode == "split" {
+                let frames = read_until_ready(mut w)?
+                assert frames.len() == 1 && frames[0].1 == ['I']
+            } else {
+                driver_done(mut w, if mode == "explicit" { "COMMIT" } else { "UPDATE 1" })?
+            }
+        }
+        syncs.push(probe.with { s => s.wal_syncs.load(.Acquire) } - before - 1)
+    }
+    move syncs
+}
+
+@tag("live")
+test "driver commit groups share one sync across buffered and split extended cycles" {
+    provide {
+        runtime.Live,
+        httpwire.Http, tls.OpenSsl,
+        parser.PgQuery, executor.Pglz, runtime.ArchiveWorker
+    } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("db")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let (password, verifier_line) = pgwire.mint()?
+        let verifier = pgwire.Verifier.parse(verifier_line)?
+        let v_parts = std.text.split(std.text.trim_end(verifier_line), "$$")
+        let v_params = std.text.split(v_parts[1], ":")
+        let iterations = std.num.parse_u32(v_params[0]) ?? 4096
+        let salt_b64 = v_params[1].clone()
+
+        let port = free_loopback_port()?
+        let probe = std.sync.Shared.new(ServerProbeState {})
+        defer release_probe(move probe)
+        let listening_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move listening_ch)
+        let entered_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move entered_ch)
+        let release_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move release_ch)
+
+        let network = Network { host: std.sys.IpAddr.parse("127.0.0.1")?, port }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let work: std.sync.Channel<ArchiveWork> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move work)
+        let replies: std.sync.Channel<ArchiveReply> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move replies)
+        let progress = ArchiveProgress {}
+        defer close_progress(move progress)
+
+        // Avoid splitting a group at a wall-second rollover.
+        let wall = std.sys.Clock.wall()
+        provide {
+            PinnedWallClock(wall),
+            GroupProbe(port, entered_ch, release_ch, move probe.share()),
+            ListeningFs(listening_ch, move probe.share())
+        } {
+            let local = provide { commit.Silent } { host.Local.open_profile(root, .Local)? }
+            defer host.Local.close(move local)
+            let db_id = local.database
+            let operator = command.Context { database: std.enc.hex_str(db_id.bytes), principal: "postgres" }
+            scope {
+                let clients_task = fork {
+                    let client_probe = probe.share()
+                    defer release_probe(move client_probe)
+                    driver_writers(port, password, salt_b64, iterations, listening_ch, entered_ch, release_ch, client_probe)?
+                }
+                let server_outcome: Option<()> = try serve_sql(mut local.engine, false, network, .None, signals, verifier, operator, .None, work, replies, mut progress, false)
+                let counts = std.tasks.Task.join(move clients_task)?
+                assert server_outcome.is_none()
+                // Simple, Extended, Prepared, two mixed starts, contention, split Sync, COMMIT, failure.
+                assert counts == [1, 1, 1, 1, 1, 2, 1, 1, 0]
+            }
+        }
+
+        provide { commit.Silent } {
+            let local = host.Local.open_profile(root, .Local)?
+            defer host.Local.close(move local)
+            let check = executor.Session.new(0)
+            let result = check.query(mut local.engine, wall_seconds(), "SELECT v FROM items ORDER BY k")?
+            let .Rows { rows, .. } = result.results[0] else { assert false; return }
+            assert rows == [[.Some("9")], [.Some("7")], [.Some("9")]]
+            check.disconnect(mut local.engine)?
+        }
+    }
+}
+
+test "commit lookahead stops at partial, flushed, suspended and pipelined exchanges" {
+    let cycle = pgwire.Cycle.new()
+    let inc = "UPDATE items SET v=v+1 WHERE k=1"
+    let packet = driver_packet(inc)
+    assert cycle.commit_target(packet) is .Some(.Sql(sql)) && sql == inc
+    assert !cycle.active()
+    for i in 0..packet.len() { assert cycle.commit_target(packet[..i]).is_none() }
+    let prepared = driver_packet("", "inc")
+    assert cycle.commit_target(prepared) is .Some(.Statement(name)) && name == "inc"
+    let sync = prepared.len() - 5
+    let execute = sync - 10
+    assert cycle.commit_target(prepared[execute..]) is .Some(.Portal(""))
+    assert cycle.commit_target(prepared[execute - 7..]) is .Some(.Portal(""))
+    prepared[sync - 1] = 1
+    assert cycle.commit_target(prepared).is_none()
+    prepared[sync - 1] = 0
+    prepared[sync] = 'H'
+    prepared.push_str("S\0\0\0\x04")
+    assert cycle.commit_target(prepared).is_none()
+    packet.push_str("S\0\0\0\x04")
+    assert cycle.commit_target(packet).is_none()
+    cycle.reject()
+    assert cycle.commit_target(driver_packet(inc)).is_none()
+}
