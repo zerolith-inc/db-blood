@@ -514,5 +514,39 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         assert s.query_live(mut e, "UPDATE ge_pk_dml SET v = 999 WHERE id = 7 AND version >= 2")?.results == [.Command("UPDATE 1")]
         for span in e.take_scans() { assert span.lower != ge_heap.lower }
         assert e.traced_work().point_gets <= 8
+
+        // 8. UPDATE ... FROM reuses WriteJoin.effects across candidates so deterministic subqueries and IN sets build once.
+        let _ = s.query_live(mut e, "CREATE TABLE wj_src(id int PRIMARY KEY, tag int); INSERT INTO wj_src SELECT g, 1 FROM generate_series(1, 200) g")?
+        let _ = s.query_live(mut e, "BEGIN")?
+        let wj_sql = "UPDATE ge_pk_dml SET v = (SELECT max(n) FROM generate_series(1, 1000) g(n)) FROM wj_src WHERE ge_pk_dml.id = wj_src.id AND wj_src.tag IN (1, 3, 5, 7)"
+        let wj_doc = std.json.Value.parse(parser.parse(wj_sql)?) ?? fail NotFound {}
+        let wj_node = wj_doc.get("stmts")?.at(0)?.get("stmt")?.get("UpdateStmt")?
+        e.start_at(s.tx, 1)?
+        let wj_schema = read_schema(mut e, s.tx, "ge_pk_dml", catalog.table_key("ge_pk_dml")?, 0)?
+        let wj_params = Parameters {}
+        let wj_plan = write_join(mut e, s, wj_node, wj_schema, false, mut wj_params)?
+        e.end_statement(s.tx)?
+        for cand_id in 1..65 {
+            let hit = join_match(mut wj_plan, [.Int4(cand_id.to_i32()), .Int4(1), .Int4(0)], wj_schema.columns[2], 0, [], cand_id, 2)?
+            assert hit == .Some((cand_id - 1, .Int4(1000)))
+        }
+        assert wj_plan.effects.scalar_cache.len() == 1 && wj_plan.effects.lists.len() == 1
+        let _ = s.query_live(mut e, "COMMIT")?
+        assert s.query_live(mut e, wj_sql)?.results == [.Command("UPDATE 200")]
+
+        // 9. Repeated single-statement INSERTs of an already-queued initially deferred duplicate key skip posting rescans.
+        let _ = s.query_live(mut e, "CREATE TABLE def_dup_seq(k int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int); BEGIN")?
+        assert s.query_live(mut e, "INSERT INTO def_dup_seq VALUES (42, 1)")?.results == [.Command("INSERT 0 1")]
+        assert s.query_live(mut e, "INSERT INTO def_dup_seq VALUES (42, 2)")?.results == [.Command("INSERT 0 1")]
+        let dup_group = keys.prefix_group(catalog.composite("def_dup_seq_k_key", [.Int4], [.Int4(42)])?)
+        e.trace_scans()
+        for seq_v in 3..25 {
+            assert s.query_live(mut e, "INSERT INTO def_dup_seq VALUES (42, $seq_v)")?.results == [.Command("INSERT 0 1")]
+        }
+        for span in e.take_scans() {
+            assert !(span.lower == dup_group.lower && span.upper == dup_group.upper)
+        }
+        assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
+        let _ = s.query_live(mut e, "ROLLBACK")?
     }
 }

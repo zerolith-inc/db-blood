@@ -80,11 +80,11 @@ priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table,
 
 priv struct MergeCandidate { target: Option<u64>, clause: u64, row: Vec<Option<str>> }
 
-priv fn choose_merge(data: CatalogData, plan: MergeInput, kind: str, target: Option<u64>,
+priv fn choose_merge(mut effects: ScalarEffects, data: CatalogData, plan: MergeInput, kind: str, target: Option<u64>,
     move row: Vec<Option<str>>, mut actions: Vec<MergeCandidate>) fails { NotFound, Diagnostic } {
     for i in 0..plan.clauses.len() {
         let clause = plan.clauses[i]
-        if clause.kind != kind || catalog_eval(data,plan.columns,row,clause.condition)? != .Some("t") { continue }
+        if clause.kind != kind || eval_write_scalar(mut effects, data, plan.columns, row, clause.condition)? != .Some("t") { continue }
         if clause.action != "NOTHING" { actions.push(.{ target, clause: i, row: move row }) }
         return
     }
@@ -92,7 +92,7 @@ priv fn choose_merge(data: CatalogData, plan: MergeInput, kind: str, target: Opt
 
 // Determine join membership only once. Inserts are never candidates for
 // later source rows and an ignored match still excludes BY SOURCE actions.
-priv fn merge_candidates(data: CatalogData, plan: MergeInput, targets: [Record], width: u64, until: u64)
+priv fn merge_candidates(mut effects: ScalarEffects, data: CatalogData, plan: MergeInput, targets: [Record], width: u64, until: u64)
     -> Vec<MergeCandidate> needs { std.sys.Clock } fails { NotFound, Diagnostic } {
     let index = write_candidates(plan.on, width, plan.columns.len())
     for i in 0..targets.len {
@@ -109,15 +109,15 @@ priv fn merge_candidates(data: CatalogData, plan: MergeInput, targets: [Record],
             check_time(until)?
             let row = scalar_row(targets[i].values)
             for cell in source { row.push(cell.clone()) }
-            if catalog_eval(data,plan.columns,row,plan.on)? != .Some("t") { continue }
+            if eval_write_scalar(mut effects, data, plan.columns, row, plan.on)? != .Some("t") { continue }
             found = true
             let _ = matched.insert(i)
-            choose_merge(data,plan,"MERGE_WHEN_MATCHED",.Some(i),move row,mut actions)?
+            choose_merge(mut effects, data, plan, "MERGE_WHEN_MATCHED", .Some(i), move row, mut actions)?
         }
         if !found {
             let row: Vec<Option<str>> = Vec.filled(width,Option<str>.None)
             for cell in source { row.push(cell.clone()) }
-            choose_merge(data,plan,"MERGE_WHEN_NOT_MATCHED_BY_TARGET",.None,move row,mut actions)?
+            choose_merge(mut effects, data, plan, "MERGE_WHEN_NOT_MATCHED_BY_TARGET", .None, move row, mut actions)?
         }
     }
     for i in 0..targets.len {
@@ -125,7 +125,7 @@ priv fn merge_candidates(data: CatalogData, plan: MergeInput, targets: [Record],
         if matched.contains(i) { continue }
         let row = scalar_row(targets[i].values)
         for _ in plan.source.columns { row.push(.None) }
-        choose_merge(data,plan,"MERGE_WHEN_NOT_MATCHED_BY_SOURCE",.Some(i),move row,mut actions)?
+        choose_merge(mut effects, data, plan, "MERGE_WHEN_NOT_MATCHED_BY_SOURCE", .Some(i), move row, mut actions)?
     }
     actions
 }
@@ -201,9 +201,15 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
         if list is .Some(output) { return .Rows { fields: output.fields.clone(), rows: [], tag: "", path: .Heap } }
         return .Empty
     }
+    plan_sublinks(data, plan.columns, mut plan.on)
+    for clause in mut plan.clauses {
+        plan_sublinks(data, plan.columns, mut clause.condition)
+        for pair in mut clause.assignments { plan_sublinks(data, plan.columns, mut pair.1) }
+    }
+    let eval_effects = ScalarEffects {}
     let indexes = cached_table_indexes(mut e,tx,table,mut params.decoded)?
     let targets = merge_targets(mut e, tx, table, plan, access, indexes)?
-    let actions = try { merge_candidates(data,plan,targets,table.columns.len(),e.deadline())? }
+    let actions = try { merge_candidates(mut eval_effects, data, plan, targets, table.columns.len(), e.deadline())? }
         catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
     let object = relation_identity(mut e,tx,table.name)?
     let inserts = 0u64
@@ -227,7 +233,7 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
             data.runtime.locator = action_index
             data.runtime.column = slot + 1
             if uses_wall_clock(expr) { data.runtime.wall_ns = std.sys.Clock.wall().ns }
-            let result = try { catalog_eval(data,plan.columns,item.row,expr)? }
+            let result = try { eval_write_scalar(mut eval_effects, data, plan.columns, item.row, expr)? }
                 catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
             changes.push((slot,assign_cell(field,expr.field.oid,result,data.time_zone,0,data.date_style,data.interval_style)?))
         }
