@@ -61,7 +61,7 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file("formal/postgres/harness/reference.py", purpose = "Private PostgreSQL 18.7 clusters for reference and calibration runs."),
         impl.file("formal/postgres/harness/sql.py", purpose = "Shared PostgreSQL results, assertions and client commands."),
         impl.file("formal/postgres/harness/wire.py", purpose = "PostgreSQL frontend frames and bounded response decoding."),
-        impl.file("tools/parallel-blood", purpose = "Require both unit checks and release builds before running process probes."),
+        impl.file("tools/parallel-blood", purpose = "Overlap Blood unit checks with release builds and process probes while requiring every lane to pass."),
         impl.file(".github/scripts/pg_reuse.py", purpose = "Match official PR results to the tested tree and comparison base."),
         impl.file(".github/workflows/pg-official.yml", purpose = "Run the official suites or reference matching PR evidence on an identical merge."),
         impl.file("tools/verify", purpose = "Run the declared local and CI suites, separating independent and soak checks."),
