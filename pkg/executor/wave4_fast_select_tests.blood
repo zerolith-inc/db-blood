@@ -1,0 +1,265 @@
+namespace executor
+
+@tag("native")
+test "typed composite equality reaches only the primary mapping and matching heap row" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(a int,b int,v int,PRIMARY KEY(a,b)); INSERT INTO t VALUES(1,5,10),(2,6,20)")?
+        let sql = "SELECT v FROM t WHERE b=5 AND a=1"
+        let stmt = parser.Statement.Select {
+            table: "t", predicate: .Some(.{ column: "b", value: .Integer(5) }),
+            conjuncts: [.{ column: "a", value: .Integer(1) }], order: .None,
+            targets: [.Column(.{ name: "v", position: 8 })],
+        }
+        s.syntax = .Some(.{ sql: sql.clone(), source: .None, statements: [.{ statement: stmt, at: .{ values: [] } }] })
+        e.trace_scans()
+        let .Rows { rows, .. } = s.query(mut e,2,sql)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("10")]]
+        assert e.take_scans().is_empty()
+    }
+}
+
+// Install the parser's typed output at the syntax-cache boundary so a
+// fallback to Catalog cannot accidentally satisfy executor regressions.
+priv fn typed_query(mut s: Session, mut e: transactions.Engine, sql: str, move stmt: parser.Statement,
+    at: parser.Locations = .{ values: [] }, heap: bool = false) -> Output
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+    s.syntax = .Some(.{ sql: sql.clone(), source: .None, statements: [.{ statement: move stmt, at: at.clone() }] })
+    let reply = if heap { s.execute(mut e,2,sql,.Heap)? } else { s.query(mut e,2,sql)? }
+    reply.results.pop() ?? fail NotFound {}
+}
+
+@tag("native")
+test "composite prefix intersects both bounds and residuals before forward and backward pages" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(a int,b int,pad text,g int,PRIMARY KEY(a,b)); INSERT INTO t VALUES(1,5,'a',1),(1,6,'b',0),(1,7,'c',1),(1,8,'d',1),(1,9,'e',0),(2,8,'f',1)")?
+        for desc in [false,true] {
+            let direction = if desc { "DESC" } else { "ASC" }
+            let sql = "SELECT b FROM t WHERE a=1 AND b>5 AND b<=9 AND g!=0 ORDER BY b $direction LIMIT 1"
+            let stmt = parser.Statement.Select {
+                table: "t", targets: [.Column(.{ name: "b", position: 8 })],
+                predicate: .Some(.{ column: "a", value: .Integer(1) }),
+                conjuncts: [.{ column: "b", value: .Integer(5), op: .Greater }, .{ column: "b", value: .Integer(9), op: .AtMost },
+                    .{ column: "g", value: .Integer(0), op: .NotEqual }],
+                order: .Some("b"), descending: desc, page: .{ limit: .Some(.Integer(1)) },
+            }
+            e.trace_scans()
+            let page = typed_query(mut s,mut e,sql,stmt.clone())?
+            let spans = e.take_scans()
+            let lo = catalog.composite("t",[.Int4,.Int4],[.Int4(1),.Int4(6)])?
+            let hi = catalog.composite("t",[.Int4,.Int4],[.Int4(1),.Int4(10)])?
+            assert spans.len() == 2 && spans[0].lower == lo && spans[0].upper == .Some(hi.clone())
+            if desc { assert spans[1].upper == .Some(catalog.composite("t",[.Int4,.Int4],[.Int4(1),.Int4(9)])?) }
+            else { assert spans[1].lower.cmp(lo) is .Greater }
+            assert page == typed_query(mut s,mut e,sql,move stmt,.{ values: [] },true)?
+            let expected = if desc { "8" } else { "7" }
+            assert page is .Rows { rows, .. } && rows == [[.Some(expected)]]
+        }
+        let both = parser.Statement.Select {
+            table: "t", predicate: .Some(.{ column: "a", value: .Integer(1), op: .In, alternatives: [(.Integer(2),0)] }),
+            conjuncts: [.{ column: "b", value: .Integer(8), op: .In, alternatives: [(.Integer(8),0),(.Integer(7),0),(.Null,0)] }],
+            order: .None, targets: [], count: true,
+        }
+        e.trace_scans()
+        let count = typed_query(mut s,mut e,"SELECT count(*) FROM t WHERE a IN(1,2) AND b IN(8,8,7,NULL)",move both)?
+        assert count is .Rows { rows, .. } && rows == [[.Some("3")]]
+        assert e.take_scans().is_empty()
+    }
+}
+
+@tag("native")
+test "typed primary and secondary probes preserve filters, nulls and view projections" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int PRIMARY KEY,g int,x int,z int NOT NULL); CREATE UNIQUE INDEX ux ON t(g,z); CREATE INDEX ix ON t(x); CREATE INDEX iz ON t(z); INSERT INTO t VALUES(7,1,NULL,5),(8,1,4,3),(9,2,2,1),(10,2,3,2); CREATE VIEW vt AS SELECT id,g,x,z FROM t")?
+        let targets: Vec<parser.ResultTarget> = [.Column(.{ name: "id", position: 8 })]
+        for table in ["t","vt"] {
+            let stmt = parser.Statement.Select {
+                table: table.clone(), targets: targets.clone(), predicate: .Some(.{ column: "g", value: .Integer(1) }),
+                conjuncts: [.{ column: "id", value: .Integer(7) }, .{ column: "x", value: .Null, op: .IsNull }], order: .None,
+            }
+            e.trace_scans()
+            let got = typed_query(mut s,mut e,"SELECT id FROM $table WHERE g=1 AND id=7 AND x IS NULL",move stmt)?
+            assert got is .Rows { rows, .. } && rows == [[.Some("7")]]
+            if table == "t" { assert e.take_scans().is_empty() }
+        }
+        let unique = parser.Statement.Select {
+            table: "t", targets: targets.clone(), predicate: .Some(.{ column: "z", value: .Integer(5) }),
+            conjuncts: [.{ column: "g", value: .Integer(1) }, .{ column: "x", value: .Null, op: .IsNotNull }], order: .None,
+        }
+        e.trace_scans()
+        let rejected = typed_query(mut s,mut e,"SELECT id FROM t WHERE z=5 AND g=1 AND x IS NOT NULL",move unique)?
+        assert rejected is .Rows { rows: miss, path: .Index("ux"), .. } && miss.is_empty()
+        assert e.take_scans().len() == 1
+        let range = parser.Statement.Select {
+            table: "t", targets: targets.clone(), predicate: .Some(.{ column: "x", value: .Integer(2), op: .AtLeast }),
+            conjuncts: [.{ column: "x", value: .Integer(4), op: .Less }, .{ column: "g", value: .Integer(2) }],
+            order: .Some("x"), descending: true, page: .{ limit: .Some(.Integer(1)), offset: .Some(.Integer(1)) },
+        }
+        let page = typed_query(mut s,mut e,"SELECT id FROM t WHERE x>=2 AND x<4 AND g=2 ORDER BY x DESC LIMIT 1 OFFSET 1",move range)?
+        assert page is .Rows { rows: matches, path: .Index("ix"), .. } && matches == [[.Some("9")]]
+        for (sql,expected) in [
+            ("SELECT id FROM t ORDER BY id DESC LIMIT 1 OFFSET 1","9"), ("SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 1","8"),
+            ("SELECT id FROM t ORDER BY x DESC LIMIT 1","7"), ("SELECT id FROM t ORDER BY x LIMIT 1 OFFSET 3","7"),
+            ("SELECT id FROM t ORDER BY x DESC LIMIT 1 OFFSET 1","8"), ("SELECT id FROM t ORDER BY x LIMIT 1 OFFSET 1","10"),
+            ("SELECT id FROM t ORDER BY z DESC LIMIT 1 OFFSET 1","8"), ("SELECT id FROM t ORDER BY z LIMIT 1 OFFSET 1","10"),
+        ] {
+            let .Rows { rows: result, .. } = s.query(mut e,3,sql)?.results[0] else { fail NotFound {} }
+            assert result == [[.Some(expected.clone())]]
+            assert s.execute(mut e,4,sql,.Heap)?.results[0] is .Rows { rows: heap, .. } && result == heap
+        }
+    }
+}
+
+@tag("native")
+test "typed SELECT analyzes every term before folding and preserves character positions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int PRIMARY KEY, n smallint, d numeric); INSERT INTO t VALUES(7,3,2.5),(8,NULL,2.5)")?
+        let prefix = "SELECT id AS 猫 FROM t WHERE id=99999999999 AND "
+        let stmt = parser.Statement.Select {
+            table: "t", predicate: .Some(.{ column: "id", value: .Integer(99999999999) }),
+            conjuncts: [.{ column: "missing", value: .Integer(0) }], order: .None, page: .{ limit: .Some(.Integer(0)) },
+        }
+        let at = parser.Locations { values: [], conjunct_locations: [.{ filter: prefix.len().to_i32()+1 }] }
+        e.trace_scans()
+        let error = typed_query(mut s,mut e,"${prefix}missing=0 LIMIT 0",move stmt,at)?
+        assert error is .Failure(d) && d.code == "42703" && d.position == std.text.char_count(prefix).to_i32()+1
+        assert e.take_scans().is_empty()
+        let sql = "SELECT id FROM t WHERE id>=7 AND n='bad'"
+        let invalid = parser.Statement.Select {
+            table: "t", predicate: .Some(.{ column: "id", op: .AtLeast, value: .Integer(7) }),
+            conjuncts: [.{ column: "n", value: .String("bad") }], order: .None,
+        }
+        let literal = typed_query(mut s,mut e,sql,move invalid,.{ values: [], conjunct_locations: [.{ operand: 36 }] })?
+        assert literal is .Failure(err) && err.code == "22P02" && err.position == 36
+        let numeric = parser.Statement.Select {
+            table: "t", targets: [.Column(.{ name: "id", position: 8 })], predicate: .Some(.{ column: "id", value: .Integer(7), op: .AtLeast }),
+            conjuncts: [.{ column: "n", op: .Greater, value: .Decimal("2.9") }, .{ column: "n", op: .Less, value: .Integer(32768) },
+                .{ column: "d", value: .Decimal("2.5") }], order: .None,
+        }
+        let result = typed_query(mut s,mut e,"SELECT id FROM t WHERE id>=7 AND n>2.9 AND n<32768 AND d=2.5",move numeric)?
+        assert result is .Rows { rows, .. } && rows == [[.Some("7")]]
+    }
+}
+
+@tag("native")
+test "typed locking portal binds both parameters, samples plans and locks only qualifying rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let other = Session.new(0)
+        let _ = s.query_live(mut e,"CREATE TABLE t(id int PRIMARY KEY,g bigint); INSERT INTO t VALUES(7,1),(8,2)")?
+        let _ = s.query_live(mut e,"BEGIN")?
+        let sql = r"SELECT id FROM t WHERE g=$1 AND id=$2 FOR UPDATE"
+        let stmt = parser.Statement.Select {
+            table: "t", targets: [.Column(.{ name: "id", position: 8 })], predicate: .Some(.{ column: "g", value: .Parameter(1) }),
+            conjuncts: [.{ column: "id", value: .Parameter(2) }], order: .None,
+        }
+        let at = parser.Locations { values: [], filter: 24, comparison: 25, operand: 26, update_lock: .Some("LockWaitBlock"),
+            lock_strength: "LCS_FORUPDATE", conjunct_locations: [.{ filter: 33, comparison: 35, operand: 36 }] }
+        let parsed = Pending { statement: "q", sql: sql.clone(), statements: [.{ statement: stmt.clone(), at: at.clone() }],
+            params: .{ enabled: true }, path: .None, at: 0, phase: .Parse }
+        assert run(mut s,mut e,.None,mut parsed)?.results[0] is .Rows { .. }
+        assert s.resolve_live(mut e,.None,.{},"q")?.parameter_types == .Some([20,23])
+        for i in 0..8 {
+            let id = if i % 2 == 0 { 55u8 } else { 56u8 }
+            let input = BindInputs { count: 2, values: [.{ format: 0, bytes: .Some([49]) }, .{ format: 0, bytes: .Some([id]) }] }
+            let _ = s.resolve_live(mut e,.Some(0),input,"q")?
+            e.trace_scans()
+            let .Rows { rows, .. } = s.execute_live(mut e)?.results[0] else { fail NotFound {} }
+            if i % 2 == 0 { assert rows == [[.Some("7")]] } else { assert rows.is_empty() }
+            assert e.take_scans().is_empty()
+        }
+        assert s.prepared.get_view("q") is .Some(plan) && plan.batch.params.history.generic.is_some()
+        assert other.query_live(mut e,"UPDATE t SET g=3 WHERE id=8")?.results == [.Command("UPDATE 1")]
+        assert other.query_live(mut e,"UPDATE t SET g=3 WHERE id=7")?.waiting
+        assert s.query_live(mut e,"ROLLBACK")?.state is .Idle
+        assert other.resume_live(mut e)?.results == [.Command("UPDATE 1")]
+        let invalid = Pending { statement: "bad", sql: sql.clone(), statements: [.{ statement: move stmt, at: move at }],
+            params: .{ enabled: true, types: [20,25] }, path: .None, at: 0, phase: .Parse }
+        assert run(mut s,mut e,.None,mut invalid)?.results[0] is .Failure(err) && err.code == "42883" && err.position == 35
+    }
+}
+
+@tag("native")
+test "single key ranges keep the same cut across RLS refills and portal suspension" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e,"CREATE TABLE t(id int PRIMARY KEY,g int,pad text,visible boolean); INSERT INTO t VALUES(1,0,'a',false),(2,1,'b',false),(3,1,'c',false),(4,1,'d',true),(5,1,'e',true),(6,1,'f',true)")?
+        let _ = s.query_live(mut e,"CREATE ROLE reader; GRANT SELECT ON t TO reader; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY allowed ON t USING(visible); SET ROLE reader")?
+        let _ = s.query_live(mut e,"BEGIN")?
+        let stmt = parser.Statement.Select {
+            table: "t", targets: [.Column(.{ name: "id", position: 8 })], predicate: .Some(.{ column: "id", value: .Integer(1), op: .Greater }),
+            conjuncts: [.{ column: "id", value: .Integer(5), op: .AtMost }, .{ column: "g", value: .Integer(1) }],
+            order: .Some("id"), page: .{ limit: .Some(.Integer(1)), offset: .Some(.Integer(1)) },
+        }
+        let sql = "SELECT id FROM t WHERE id>1 AND id<=5 AND g=1 ORDER BY id LIMIT 1 OFFSET 1"
+        e.trace_scans()
+        let page = typed_query(mut s,mut e,sql,stmt.clone())?
+        assert page is .Rows { rows, .. } && rows == [[.Some("5")]]
+        let spans = e.take_scans()
+        assert spans.len() == 2 && spans[1].lower.cmp(spans[0].lower) is .Greater && spans[0].upper == spans[1].upper
+        assert page == typed_query(mut s,mut e,sql,move stmt,.{ values: [] },true)?
+        let query = r"SELECT id FROM t WHERE id>1 AND g=$1 ORDER BY id DESC LIMIT 2"
+        assert s.parse_live(mut e,query,[23],"q")?.results[0] is .Rows { .. }
+        assert s.resolve_live(mut e,.Some(0),.{ count: 1, values: [.{ format: 0, bytes: .Some([49]) }] },"q","p")?.results[0] is .Rows { .. }
+        for value in ["6","5"] {
+            let part = s.execute_live(mut e,1,"p")?
+            assert part.suspended && part.results[0] is .Rows { rows: one, .. } && one == [[.Some(value.clone())]]
+        }
+        assert s.execute_live(mut e,1,"p")?.results == [.Command("SELECT 0")]
+        assert s.query_live(mut e,"ROLLBACK")?.state is .Idle
+    }
+}
+
+
+@tag("native")
+test "hash groups retain residual predicates and impossible predicates still validate the page" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int,g int); CREATE INDEX h ON t USING hash(g); INSERT INTO t VALUES(7,1),(8,1),(9,2)")?
+        let stmt = parser.Statement.Select {
+            table: "t", targets: [.Column(.{ name: "id", position: 8 })], predicate: .Some(.{ column: "id", value: .Integer(7), op: .NotEqual }),
+            conjuncts: [.{ column: "g", value: .Integer(1) }], order: .None,
+        }
+        e.trace_scans()
+        let page = typed_query(mut s,mut e,"SELECT id FROM t WHERE id!=7 AND g=1",move stmt)?
+        assert page is .Rows { rows, path: .Index("h"), .. } && rows == [[.Some("8")]]
+        let spans = e.take_scans()
+        let group = catalog.index_group("t","h",.Int4,.Int4(1))?
+        assert spans.len() == 2 && spans[1].lower == group.lower && spans[1].upper == group.upper
+        for (column,value,code) in [("g",99999999999i64,"2201W"),("tableoid",4294967296i64,"22003")] {
+            let plan = parser.Statement.Select {
+                table: "t", predicate: .Some(.{ column: "g", value: .Integer(1) }),
+                conjuncts: [.{ column: column.clone(), value: .Integer(value) }], order: .None, page: .{ limit: .Some(.Integer(-1)) },
+            }
+            e.trace_scans()
+            let result = typed_query(mut s,mut e,"SELECT * FROM t WHERE g=1 AND $column=$value LIMIT -1",move plan)?
+            assert result is .Failure(err) && err.code == code
+            assert e.take_scans().is_empty()
+        }
+    }
+}
