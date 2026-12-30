@@ -318,6 +318,30 @@ def is_ancestor(ancestor, descendant):
     return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant]).returncode == 0
 
 
+def ensure_commit(sha, remote="origin"):
+    if not re.fullmatch("[0-9a-f]{40}", sha) or sha == "0" * 40:
+        return False
+    if subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0:
+        return True
+    cmd = ["git", "fetch", "--no-tags", "--quiet", remote, sha]
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if token and remote == "origin":
+        import base64
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        cmd = [
+            "git",
+            "-c",
+            f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
+            "fetch",
+            "--no-tags",
+            "--quiet",
+            f"https://github.com/{REPO}.git",
+            sha,
+        ]
+    subprocess.run(cmd, capture_output=True)
+    return subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
+
+
 def changed_paths(base_rev, head_rev):
     return [p for p in git("diff", "--no-renames", "--name-only", "-z", base_rev, head_rev).split("\0") if p]
 
@@ -349,35 +373,61 @@ def pin_binding_delta(base_rev, head_rev):
     return after_set - before_set, before_set - after_set
 
 
+def read_git_blobs(specs):
+    if not specs:
+        return []
+    raw = subprocess.check_output(
+        ["git", "cat-file", "--batch"],
+        input="".join(f"{s}\n" for s in specs).encode("utf-8"),
+    )
+    out = []
+    offset = 0
+    for _ in specs:
+        nl = raw.index(b"\n", offset)
+        header = raw[offset:nl].decode("utf-8", errors="replace").split()
+        offset = nl + 1
+        if len(header) >= 3 and header[1] == "blob":
+            size = int(header[2])
+            out.append(raw[offset:offset + size].decode("utf-8", errors="replace"))
+            offset += size + 1
+        else:
+            out.append(None)
+    return out
+
+
 def blood_dependency_graph(revisions):
     dir_to_pkg = {}
     edges = {}
     name_re = re.compile(r'\bname:\s*"([^"]+)"')
     dep_re = re.compile(r'\bDep\s*\{\s*name:\s*"([^"]+)"')
-    for rev in revisions:
+    for rev in dict.fromkeys(revisions):
         listing = subprocess.run(["git", "ls-tree", "-r", "--name-only", rev], capture_output=True, text=True)
         if listing.returncode != 0:
             continue
-        for path in listing.stdout.splitlines():
-            if path != "package.blood" and not (path.startswith("pkg/") and path.endswith("/package.blood")):
+        manifests = [
+            path for path in listing.stdout.splitlines()
+            if path == "package.blood" or (path.startswith("pkg/") and path.endswith("/package.blood"))
+        ]
+        blobs = read_git_blobs([f"{rev}:{path}" for path in manifests])
+        for path, text in zip(manifests, blobs):
+            if not text:
                 continue
-            blob = subprocess.run(["git", "cat-file", "blob", f"{rev}:{path}"], capture_output=True, text=True)
-            if blob.returncode != 0:
-                continue
-            m = name_re.search(blob.stdout)
+            m = name_re.search(text)
             if not m:
                 continue
             pkg_name = m.group(1)
             unit = f"pkg:{pkg_name}"
             if path.startswith("pkg/"):
                 dir_to_pkg[Path(path).parts[1]] = pkg_name
-            deps = {f"pkg:{d}" for d in dep_re.findall(blob.stdout) if d != pkg_name}
+            deps = {f"pkg:{d}" for d in dep_re.findall(text) if d != pkg_name}
             edges.setdefault(unit, set()).update(deps)
     edges.setdefault("formal:harness", set()).add("pkg:zerolith")
     return dir_to_pkg, edges
 
 
 def path_unit(path, dir_to_pkg):
+    if not path:
+        return "GLOBAL"
     if path in ("workspace.blood", "package.blood", "flake.lock", ".gitattributes") or path.endswith(("/package.blood", ".nix")):
         return "GLOBAL"
     if path.startswith((".ael/", ".github/", "tools/", "nix/", ".githooks/")):
@@ -415,18 +465,13 @@ def reachable_units(seeds, edges):
     return seen
 
 
-def parse_prior_run(runs, name, rule_prefix, legacy_prefix, current_base):
+def parse_prior_run(runs, name, rule_prefix):
     old = prior(runs, name, rule_prefix)
     if old:
         rest = (old.get("external_id") or "")[len(rule_prefix):]
         parts = rest.split(":")
         if len(parts) == 2 and all(re.fullmatch("[0-9a-f]{40}", p) for p in parts):
             return old, parts[0], parts[1]
-    legacy = prior(runs, name, legacy_prefix)
-    if legacy:
-        tree = (legacy.get("external_id") or "")[len(legacy_prefix):]
-        if re.fullmatch("[0-9a-f]{40}", tree):
-            return legacy, current_base, tree
     return None, None, None
 
 
@@ -440,11 +485,11 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
             return True, True, None
         if dispute:
             return False, False, None
-        if is_ancestor(before, head):
+        if ensure_commit(before) and is_ancestor(before, head):
             return True, False, diff(before, head)
         return False, False, None
 
-    if dispute or inputs.get("integration") or not re.fullmatch("[0-9a-f]{40}", before):
+    if dispute or inputs.get("integration") or not ensure_commit(before):
         return False, False, None
     try:
         before_tree = git("rev-parse", before + "^{tree}")
@@ -460,8 +505,8 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
     new_code = code_diff(base, head)
 
     dir_to_pkg, edges = blood_dependency_graph((old_base, base, head))
-    pr_non_pin = [f for f in set(old_files) | set(cur_files) if f != ".ael/ael.pins"]
-    base_non_pin = [f for f in base_files if f != ".ael/ael.pins"]
+    pr_non_pin = [f for f in set(old_files) | set(cur_files) if f and f != ".ael/ael.pins"]
+    base_non_pin = [f for f in base_files if f and f != ".ael/ael.pins"]
     pr_units = {path_unit(f, dir_to_pkg) for f in pr_non_pin}
     base_units = {path_unit(f, dir_to_pkg) for f in base_non_pin}
     pr_reach = reachable_units(pr_units, edges)
@@ -563,7 +608,7 @@ def main():
     if since and (base != since or since == head):
         raise ValueError("Integration base must precede the PR head")
     issues = linked_requests(number)
-    changed_files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+    changed_files = changed_paths(base, head)
     modified_contracts = [
         p for p in changed_files
         if p.startswith(".ael/") and p.endswith(".k")
@@ -576,26 +621,33 @@ def main():
     inputs["integration"] = bool(since)
     script_bytes = Path(__file__).read_bytes() + DESIGN_SKILL.read_bytes()
     rule_policy = hashlib.sha256(script_bytes + json.dumps([issues, mode]).encode()).hexdigest()
-    legacy_policy = hashlib.sha256(script_bytes + json.dumps(
-        [git("rev-parse", base + "^{tree}"), issues, mode]).encode()).hexdigest()
     rule_prefix = f"{number}:{rule_policy}:"
-    legacy_prefix = f"{number}:{legacy_policy}:"
     head_tree = git("rev-parse", head + "^{tree}")
     identity = f"{rule_prefix}{base}:{head_tree}"
     before = head if dispute else env.get("BEFORE", "")
     runs = []
     if re.fullmatch("[0-9a-f]{40}", before) and before != "0" * 40:
         runs = request(f"{API}/commits/{before}/check-runs?per_page=100")["check_runs"]
+    import threading
+    plan_lock = threading.Lock()
+    plan_cache = {}
+
+    def shared_carryover(old_base, old_head_tree):
+        key = (old_base, old_head_tree)
+        with plan_lock:
+            if key not in plan_cache:
+                plan_cache[key] = carryover_plan(
+                    old_base, old_head_tree, before, base, head, inputs, changed_files, dispute,
+                )
+            return plan_cache[key]
 
     def review(role):
         name = f"{mode}/{role} · PR #{number}"
-        old, old_base, old_head_tree = parse_prior_run(runs, name, rule_prefix, legacy_prefix, base)
+        old, old_base, old_head_tree = parse_prior_run(runs, name, rule_prefix)
         same = False
         delta = None
         if old:
-            keep_old, same, delta = carryover_plan(
-                old_base, old_head_tree, before, base, head, inputs, changed_files, dispute,
-            )
+            keep_old, same, delta = shared_carryover(old_base, old_head_tree)
             if not keep_old:
                 old = None
         if dispute and (not same or not old or old["conclusion"] != "failure"):
