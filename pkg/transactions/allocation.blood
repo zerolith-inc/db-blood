@@ -179,6 +179,63 @@ pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key:
     .Some((n + 1).to_i64())
 }
 
+pub fn Engine.set_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key: Vec<u8>, high_water_val: u64)
+    needs { std.sys.Fs, commit.Events }
+    fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    flush_all_counters(mut e, now)?
+    let i = require_state(e, id, true)?
+    let encoded: Option<Vec<u8>> = if high_water_val == 0 {
+        .None
+    } else {
+        let v: Vec<u8> = []
+        v.push_u64_be(high_water_val)
+        .Some(move v)
+    }
+    if e.active[i].temp.selected {
+        let view = e.active[i].temp
+        let created_temp = last_edit(view.edits, owner, view.visible).is_some() ||
+            (for (existing, _) in view.serials { if existing == key { break true } } else { false })
+        if created_temp {
+            push_edit(mut e.active[i].temp.edits, .{ key: key.clone(), value: move encoded })
+        } else if move encoded is .Some(v) {
+            put_temporary(mut e.active[i].temp.base, key.clone(), move v)
+            e.active[i].temp.advanced = true
+        } else {
+            remove_temporary(mut e.active[i].temp.base, key)
+            e.active[i].temp.advanced = true
+        }
+        return
+    }
+    if e.active[i].read_only || e.work_limited(id)? { fail Error.ReadOnly }
+    let created: Option<u64> = if last_edit(e.active[i].edits, owner, e.active[i].visible_edits) is .Some(pos) {
+        .Some(pos)
+    } else {
+        for (existing, pos) in e.active[i].created_serials {
+            if existing == key { break Option.Some(pos) }
+        } else { Option.None }
+    }
+    if created is .Some(creation) {
+        if acquire_row(mut e, i, key, .Share, .Wait)? is .Waiting { fail Error.Waiting }
+        for r in mut e.active[i].ranges {
+            if r.key == key && r.end > high_water_val { r.end = high_water_val }
+        }
+        let pos = e.active[i].ranges.len()
+        e.active[i].ranges.push(.{ key: key.clone(), start: high_water_val, end: high_water_val, kind: .Private(creation), slot: std.u64.MAX })
+        index_range(mut e.active[i], pos)
+        return
+    }
+    if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
+    e.active[i].locked = .None
+    let branch = e.active[i].branch
+    for other in mut e.active {
+        if other.branch == branch && other.counters.lookup(key) is .Some(j) && other.ranges[j].kind is .Shared {
+            let _ = other.counters.remove(key)
+        }
+    }
+    let version = publish_charged(mut e, .None, .{}, branch, [.{ key: key.clone(), value: move encoded }], now)?
+    let _ = e.active[i].own_allocations.insert(version)
+}
+
 // Public engine calls outside a SQL dispatch are independent yield points.
 // Inside a dispatch the exclusive owner can combine advances until the
 // next statement admission, publication, or return to the socket loop.
@@ -588,6 +645,7 @@ pub struct CachedSequence { pub next: i64, pub end: i64, pub step: i64, pub gene
 priv struct SequenceSession {
     cache: Map<u32, CachedSequence> = Map.new(),
     current: Map<u32, i64> = Map.new(),
+    oid_hints: Map<u32, (str, bool)> = Map.new(),
     last_oid: u32 = 0,
     last_temp: bool = false,
 }
@@ -597,9 +655,9 @@ pub fn Engine.next_sequence_generation(mut e: Engine, prior: u64) -> u64 {
     e.seq_gen
 }
 
-priv fn apply_unlogged_changes(mut e: Engine, now: u64, branch: u64, move changes: Vec<types.Change>)
+priv fn apply_unlogged_changes(mut e: Engine, now: u64, branch: u64, move changes: Vec<types.Change>) -> u64
     needs { std.sys.Fs, commit.Events } {
-    let _ = try { e.db.apply(now, .Write { branch, changes: move changes })? } catch {
+    try { e.db.apply(now, .Write { branch, changes: move changes })? } catch {
         branches.Error.Capacity | branches.Error.Invalid | branches.Error.Unavailable |
         branches.Error.Conflict | branches.Error.Corrupt => 0u64,
         commit.Error.Invalid | commit.Error.Corrupt | commit.Error.Unknown | commit.Error.Unavailable => 0u64,
@@ -607,45 +665,51 @@ priv fn apply_unlogged_changes(mut e: Engine, now: u64, branch: u64, move change
     }
 }
 
-pub fn Engine.prepare_unlogged_branch(mut e: Engine, branch: u64, now: u64, marker: Vec<u8>,
-    lower: Vec<u8>, upper: Option<Vec<u8>>) needs { std.sys.Fs, commit.Events } fails { branches.Error } {
-    if e.unlogged_marker.is_none() { e.unlogged_marker = .Some(marker.clone()) }
+pub fn Engine.configure_unlogged(mut e: Engine, marker: Vec<u8>, lower: Vec<u8>, upper: Option<Vec<u8>>) {
+    if e.unlogged_marker.is_none() {
+        e.unlogged_marker = .Some(marker.clone())
+        e.unlogged_bounds = .Some((lower.clone(), upper.clone()))
+    }
+}
+
+priv fn load_unlogged_branch(mut e: Engine, i: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let branch = e.active[i].branch
     if e.unlogged_loaded.contains(branch) { return }
-    let access = e.db.admit(branch, now)?
-    let clean = match try e.db.read_admitted(access, marker) {
-        .Ok(val) => val.is_some(),
-        .Err(err) => { e.db.suspend(mut access); fail err },
-    }
-    let entries = if clean {
-        let scanned = try e.db.scan_admitted_with(access, lower, upper, [])
-        e.db.suspend(mut access)
-        scanned?
-    } else {
-        e.db.suspend(mut access)
-        []
-    }
+    let .Some(marker) = e.unlogged_marker.clone() else { return }
+    let .Some((lower, upper)) = e.unlogged_bounds.clone() else { return }
+    let reader = e.active[i].reader
+    if reader == 0 { return }
+    let clean = e.db.get(reader, marker)?.is_some()
+    let entries = if clean { e.db.scan(reader, lower, upper)? } else { [] }
     let _ = e.unlogged_loaded.insert(branch)
     if !clean { return }
-    let clear_changes: Vec<types.Change> = [.{ key: marker.clone(), value: .None }]
+    let clear_changes: Vec<types.Change> = [.{ key: marker, value: .None }]
     for entry in entries {
         if entry.value is .Some(bytes) {
             e.unlogged_state.insert((branch, entry.key.clone()), bytes.clone())
             clear_changes.push(.{ key: entry.key.clone(), value: .None })
         }
     }
-    apply_unlogged_changes(mut e, now, branch, move clear_changes)
+    let version = apply_unlogged_changes(mut e, now, branch, move clear_changes)
+    if version != 0 { let _ = e.active[i].own_allocations.insert(version) }
 }
 
 pub fn Engine.read_unlogged_sequence(e: Engine, id: u64, marker: Vec<u8>, key: Vec<u8>)
     -> Option<Vec<u8>> fails { Error, branches.Error } {
     let i = index(e, id)?
     if e.active[i].access.reader().is_some() {
-        if e.db.read_admitted(e.active[i].access, marker)?.is_none() { return .None }
-        return e.db.read_admitted(e.active[i].access, key)?
+        let reader = e.active[i].access.reader() ?? 0
+        if e.db.get(reader, marker)?.is_none() { return .None }
+        return e.db.get(reader, key)?
     }
     let branch = e.active[i].branch
     if e.unlogged_loaded.contains(branch) {
         return e.unlogged_state.get_cloned((branch, key.clone()))
+    }
+    if e.active[i].reader != 0 {
+        if e.db.get(e.active[i].reader, marker)?.is_none() { return .None }
+        return e.db.get(e.active[i].reader, key)?
     }
     if e.db.read_admitted(e.active[i].access, marker)?.is_none() { return .None }
     e.db.read_admitted(e.active[i].access, key)?
@@ -656,14 +720,10 @@ pub fn Engine.write_unlogged_sequence(mut e: Engine, id: u64, now: u64, marker: 
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
     if e.active[i].read_only || e.work_limited(id)? { fail Error.ReadOnly }
+    e.configure_unlogged(marker, lower, upper)
+    load_unlogged_branch(mut e, i, now)?
     let branch = e.active[i].branch
-    e.prepare_unlogged_branch(branch, now, marker, lower, upper)?
     e.unlogged_state.insert((branch, key.clone()), move bytes)
-}
-
-pub fn Engine.clear_unlogged_sequence(mut e: Engine, id: u64, key: Vec<u8>) fails { Error } {
-    let branch = e.active[index(e, id)?].branch
-    let _ = e.unlogged_state.remove((branch, key.clone()))
 }
 
 priv fn flush_unlogged_on_close(mut e: Engine) needs { std.sys.Fs, commit.Events } {
@@ -683,7 +743,7 @@ priv fn flush_unlogged_on_close(mut e: Engine) needs { std.sys.Fs, commit.Events
             }
         }
         if changes.len() > 1 {
-            apply_unlogged_changes(mut e, at_now, branch, move changes)
+            let _ = apply_unlogged_changes(mut e, at_now, branch, move changes)
         }
     }
 }
@@ -755,4 +815,17 @@ pub fn Engine.last_sequence_target(e: Engine, id: u64) -> (u32, bool) fails { Er
     let conn = seq_session_id(e, id)?
     let .Some(sess) = e.seq_sessions.get_view(conn) else { return (0, false) }
     (sess.last_oid, sess.last_temp)
+}
+
+pub fn Engine.sequence_oid_hint(e: Engine, id: u64, oid: u32) -> Option<(str, bool)> fails { Error } {
+    let conn = seq_session_id(e, id)?
+    let .Some(sess) = e.seq_sessions.get_view(conn) else { return .None }
+    sess.oid_hints.get_cloned(oid)
+}
+
+pub fn Engine.remember_sequence_oid(mut e: Engine, id: u64, oid: u32, label: str, temporary: bool) fails { Error } {
+    let conn = seq_session_id(e, id)?
+    let sess = e.seq_sessions.remove(conn) ?? SequenceSession {}
+    sess.oid_hints.insert(oid, (label.clone(), temporary))
+    e.seq_sessions.insert(conn, move sess)
 }
