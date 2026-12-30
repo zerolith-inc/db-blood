@@ -39,6 +39,7 @@ Follow the [contribution guide](../CONTRIBUTING.md), [engine architecture map](a
 and [preflight](preflight.md) before changing behavior. The [development guide](development.md)
 lists build commands and maps each contract to its evidence.
 
+- [Engine design assessment](design-assessment.md) and [performance requirements](design-assessment.md#performance-review)
 - [Verification coverage](verification-map.md) and [how to choose a check](verification-tools.md)
 - [Branch reference model](branch-oracle.md), [native process checks](native-probe.md), [Apalache](apalache.md), [SQLancer](sqlancer.md) and [Elle](elle.md)
 - [Review procedure for maintainers](review.md) and [private security reports](../SECURITY.md)
