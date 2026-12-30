@@ -137,8 +137,17 @@ static bool predicate(Tape *t, Node *n, bool allow_range) {
         else if (named(e->name, ">=")) op = 'g';
         else return false;
     }
-    if (!tag(t, op) || !column(t, e->lexpr, false) || !position(t, e->location)) return false;
-    if (!in) return word(t, 1) && operand(t, e->rexpr, false);
+    bool flip = !in && is(e->rexpr, T_ColumnRef);
+    if (flip) {
+        switch (op) {
+        case '<': op = '>'; break;
+        case '>': op = '<'; break;
+        case 'l': op = 'g'; break;
+        case 'g': op = 'l'; break;
+        }
+    }
+    if (!tag(t, op) || !column(t, flip ? e->rexpr : e->lexpr, false) || !position(t, e->location)) return false;
+    if (!in) return word(t, 1) && operand(t, flip ? e->lexpr : e->rexpr, false);
     if (!is(e->rexpr, T_List)) return false;
     List *list = (List *)e->rexpr;
     if (!count(list) || !word(t, count(list))) return false;
@@ -147,14 +156,81 @@ static bool predicate(Tape *t, Node *n, bool allow_range) {
     return true;
 }
 
-// PostgreSQL flattens left-associated chains, but a parenthesized RHS
-// can itself be an AND. Term tags are nonzero, so zero ends the filter.
-static bool select_terms(Tape *t, Node *n) {
+// OR uses the existing IN tape only for like-typed operands. In particular,
+// grouping unknown strings with numeric literals can change their coercion.
+// Keep the count offset, not a pointer: operand() may reallocate the tape.
+typedef struct {
+    const char *name;
+    size_t offset;
+    uint32_t size;
+    NodeTag type;
+} Alternatives;
+
+static bool alternatives(Tape *t, Node *n, Alternatives *out) {
+    if (is(n, T_BoolExpr)) {
+        BoolExpr *group = (BoolExpr *)n;
+        if (group->boolop != OR_EXPR || count(group->args) < 2) return false;
+        for (int i = 0; i < count(group->args); i++)
+            if (!alternatives(t, group->args->elements[i], out)) return false;
+        return true;
+    }
+    if (!is(n, T_A_Expr)) return false;
+    A_Expr *e = (A_Expr *)n;
+    if ((e->kind != 0 && e->kind != 6) || !named(e->name, "=")) return false;
+    bool flip = e->kind == 0 && is(e->rexpr, T_ColumnRef);
+    Node *col = flip ? e->rexpr : e->lexpr;
+    Node *arg = flip ? e->lexpr : e->rexpr;
+    if (!is(col, T_ColumnRef)) return false;
+    List *fields = ((ColumnRef *)col)->fields;
+    if (!out->name) {
+        if (!tag(t, '=') || !column(t, col, false) || !position(t, e->location)) return false;
+        out->name = ((String *)one(fields))->sval;
+        out->offset = t->len;
+        if (!word(t, 0)) return false;
+    } else if (!named(fields, out->name)) return false;
+    List *list = e->kind == 6 && is(arg, T_List) ? (List *)arg : NULL;
+    if (e->kind == 6 && !count(list)) return false;
+    for (int i = 0; i < (list ? count(list) : 1); i++) {
+        Node *item = list ? list->elements[i] : arg;
+        // Parameters need separate operator positions and type inference.
+        // An initial NULL cannot supply a later operator's error position.
+        if (!is(item, T_A_Const)) return false;
+        A_Const *value = (A_Const *)item;
+        if (!value->isnull) {
+            NodeTag type = value->val.node.type;
+            if (type == T_Float || (out->size && type != out->type)) return false;
+            out->type = type;
+        }
+        if (!operand(t, item, false)) return false;
+        out->size++;
+    }
+    return true;
+}
+
+// A standalone BETWEEN supplies two inclusive comparisons at the original
+// operator position. Compound ranges keep the complete catalog expression.
+static bool select_terms(Tape *t, Node *n, bool root) {
+    if (root && is(n, T_A_Expr) && ((A_Expr *)n)->kind == 10) { // AEXPR_BETWEEN
+        A_Expr *e = (A_Expr *)n;
+        if (!is(e->rexpr, T_List)) return false;
+        List *bounds = (List *)e->rexpr;
+        if (count(bounds) != 2) return false;
+        for (int i = 0; i < 2; i++)
+            if (!tag(t, i ? 'l' : 'g') || !column(t, e->lexpr, false) || !position(t, e->location) ||
+                !word(t, 1) || !operand(t, bounds->elements[i], false)) return false;
+        return true;
+    }
     if (!is(n, T_BoolExpr)) return n && predicate(t, n, true);
     BoolExpr *expr = (BoolExpr *)n;
+    if (expr->boolop == OR_EXPR) {
+        Alternatives out = {0};
+        if (!alternatives(t, n, &out)) return false;
+        memcpy(t->data + out.offset, &out.size, sizeof out.size);
+        return true;
+    }
     if (expr->boolop != AND_EXPR || count(expr->args) < 2) return false;
     for (int i = 0; i < count(expr->args); i++)
-        if (!select_terms(t, expr->args->elements[i])) return false;
+        if (!select_terms(t, expr->args->elements[i], false)) return false;
     return true;
 }
 
@@ -240,7 +316,7 @@ static bool select_rows(Tape *t, SelectStmt *s) {
     if (!strncmp(r->relname, "pg_", 3) || (r->schemaname &&
         (!strcmp(r->schemaname, "pg_catalog") || !strcmp(r->schemaname, "information_schema")))) return false;
     if (!relation(t, r) || !projection(t, s) ||
-        (s->whereClause && !select_terms(t, s->whereClause)) || !tag(t, 0)) return false;
+        (s->whereClause && !select_terms(t, s->whereClause, true)) || !tag(t, 0)) return false;
     if (s->sortClause) {
         SortBy *b = (SortBy *)one(s->sortClause);
         if (!b || b->type != T_SortBy || b->sortby_nulls || b->useOp || b->sortby_dir > 2 ||

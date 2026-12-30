@@ -1,0 +1,98 @@
+namespace executor
+
+// Keep the residual's values untouched. Count distinct, already coerced keys
+// before deciding whether to enumerate a composite product.
+priv fn distinct_keys(values: [keys.Value]) -> Vec<keys.Value> {
+    if values.len() < 2 { return values.to_vec() }
+    let seen: Set<keys.Value> = Set.new()
+    let result: Vec<keys.Value> = []
+    for value in values { if seen.insert(value.clone()) { result.push(value.clone()) } }
+    result
+}
+
+// Only a literal, a bound parameter or a constructor made from such values
+// may be evaluated without a row. Conversion errors abandon the optimization.
+priv fn probe_constant(expr: Scalar) -> bool {
+    match expr.op {
+        .Literal | .Parameter(_) => return true,
+        .Convert | .ArrayOp("build") => {},
+        _ => return false,
+    }
+    for arg in expr.args { if !probe_constant(arg) { return false } }
+    true
+}
+
+priv fn probe_comparison(table: catalog.Table, expr: Scalar, op: str) -> BoundTerm fails { NotFound, Diagnostic } {
+    let flip = expr.args[1].op is .Input(_)
+    let .Input(slot) = expr.args[if flip { 1u64 } else { 0u64 }].op else { fail NotFound {} }
+    if slot >= table.columns.len() { fail NotFound {} }
+    let symbol = match op {
+        "=" | "<>" => op.clone(),
+        "<" => if flip { ">" } else { "<" }, "<=" => if flip { ">=" } else { "<=" },
+        ">" => if flip { "<" } else { ">" }, ">=" => if flip { "<=" } else { ">=" },
+        _ => fail NotFound {},
+    }
+    // A disjoint <> range cannot be represented by a single span.
+    if symbol == "<>" { fail NotFound {} }
+    let cell = probe_value(table.columns[slot], expr.args[if flip { 0u64 } else { 1u64 }])?
+    let folded_null = cell is .Null
+    .{ slot, op: symbol, values: if folded_null { [] } else { [cell] }, folded_null }
+}
+
+priv fn probe_term(data: CatalogData, table: catalog.Table, expr: Scalar) -> BoundTerm fails { NotFound, Diagnostic } {
+    if expr.op is .Compare(op) { return probe_comparison(table, expr, op)? }
+    if !(expr.op is .In(false, _) || expr.op is .Quantified("=", false)) { fail NotFound {} }
+    let .Input(slot) = expr.args[0].op else { fail NotFound {} }
+    if slot >= table.columns.len() { fail NotFound {} }
+    let field = table.columns[slot]
+    let values: Vec<keys.Value> = []
+    if expr.op is .Quantified(_, _) {
+        let array = expr.args[1]
+        if !probe_constant(array) { fail NotFound {} }
+        if catalog_eval(data, [], [], array)? is .Some(raw) {
+            let element = catalog.element_type(array.field.oid)
+            for item in move vector_items(array.field.oid, raw)? {
+                if item.is_some() { values.push(probe_value(field, scalar("", element, item))?) }
+            }
+        }
+    } else {
+        for i in 1..expr.args.len() {
+            let comparison = expr.args[i]
+            if !(comparison.op is .Compare("=")) || !(comparison.args[0].op is .Subject) { fail NotFound {} }
+            let cell = probe_value(field, comparison.args[1])?
+            if !(cell is .Null) { values.push(move cell) }
+        }
+    }
+    .{ slot, op: "=", values }
+}
+
+// Union only complete disjunctions. A NULL arm adds no matching key but
+// must not propagate folded_null to the other arms or the enclosing AND.
+priv fn probe_disjunction(data: CatalogData, table: catalog.Table, columns: [CatalogColumn],
+    node: std.json.Value, qualified: bool) -> BoundTerm fails { NotFound, Diagnostic } {
+    if (try node.get("BoolExpr")) is .Ok(group) {
+        if attribute(group, "boolop")? != "OR_EXPR" { fail NotFound {} }
+        let args = group.get("args")?
+        let term = BoundTerm { slot: 0, op: "=", values: [] }
+        for i in 0..args.len() {
+            let arm = probe_disjunction(data, table, columns, args.at(i)?, qualified)?
+            if arm.op != "=" || (i > 0 && term.slot != arm.slot) { fail NotFound {} }
+            term.slot = arm.slot
+            for value in move arm.values { term.values.push(move value) }
+        }
+        return term
+    }
+    let op = node.get("A_Expr")?
+    let col = op.get("lexpr")?.get("ColumnRef") ?? op.get("rexpr")?.get("ColumnRef")?
+    if qualified && col.get("fields")?.len() != 2 { fail NotFound {} }
+    probe_term(data, table, catalog_expr(data, columns, node)?)?
+}
+
+priv fn probe_between(data: CatalogData, table: catalog.Table, columns: [CatalogColumn], node: std.json.Value,
+    qualified: bool) -> (BoundTerm, BoundTerm) fails { NotFound, Diagnostic } {
+    let col = node.get("A_Expr")?.get("lexpr")?.get("ColumnRef")?
+    if qualified && col.get("fields")?.len() != 2 { fail NotFound {} }
+    let pair = catalog_expr(data, columns, node)?
+    if !(pair.op is .And) || pair.args.len() != 2 { fail NotFound {} }
+    (probe_term(data, table, pair.args[0])?, probe_term(data, table, pair.args[1])?)
+}

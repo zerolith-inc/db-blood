@@ -10,7 +10,7 @@ priv fn add_select_terms(scan: RowFilter, mut terms: Vec<BoundTerm>) {
                 terms.push(.{ slot, op: symbol, values: [cell.clone()] })
             }
         },
-        .Any(slot, _, values, _, false) => terms.push(.{ slot, op: "=", values: values.clone() }),
+        .Any(slot, _, values, _, false) => terms.push(.{ slot, op: "=", values: distinct_keys(values) }),
         _ => {},
     }
 }
@@ -95,42 +95,6 @@ priv fn select_path(mut e: transactions.Engine, tx: u64, table: catalog.Table, t
         if rank > best { selected = .Index(idx.name.clone()); best = rank }
     }
     selected
-}
-
-// point_rows handles single choices and one IN directly. With independent
-// IN lists, enumerate distinct tuples without materializing the product.
-priv fn select_points(mut e: transactions.Engine, tx: u64, table: catalog.Table, owner: str,
-    slots: [u64], terms: [BoundTerm]) -> Candidates
-    needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
-    if point_rows(mut e, tx, table, owner, slots, terms)? is .Some(rows) { return move rows }
-    let choices: Vec<Vec<keys.Value>> = []
-    let kinds: Vec<keys.Kind> = []
-    let values: Vec<keys.Value> = []
-    for slot in slots {
-        let i = equality_term(terms, slot) ?? fail catalog.Error.Corrupt
-        let seen: Set<keys.Value> = Set.new()
-        let items: Vec<keys.Value> = []
-        for cell in terms[i].values { if seen.insert(cell.clone()) { items.push(cell.clone()) } }
-        if items.is_empty() { return .{} }
-        kinds.push(table.columns[slot].kind)
-        values.push(items[0].clone())
-        choices.push(move items)
-    }
-    let cursors = Vec.filled(slots.len(), 0u64)
-    let result = Candidates {}
-    loop {
-        check_time(e.deadline())?
-        let point = point_candidate(mut e, tx, catalog.composite(owner, kinds, values)?)?
-        for entry in move point.entries { result.entries.push(move entry) }
-        let i = slots.len()
-        loop {
-            if i == 0 { return move result }
-            i -= 1
-            cursors[i] = (cursors[i] + 1) % choices[i].len()
-            values[i] = choices[i][cursors[i]].clone()
-            if cursors[i] != 0 { break }
-        }
-    }
 }
 
 // A secondary posting group ends after every locator for that value.
@@ -230,14 +194,14 @@ priv fn primary_input(table: catalog.Table, slots: [u64], terms: [BoundTerm], so
 }
 
 priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm],
-    path: Path, sort: SortKey, descending: bool, forced_heap: bool) -> SelectInput
+    path: Path, sort: SortKey, descending: bool, forced_heap: bool, stop: u64 = std.u64.MAX) -> SelectInput
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if forced_heap { return .{ spans: [catalog.heap_group(table.name)?] } }
     if path is .Heap {
         let slots = catalog.primary_columns(table)?
         if slots.is_empty() { return .{ spans: [catalog.heap_group(table.name)?] } }
-        if point_lookup_ready(slots, terms) {
-            return .{ points: select_points(mut e, tx, table, table.name, slots, terms)? }
+        if point_rows(mut e, tx, table, table.name, slots, terms)? is .Some(points) {
+            return .{ points: move points }
         }
         return primary_input(table, slots, terms, sort)?
     }
@@ -247,12 +211,31 @@ priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     let idx = catalog.read_index(table, key, bytes)?
     if idx.lower || !idx.predicate.is_empty() { fail Diagnostic { code: "0A000" } }
     let slots = unique_slots(idx)
-    if point_lookup_ready(slots, terms) {
-        return .{ points: select_points(mut e, tx, table, name, slots, terms)? }
+    if point_rows(mut e, tx, table, name, slots, terms)? is .Some(points) {
+        return .{ points: move points }
     }
     let kind = table.columns[idx.column].kind
     let ordered = sort is .Column(slot) && slot == idx.column
     if equality_term(terms, idx.column) is .Some(i) {
+        // Probe a short posting list just once. On saturation prefer a path
+        // that can stop in SQL order, still rechecking the complete filter.
+        if !idx.unique && !ordered && stop <= 64 && sort is .Column(slot) && terms[i].values.len() == 1 {
+            let group = catalog.index_group(table.name, name, kind, terms[i].values[0])?
+            let cap = std.num.max(32u64, stop * 4)
+            let entries = e.scan_bounded(tx, group.lower, group.upper, cap, false)?
+            if entries.len() < cap { return .{ points: .{ kind: .Posting, entries: move entries } } }
+            let primary = catalog.primary_columns(table)?
+            if !primary.is_empty() {
+                let input = primary_input(table, primary, terms, sort)?
+                if input.ordered { return move input }
+            }
+            let cache = SchemaCache {}
+            let ordered_path = read_path(mut e, tx, table, table.columns[slot].name, false, mut cache)?
+            if ordered_path is .Index(_) {
+                return select_input(mut e, tx, table, terms, ordered_path, sort, descending, false)?
+            }
+            return .{ kind: .Posting, spans: [move group] }
+        }
         let spans: Vec<keys.Group> = []
         let seen: Set<Vec<u8>> = Set.new()
         for cell in terms[i].values {
@@ -295,10 +278,12 @@ priv fn read_select(mut e: transactions.Engine, tx: u64, table: catalog.Table, s
         let (rows, size) = view_rows(mut e, tx, table, scan, access, if sort is .Constant { stop } else { std.u64.MAX }, count)?
         return (move rows, size, false)
     }
-    let input = select_input(mut e, tx, table, terms, path, sort, descending, forced_heap)?
+    let input = select_input(mut e, tx, table, terms, path, sort, descending, forced_heap, stop)?
     let limit = if input.ordered || sort is .Constant { stop } else { std.u64.MAX }
     let out: Vec<Record> = []
     if input.spans.is_empty() {
+        // Even a product made entirely of misses consumed execution time.
+        check_time(e.deadline())?
         let size = decode_candidates(mut e, tx, table, scan, access, "select", move input.points, limit, count, mask, mut out)?
         return (move out, size, false)
     }

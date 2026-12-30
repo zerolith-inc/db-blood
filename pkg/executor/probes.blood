@@ -14,38 +14,45 @@ priv fn point_candidate(mut e: transactions.Engine, tx: u64, key: Vec<u8>)
     .{ entries: [.{ key: heap, value: .Some(bytes) }] }
 }
 
+// A single IN list is linear in the query text. For independent lists,
+// point_lookup_ready caps the product before the first tuple is visited.
 priv fn point_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, owner: str,
-    slots: [u64], terms: [BoundTerm]) -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
-    if slots.is_empty() { return .None }
+    slots: [u64], terms: [BoundTerm]) -> Option<Candidates>
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    if !point_lookup_ready(slots, terms) { return .None }
     let kinds: Vec<keys.Kind> = []
     let values: Vec<keys.Value> = []
-    let choices: Vec<keys.Value> = []
-    let variable = 0u64
+    let choices: Vec<u64> = []
+    let multiple = false
     for slot in slots {
-        let term = for term in terms {
-            if term.slot == slot && term.op == "=" { break term.clone() }
-        } else { return .None }
-        if term.values.is_empty() { return .Some(.{}) }
-        if term.values.len() > 1 {
-            if !choices.is_empty() { return .None }
-            variable = values.len()
-            choices = term.values.clone()
-        }
-        values.push(term.values[0].clone())
+        let i = equality_term(terms, slot) ?? fail catalog.Error.Corrupt
+        if terms[i].values.is_empty() { return .Some(.{}) }
+        if terms[i].values.len() > 1 { multiple = true }
+        choices.push(i)
+        values.push(terms[i].values[0].clone())
         kinds.push(table.columns[slot].kind)
     }
-    if choices.is_empty() { return .Some(point_candidate(mut e, tx, catalog.composite(owner, kinds, values)?)?) }
+    if !multiple { return .Some(point_candidate(mut e, tx, catalog.composite(owner, kinds, values)?)?) }
     let result = Candidates {}
+    let cursors = Vec.filled(slots.len(), 0u64)
     let seen: Set<Vec<u8>> = Set.new()
-    for choice in move choices {
-        values[variable] = move choice
+    loop {
         let key = catalog.composite(owner, kinds, values)?
-        if !seen.insert(key.clone()) { continue }
-        let .Some(heap) = e.get(tx, key)? else { continue }
-        let .Some(bytes) = e.get(tx, heap)? else { fail catalog.Error.Corrupt }
-        result.entries.push(.{ key: heap, value: .Some(bytes) })
+        if seen.insert(key.clone()) && e.get(tx, key)? is .Some(heap) {
+            let .Some(bytes) = e.get(tx, heap)? else { fail catalog.Error.Corrupt }
+            result.entries.push(.{ key: heap, value: .Some(bytes) })
+        }
+        let i = slots.len()
+        while i > 0 {
+            i -= 1
+            let items = terms[choices[i]].values
+            cursors[i] = (cursors[i] + 1) % items.len()
+            values[i] = items[cursors[i]].clone()
+            if cursors[i] != 0 { break }
+        }
+        if i == 0 && cursors[0] == 0 { break }
     }
-    // Preserve heap order for duplicate IN terms and for DML lock order.
+    // Keep the heap order used by DML locks, independent of IN list order.
     if result.entries.len() > 1 { result.entries.sort_by { a,b => a.key.cmp(b.key) } }
     .Some(move result)
 }
@@ -123,22 +130,6 @@ priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
     result
 }
 
-priv fn has_point_terms(slots: [u64], terms: [BoundTerm]) -> bool {
-    if slots.is_empty() { return false }
-    let multi = false
-    for slot in slots {
-        let term = for term in terms {
-            if term.slot == slot && term.op == "=" { break term.clone() }
-        } else { return false }
-        if term.values.is_empty() { return true }
-        if term.values.len() > 1 {
-            if multi { return false }
-            multi = true
-        }
-    }
-    true
-}
-
 priv fn has_primary_prefix(primary: [u64], terms: [BoundTerm]) -> bool {
     let leading = 0u64
     for slot in primary {
@@ -173,7 +164,7 @@ priv fn selected_index(mut e: transactions.Engine, tx: u64, table: catalog.Table
     -> Option<str> fails { catalog.Error, transactions.Error, branches.Error } {
     if (for term in terms { if term.folded_null { break true } } else { false }) { return .None }
     let primary = catalog.primary_columns(table)?
-    if has_point_terms(primary, terms) { return .None }
+    if point_lookup_ready(primary, terms) { return .None }
     if primary.len() == 1 && (for term in terms { if term.slot == primary[0] { break true } } else { false }) { return .None }
     if primary.len() > 1 && has_primary_prefix(primary, terms) { return .None }
     if selected_secondary_index(mut e, tx, table, terms, mut cache)? is .Some((idx, _)) { return .Some(idx.name) }
@@ -211,6 +202,9 @@ priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
 // representation. A cast on the column can change equality or ordering.
 priv fn probe_value(field: catalog.Field, arg: Scalar) -> keys.Value fails { NotFound, Diagnostic } {
     if arg.op is .Convert && catalog_integer(arg.field.oid) && catalog_integer(arg.args[0].field.oid) {
+        // Never bypass a narrowing cast: its overflow belongs to the
+        // residual even when the unconverted value has no matching key.
+        if catalog_common(arg.field.oid, arg.args[0].field.oid) != .Some(arg.field.oid) { fail NotFound {} }
         return probe_value(field, arg.args[0])?
     }
     if !(arg.op is .Literal || arg.op is .Parameter(_)) { fail NotFound {} }
@@ -228,51 +222,29 @@ priv fn probe_value(field: catalog.Field, arg: Scalar) -> keys.Value fails { Not
     key_cell(field, .Text(raw.clone()))?
 }
 
-priv fn probe_term(table: catalog.Table, expr: Scalar) -> BoundTerm fails { NotFound, Diagnostic } {
-    if expr.op is .Compare(op) {
-        if op != "=" && op != "<" && op != ">" && op != "<=" && op != ">=" { fail NotFound {} }
-        let .Input(slot) = expr.args[0].op else { fail NotFound {} }
-        let cell = probe_value(table.columns[slot], expr.args[1])?
-        let folded_null = cell is .Null
-        return .{ slot, op: op.clone(), values: if folded_null { [] } else { [cell] }, folded_null }
-    }
-    let .In(false, _) = expr.op else { fail NotFound {} }
-    let .Input(slot) = expr.args[0].op else { fail NotFound {} }
-    let values: Vec<keys.Value> = []
-    for i in 1..expr.args.len() {
-        let comparison = expr.args[i]
-        if !(comparison.op is .Compare(_)) || !(comparison.args[0].op is .Subject) { fail NotFound {} }
-        let cell = probe_value(table.columns[slot], comparison.args[1])?
-        if !(cell is .Null) { values.push(move cell) }
-    }
-    .{ slot, op: "=", values }
-}
-
-// Only descend through AND. The complete predicate is still resolved and
-// checked by catalog_project, even when a probe produces no candidates.
+// An AND may contribute a subset of its terms, but an OR must contribute
+// every arm. The complete WHERE clause remains the catalog residual.
 priv fn probe_terms(data: CatalogData, table: catalog.Table, columns: [CatalogColumn], node: std.json.Value,
     qualified: bool, mut terms: Vec<BoundTerm>) fails { NotFound } {
-    if (try node.get("BoolExpr")) is .Ok(group) {
-        if attribute(group, "boolop")? != "AND_EXPR" { return }
+    if (try node.get("BoolExpr")) is .Ok(group) && attribute(group, "boolop")? == "AND_EXPR" {
         let args = group.get("args")?
         for i in 0..args.len() { probe_terms(data, table, columns, args.at(i)?, qualified, mut terms)? }
         return
     }
-    if !qualified && (try node.get("SubLink")) is .Ok(link) {
-        let probe: Option<BoundTerm> = try semijoin_term(data, table, columns, link)
-        if probe is .Some(term) { terms.push(move term) }
+    if (try node.get("A_Expr")) is .Ok(op) && attribute(op, "kind")? == "AEXPR_BETWEEN" {
+        let pair: Option<(BoundTerm, BoundTerm)> = try probe_between(data, table, columns, node, qualified)
+        if pair is .Some((lower, upper)) {
+            terms.push(move lower)
+            terms.push(move upper)
+        }
         return
     }
-    let .Ok(op) = try node.get("A_Expr") else { return }
-    let .Ok(col) = try op.get("lexpr")?.get("ColumnRef") else { return }
-    if qualified && col.get("fields")?.len() != 2 { return }
-    let rhs = op.get("rexpr")?
-    if (try rhs.get("A_Const")) is .Err(_) && (try rhs.get("List")) is .Err(_) &&
-        (try rhs.get("ParamRef")) is .Err(_) { return }
-    let bound: Option<Scalar> = try catalog_expr(data, columns, node)
-    if bound is .Some(expr) {
-        let candidate: Option<BoundTerm> = try probe_term(table, expr)
-        if candidate is .Some(term) { terms.push(move term) }
+    let candidate: Option<BoundTerm> = if !qualified && (try node.get("SubLink")) is .Ok(link) {
+        try semijoin_term(data, table, columns, link)
+    } else { try probe_disjunction(data, table, columns, node, qualified) }
+    if candidate is .Some(term) {
+        if term.values.len() > 1 { term.values = distinct_keys(term.values) }
+        terms.push(move term)
     }
 }
 

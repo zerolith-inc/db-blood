@@ -59,6 +59,21 @@ priv fn missing_operator(a: u64, b: u64, name: str, position: i32) -> Diagnostic
         hint: "No operator matches the given name and argument types. You might need to add explicit type casts." }
 }
 
+priv fn between_kind(kind: str) -> bool {
+    kind == "AEXPR_BETWEEN" || kind == "AEXPR_NOT_BETWEEN" ||
+        kind == "AEXPR_BETWEEN_SYM" || kind == "AEXPR_NOT_BETWEEN_SYM"
+}
+
+priv fn has_between_or_disjunction(node: std.json.Value) -> bool fails { NotFound } {
+    if (try node.get("A_Expr")) is .Ok(op) { return between_kind(attribute(op, "kind")?) }
+    if (try node.get("BoolExpr")) is .Ok(group) {
+        if attribute(group,"boolop")? == "OR_EXPR" { return true }
+        let args = group.get("args")?
+        for i in 0..args.len() { if has_between_or_disjunction(args.at(i)?)? { return true } }
+    }
+    false
+}
+
 // Bind each expression before scanning. Only scalar evaluation receives a row.
 priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
@@ -329,7 +344,33 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if kind == "AEXPR_IN" && (name == "=" || name == "<>") {
         return catalog_in(data, columns, move lhs, op, name == "<>")?
     }
+    if between_kind(kind) {
+        let bounds = op.get("rexpr")?.get("List")?.get("items")?
+        let negated = kind == "AEXPR_NOT_BETWEEN" || kind == "AEXPR_NOT_BETWEEN_SYM"
+        let symmetric = kind == "AEXPR_BETWEEN_SYM" || kind == "AEXPR_NOT_BETWEEN_SYM"
+        // PostgreSQL expands BETWEEN into independent comparisons. Each
+        // bound has its own coercion and the Boolean nodes retain UNKNOWN.
+        result.op = if negated { .And } else { .Or }
+        for i in 0..2 {
+            let pair = scalar("?column?", 16)
+            pair.op = if negated { .Or } else { .And }
+            for j in 0..2 {
+                let symbol = if j == 0 { if negated { "<" } else { ">=" } }
+                    else { if negated { ">" } else { "<=" } }
+                let rhs = catalog_expr(data, columns, bounds.at((i + j) % 2)?)?
+                pair.args.push(catalog_binary(data, op, "AEXPR_OP", symbol, lhs.clone(), move rhs)?)
+            }
+            if !symmetric { return pair }
+            result.args.push(move pair)
+        }
+        return result
+    }
     let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
+    catalog_binary(data, op, kind, name, move lhs, move rhs)?
+}
+
+priv fn catalog_binary(data: CatalogData, op: std.json.Value, kind: str, name: str, move lhs: Scalar, move rhs: Scalar)
+    -> Scalar fails { NotFound, Diagnostic } {
     let comparison = name == "=" || name == "<>" || name == "<" || name == ">" || name == "<=" || name == ">="
     if kind == "AEXPR_OP" && name == "+" && lhs.field.oid == 1083 && rhs.field.oid == 1083 {
         fail Diagnostic { code: "42725", position: parser.value_location(op),
@@ -390,14 +431,14 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let a = lhs.field.oid
         let b = rhs.field.oid
         if (name == "&" || name == "|") && ((a == 829 && (b == 705 || b == 829)) || (a == 705 && b == 829)) {
-            return .{ field: .{ name: "?column?", oid: 829 }, op: .Bitwise(name),
+            return .{ field: .{ name: "?column?", oid: 829 }, op: .Bitwise(name.clone()),
                 args: [catalog_coerce(move lhs, 829)?, catalog_coerce(move rhs, 829)?] }
         }
         let oid = if shift { a } else { catalog_common(a, b) ?? 0 }
         if !catalog_integer(oid) || (shift && b != 21 && b != 23 && b != 705) {
             fail missing_operator(a, b, name, parser.value_location(op))
         }
-        return .{ field: .{ name: "?column?", oid }, op: .Bitwise(name),
+        return .{ field: .{ name: "?column?", oid }, op: .Bitwise(name.clone()),
             args: [catalog_coerce(move lhs, oid)?, catalog_coerce(move rhs, if shift { 23 } else { oid })?] }
     }
     if kind == "AEXPR_OP" && name == "||" {
@@ -412,6 +453,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if kind == "AEXPR_OP_ANY" {
         let element = match rhs.field.oid { 1002 => 18u64, 1028 => 26u64, _ => fail NotFound {} }
         let (input, _) = catalog_operator(lhs.field.oid, element, name, parser.value_location(op))?
+        let result = scalar("?column?", 16)
         result.op = .Unavailable
         result.args.push(catalog_coerce(move lhs, input)?)
         result.args.push(move rhs)
