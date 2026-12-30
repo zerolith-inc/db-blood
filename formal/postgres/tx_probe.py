@@ -5,13 +5,13 @@ import select
 import shutil
 import subprocess
 import tempfile
-import time
 from contextlib import ExitStack, contextmanager
 from itertools import product
 from pathlib import Path
 
 from psycopg import pq
 
+from harness.process import wait_until
 from harness.sql import observe, response
 
 HERE = Path(__file__).resolve().parent
@@ -143,17 +143,17 @@ def sessions(dsn):
 
 def wait_edge(clients):
     a, b = (clients[name].backend_pid for name in "AB")
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if select.select([clients["B"].socket], [], [], 0)[0]:
-            clients["B"].consume_input()
-            if not clients["B"].is_busy():
-                raise AssertionError(("B finished before release", response(clients["B"].get_result())))
-        sql = f"SELECT {a} = ANY(pg_blocking_pids({b}))"
-        if command(clients["C"], sql)["rows"] == [["t"]]:
-            return
-        time.sleep(0.005)
-    raise AssertionError("No B -> A wait edge")
+    waiter = clients["B"]
+    sql = f"SELECT {a} = ANY(pg_blocking_pids({b}))"
+
+    def blocked():
+        if select.select([waiter.socket], [], [], 0)[0]:
+            waiter.consume_input()
+            if not waiter.is_busy():
+                raise AssertionError(("B finished before release", response(waiter.get_result())))
+        return command(clients["C"], sql)["rows"] == [["t"]]
+
+    wait_until(blocked, interval=0.005, failure="No B -> A wait edge")
 
 
 def execute(clients, level, plan, events):
@@ -201,15 +201,14 @@ def matches(events, expected):
 def controls(level, plan, events, model, oracle):
     if level != "read committed" or not {"lock", "wait", "rewind", "commit"} <= set(plan):
         return 0
-    rejected = 0
-    for step, value in (("read", 13), ("lock", 10), ("observer", 13), ("wait", "A->B")):
+    mutations = (("read", 13), ("lock", 10), ("observer", 13), ("wait", "A->B"))
+    for step, value in mutations:
         changed = events.copy()
         i = plan.index(step)
         changed[i] = {"wait": value} if step == "wait" else {"results": [{"rows": [[str(value)]]}]}
         if matches(changed, model) or matches(changed, oracle):
             raise AssertionError(("accepted invalid trace", step, value))
-        rejected += 1
-    return rejected
+    return len(mutations)
 
 
 def check(reference_dsn, candidate_dsn, cases):

@@ -218,6 +218,7 @@ priv struct SchemaCache {
     // As with the syntax cache, retain at most one small simple statement.
     simple: Option<(std.json.Value, Vec<Field>, Vec<keys.Value>)> = .None,
     tables: Map<str,(Vec<u8>,catalog.Table)> = Map.new(),
+    stamps: Map<str,(u64,u64,u64)> = Map.new(),
     definitions: Vec<types.Change> = [], indexes: Vec<catalog.Index> = [],
     inheritance: Option<(u64, u64, Option<Vec<u8>>)> = .None,
     owner: str = "",
@@ -237,6 +238,21 @@ priv fn decode_table_schema(name: str, bytes: Vec<u8>) -> catalog.Table fails { 
     schema
 }
 
+priv fn insert_cached_schema(name: str, move bytes: Vec<u8>, mut cache: SchemaCache)
+    -> catalog.Table fails { catalog.Error } {
+    let schema = decode_table_schema(name, bytes)?
+    cache.decodes += 1
+    if cache.tables.len() >= 8 {
+        cache.tables.clear()
+        cache.stamps.clear()
+    } else {
+        let _ = cache.stamps.remove(name)
+    }
+    cache.tables.insert(name.clone(), (move bytes, schema.clone()))
+    cache.owner = ""
+    schema
+}
+
 priv fn cached_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32,
     mut cache: SchemaCache) -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let (schema, _) = portal_schema(mut e, tx, name, key, position, false, .None, mut cache)?
@@ -253,12 +269,8 @@ priv fn portal_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u
     if cache.tables.get_view(name) is .Some(entry) && entry.0 == bytes {
         return (entry.1.clone(), if keep_raw { move bytes } else { [] })
     }
-    let schema = decode_table_schema(name, bytes)?
-    cache.decodes += 1
-    if cache.tables.len() >= 8 { cache.tables.clear() }
     let kept = if keep_raw { bytes.clone() } else { [] }
-    cache.tables.insert(name.clone(), (move bytes, schema.clone()))
-    cache.owner = ""
+    let schema = insert_cached_schema(name, move bytes, mut cache)?
     (schema, kept)
 }
 
@@ -810,23 +822,20 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     // ADD COLUMN can change the width of a bound row type.
     // Writes still maintain the indexes visible at execution.
     if binding is .Insert(width) && width != schema.columns.len() { fail Diagnostic { code: "42804" } }
-    let direct_index = direct_index_enabled(s)
-    let allow_index = direct_index || bitmap_scan_enabled(s)
-    if !fetch.bound_scan { fetch.bitmap_only = !direct_index && allow_index }
-    let plan: Plan = match binding {
-        .Scan { path: selected, .. } => .{ path: selected.clone(), forced: path.is_some() || (!fetch.bound_scan && !allow_index), writes: [] },
-        .NoRows => {
-            if stmt is .Select { .. } {
-                return select_rows(mut e, tx, schema, access, stmt, .{ writes: [] }, binding, at, origins, mut params, mut fetch)?
-            }
-            let command = if stmt is .Update { .. } { "UPDATE" } else { "DELETE" }
-            let .Some(projection) = fetch.bound_returning else { return .Command("$command 0") }
-            if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
-            fetch.command = command
-            return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
-        },
-        _ => plan_statement(mut e, tx, schema, stmt, path, binding, mut params.decoded, allow_index)?,
+    if binding is .NoRows {
+        let direct_index = direct_index_enabled(s)
+        let allow_index = direct_index || bitmap_scan_enabled(s)
+        if !fetch.bound_scan { fetch.bitmap_only = !direct_index && allow_index }
+        if stmt is .Select { .. } {
+            return select_rows(mut e, tx, schema, access, stmt, .{ writes: [] }, binding, at, origins, mut params, mut fetch)?
+        }
+        let command = if stmt is .Update { .. } { "UPDATE" } else { "DELETE" }
+        let .Some(projection) = fetch.bound_returning else { return .Command("$command 0") }
+        if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
+        fetch.command = command
+        return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
     }
+    let plan = configure_statement_plan(mut e, s, tx, schema, stmt, path, binding, mut params, mut fetch)?
     match stmt {
         .AddReference { rule, .. } => {
             let oid = allocate_oids(mut e, tx, now, 1)?

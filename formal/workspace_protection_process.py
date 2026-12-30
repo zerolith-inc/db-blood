@@ -15,12 +15,7 @@ local, cli, check = (workspace[k] for k in ("local", "cli", "check"))
 
 
 def scenario(exe, root):
-    local["configure"](root)
-    port = local["free_port"]()
-    data, state = root / "db", root / "state"
-    for directory in data, state:
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    data, port = workspace["directories"](root)
     store = root / "databases"
     store.mkdir(mode=0o700)
     os.environ["ZEROLITH_DATABASES_DIR"] = str(store)

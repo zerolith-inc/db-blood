@@ -16,12 +16,14 @@ import sys
 import tempfile
 from contextlib import ExitStack
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 
 import psycopg
 
 from harness import local
 from harness.reference import clear_pg_env
+from harness.sql import check, expect_raises
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = [
@@ -43,10 +45,8 @@ CATALOGS = {"datname", "TABLE_CAT", "TABLE_CATALOG", "PKTABLE_CAT", "FKTABLE_CAT
 # PostgreSQL pins lower OIDs. initdb and user DDL generate the others.
 GENERATED = 12000
 
-
-def connect(port, database):
-    return psycopg.connect(host=local.HOST, port=port, user="postgres", dbname=database,
-                           sslmode="disable", autocommit=True, connect_timeout=5)
+connect = partial(psycopg.connect, host=local.HOST, user="postgres", sslmode="disable",
+                  autocommit=True, connect_timeout=5)
 
 
 def observe(port, database):
@@ -157,30 +157,29 @@ def records(seen, stage, *fields):
 
 def check_reference(seen):
     """Reject an empty or drifted reference before it judges the target."""
-    def require(name, expected, actual):
-        if expected != actual:
-            raise AssertionError(("reference drift", name, expected, actual))
-
-    require("errors", {}, {name: stage["error"] for name, stage in seen["stages"].items() if "error" in stage})
-    require("stages", STAGES, [*seen["stages"]])
-    require("driver", "42.7.8", seen["driver"])
-    require("edits", EDITS, [result for _, result in seen["edits"]])
-    require("version", [["PostgreSQL 18.7"]], normalize(seen)["version"]["rows"])
-    require("schemas", [["information_schema"], ["pg_catalog"], ["pg_toast"], ["public"]],
-            records(seen, "namespaces", "nspname"))
-    require("tables", [["child"], ["parent"]], sorted(records(seen, "relations", "relname")))
-    require("columns", [["id", "t", None], ["pid", "t", None], ["note", "f", "'draft'::text"]],
-            [row for row in records(seen, "attributes", "attname", "attnotnull", "def_value")
-             if row[0] in ("id", "pid", "note")])
-    require("indexes", [["child_pkey", "id", "f"], ["child_pid_idx", "pid", "t"]],
-            records(seen, "getIndexInfo child", "INDEX_NAME", "COLUMN_NAME", "NON_UNIQUE"))
+    check("errors", {}, {name: stage["error"] for name, stage in seen["stages"].items() if "error" in stage})
+    check("stages", STAGES, [*seen["stages"]])
+    check("driver", "42.7.8", seen["driver"])
+    check("edits", EDITS, [result for _, result in seen["edits"]])
+    check("version", [["PostgreSQL 18.7"]], normalize(seen)["version"]["rows"])
+    check("schemas", [["information_schema"], ["pg_catalog"], ["pg_toast"], ["public"]],
+          records(seen, "namespaces", "nspname"))
+    check("tables", [["child"], ["parent"]], sorted(records(seen, "relations", "relname")))
+    check("columns", [["id", "t", None], ["pid", "t", None], ["note", "f", "'draft'::text"]],
+          [row for row in records(seen, "attributes", "attname", "attnotnull", "def_value")
+           if row[0] in ("id", "pid", "note")])
+    check("indexes", [["child_pkey", "id", "f"], ["child_pid_idx", "pid", "t"]],
+          records(seen, "getIndexInfo child", "INDEX_NAME", "COLUMN_NAME", "NON_UNIQUE"))
     for stage in ("getImportedKeys", "getExportedKeys"):
-        require(stage, [["parent", "id", "child", "pid", "child_pid_fkey"]],
-                records(seen, stage, "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_NAME", "FKCOLUMN_NAME", "FK_NAME"))
-    require("inserted default", [["10", "1", "draft"]], seen["stages"]["inserted default"]["rows"])
-    require("inserted text", [["11", "2", "猫"]], seen["stages"]["inserted text"]["rows"])
-    require("parent rows", [["1", "first"], ["2", "second"]], seen["stages"]["parent rows"]["rows"])
-    require("child rows", [["10", "1", "edited"], ["11", "2", None]], seen["stages"]["child rows"]["rows"])
+        check(stage, [["parent", "id", "child", "pid", "child_pid_fkey"]],
+              records(seen, stage, "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_NAME", "FKCOLUMN_NAME", "FK_NAME"))
+    for stage, rows in [
+        ("inserted default", [["10", "1", "draft"]]),
+        ("inserted text", [["11", "2", "猫"]]),
+        ("parent rows", [["1", "first"], ["2", "second"]]),
+        ("child rows", [["10", "1", "edited"], ["11", "2", None]]),
+    ]:
+        check(stage, rows, seen["stages"][stage]["rows"])
 
 
 def controls(reference):
@@ -242,7 +241,7 @@ def controls(reference):
 
 
 def exercise(port, database, schema=SCHEMA):
-    with connect(port, database) as conn:
+    with connect(port=port, dbname=database) as conn:
         for sql in schema:
             conn.execute(sql)
     return observe(port, database)
@@ -258,13 +257,9 @@ def compare(name, reference_port, target_port, database="main"):
     print(f"dbeaver: PostgreSQL 18.7 passed, {rejected} mutations rejected", flush=True)
     target = exercise(target_port, database)
     if database != "main":
-        with connect(target_port, "main") as parent:
+        with connect(port=target_port, dbname="main") as parent:
             for table in ("parent", "child"):
-                try:
-                    parent.execute(f"SELECT * FROM {table}")
-                except psycopg.errors.UndefinedTable:
-                    continue
-                raise AssertionError((name, "branch table leaked to main", table))
+                expect_raises(psycopg.errors.UndefinedTable, parent.execute, f"SELECT * FROM {table}")
     if found := differences(reference, target):
         raise AssertionError((name, "differs from PostgreSQL 18.7", found))
     print(f"dbeaver: {len(STAGES)} results and {len(EDITS)} row edits matched on {database}", flush=True)
@@ -280,7 +275,7 @@ def altered(old, new):
 
 def calibrate(reference_port, peer_port):
     """Accept a second PostgreSQL with other generated OIDs and reject real schema changes there."""
-    with connect(peer_port, "main") as conn:
+    with connect(port=peer_port, dbname="main") as conn:
         conn.execute("CREATE TABLE shifted(id integer PRIMARY KEY, body text)")
         conn.execute("DROP TABLE shifted")
     reference = compare("dbeaver", reference_port, peer_port)
@@ -293,7 +288,7 @@ def calibrate(reference_port, peer_port):
          {"getImportedKeys", "getExportedKeys", "edits", "child rows"}),
     ]
     for name, schema, expected in variants:
-        with connect(peer_port, "main") as conn:
+        with connect(port=peer_port, dbname="main") as conn:
             conn.execute("DROP TABLE child, parent")
         found = differences(reference, exercise(peer_port, "main", schema))
         if not expected <= found.keys():

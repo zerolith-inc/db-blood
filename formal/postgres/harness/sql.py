@@ -3,6 +3,7 @@ import os
 import select
 import subprocess
 import time
+import unittest
 
 import psycopg
 from psycopg import pq
@@ -119,3 +120,108 @@ def completion(conn, expected, state):
         results.append(response(result))
     if results != expected or conn.info.transaction_status.name != state:
         raise AssertionError(("completion", expected, state, results, conn.info.transaction_status.name))
+
+
+TABLE_LOCK_MATRIX = {
+    "ACCESS SHARE":           ".......X",
+    "ROW SHARE":              "......XX",
+    "ROW EXCLUSIVE":          "....XXXX",
+    "SHARE UPDATE EXCLUSIVE": "...XXXXX",
+    "SHARE":                  "..XX.XXX",
+    "SHARE ROW EXCLUSIVE":    "..XXXXXX",
+    "EXCLUSIVE":              ".XXXXXXX",
+    "ACCESS EXCLUSIVE":       "XXXXXXXX",
+}
+ROW_LOCK_MATRIX = {
+    "KEY SHARE":     "...X",
+    "SHARE":         "..XX",
+    "NO KEY UPDATE": ".XXX",
+    "UPDATE":        "XXXX",
+}
+
+
+def sql_outcome(conn, sql):
+    try:
+        cur = conn.execute(sql)
+        return cur.fetchall() if cur.description else cur.statusmessage
+    except psycopg.Error as exc:
+        if not exc.sqlstate:
+            raise
+        return exc.sqlstate
+
+
+def wait_for_blocker(observer, waiter, blocker, future, *, snapshot=False, timeout=5.0):
+    fn = "pg_safe_snapshot_blocking_pids" if snapshot else "pg_blocking_pids"
+    stmt = f"SELECT {fn}(%s::int)"
+    pid, expected = waiter.info.backend_pid, blocker.info.backend_pid
+    deadline = time.monotonic() + timeout
+    blockers = ()
+    while time.monotonic() < deadline:
+        if future.done():
+            raise AssertionError(f"{pid} finished before release by {expected}: {future.result()}")
+        blockers = observer.execute(stmt, (pid,)).fetchone()[0]
+        if expected in blockers:
+            return future
+        time.sleep(0.005)
+    raise AssertionError(f"Expected {pid} to wait on {expected}, last blockers {blockers}")
+
+
+def expect_raises(exc_type, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_type as exc:
+        return exc
+    raise AssertionError(("unexpected success", getattr(fn, "__name__", fn), args))
+
+
+def check_mutations(verify, transcript, changes):
+    """Require each altered stage to fail on the exact expected and observed values."""
+    count = 0
+    for stage, changed in changes:
+        exc = expect_raises(AssertionError, verify, transcript | {stage: changed})
+        if exc.args != ((stage, transcript[stage], changed),):
+            raise exc
+        count += 1
+    return count
+
+
+def expect_sqlstate(conn, sql, code):
+    exc = expect_raises(psycopg.Error, conn.execute, sql)
+    if exc.sqlstate != code:
+        raise AssertionError((sql, exc.sqlstate, code))
+    return exc
+
+
+class Schedule(unittest.TestCase):
+    """Isolated per-test PostgreSQL schema and accounts fixture for lock/isolation schedules."""
+
+    def connect(self):
+        return psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True, prepare_threshold=None)
+
+    def client(self):
+        conn = self.connect()
+        self.addCleanup(conn.close)
+        return conn
+
+    def accounts(self, owner, clients, name, *, timeout=False):
+        schema = psycopg.sql.Identifier(name)
+        owner.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
+
+        def configure(conn):
+            conn.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
+            if timeout:
+                conn.execute("SET statement_timeout='10s'")
+            return conn
+
+        for conn in clients:
+            configure(conn)
+        owner.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
+        owner.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
+        self.session = lambda: configure(self.client())
+
+    def expect(self, conn, sql, expected):
+        self.assertEqual(sql_outcome(conn, sql), expected)
+
+    def begin(self, *clients):
+        for conn in clients:
+            conn.execute("BEGIN")

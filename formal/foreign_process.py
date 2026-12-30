@@ -1,7 +1,5 @@
 """Compare single-column ORM references and row-lock schedules on clean main endpoints."""
-import os
 import select
-import socket
 import sys
 import time
 from pathlib import Path
@@ -10,7 +8,7 @@ import psycopg
 
 from harness import local, wire
 from harness.orm import CHILD, PARENT, constraint, create, emitted, metadata, tx, violation
-from harness.sql import check, local_dsn, query, response
+from harness.sql import check, expect_raises, local_dsn, query, response
 
 INSERT = "INSERT INTO books VALUES (10,1)"
 DELETE = "DELETE FROM authors WHERE id=1"
@@ -47,15 +45,27 @@ def trials(conn, client):
 
 
 def sync_failure(conn):
-    with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
-        sock.settimeout(5)
-        sock.sendall(wire.parse("", INSERT) + wire.bind("", "") +
-                     wire.execute("") + wire.message(b"S"))
+    with wire.WireSession.borrowed(conn.pgconn) as session:
         error = sorted([b"C23503", b"spublic", b"tbooks", b"n" + constraint("django").encode()])
-        for expected in (wire.PARSED, wire.BOUND, wire.complete("INSERT 0 1"),
-                         (b"E", error), (b"Z", b"I")):
-            check("deferred Sync", expected, wire.receive(reader))
+        session.sync(wire.parse("", INSERT) + wire.bind("", "") + wire.execute(""),
+                     wire.PARSED, wire.BOUND, wire.complete("INSERT 0 1"), (b"E", error))
     check("after Sync", [], conn.execute("SELECT * FROM books").fetchall())
+
+
+def blocked(conn, peer, sql, reference, end):
+    peer.pgconn.send_query(sql.encode())
+    if reference:
+        local.reference_wait(conn, time.monotonic() + 4)
+    if select.select([peer.pgconn.socket], [], [], 0.08)[0]:
+        raise AssertionError(("missing wait", sql))
+    query(conn, end, [dict(tag=end)])
+
+
+def peer_result(peer, sql, expected):
+    if not select.select([peer.pgconn.socket], [], [], 5)[0]:
+        raise AssertionError(("still blocked", sql))
+    check(sql, expected, response(peer.pgconn.get_result()))
+    check(sql, None, peer.pgconn.get_result())
 
 
 def race(conn, deferred, child_first, commit, reference):
@@ -70,18 +80,9 @@ def race(conn, deferred, child_first, commit, reference):
             tx(peer, INSERT, "INSERT 0 1")
         sql = "COMMIT" if deferred else DELETE if child_first else INSERT
         tag = "COMMIT" if deferred else "DELETE 1" if child_first else "INSERT 0 1"
-        expected = [violation("django" if deferred else "sqlalchemy") if commit else dict(tag=tag)]
-        peer.pgconn.send_query(sql.encode())
-        if reference:
-            local.reference_wait(conn, time.monotonic() + 4)
-        if select.select([peer.pgconn.socket], [], [], 0.08)[0]:
-            raise AssertionError(("missing wait", sql))
-        end = "COMMIT" if commit else "ROLLBACK"
-        query(conn, end, [dict(tag=end)])
-        if not select.select([peer.pgconn.socket], [], [], 5)[0]:
-            raise AssertionError(("still blocked", sql))
-        check(sql, expected, [response(peer.pgconn.get_result())])
-        check(sql, None, peer.pgconn.get_result())
+        expected = violation("django" if deferred else "sqlalchemy") if commit else dict(tag=tag)
+        blocked(conn, peer, sql, reference, "COMMIT" if commit else "ROLLBACK")
+        peer_result(peer, sql, expected)
         check(sql, "IDLE", peer.info.transaction_status.name)
     remains = commit == child_first
     check("parent after wait", [(1,)] if remains else [], conn.execute("SELECT id FROM authors").fetchall())
@@ -98,30 +99,18 @@ def precedence(conn, reference):
     query(conn, "INSERT INTO authors VALUES(1,'ivy')", [dict(tag="INSERT 0 1")])
     # PostgreSQL treats changes to any ordinary unique key as key changes.
     query(conn, "ALTER TABLE authors ADD COLUMN label text", [dict(tag="ALTER TABLE")])
-    tx(conn, "BEGIN", "BEGIN")
-    tx(conn, "UPDATE authors SET name='elm'", "UPDATE 1")
-    with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
-        peer.pgconn.send_query(INSERT.encode())
-        if reference:
-            local.reference_wait(conn, time.monotonic() + 4)
-        if select.select([peer.pgconn.socket], [], [], 0.08)[0]:
-            raise AssertionError("unique key UPDATE did not block a parent lookup")
-        query(conn, "ROLLBACK", [dict(tag="ROLLBACK")])
-        if not select.select([peer.pgconn.socket], [], [], 5)[0]:
-            raise AssertionError("parent lookup still blocked")
-        check("child insert", dict(tag="INSERT 0 1"), response(peer.pgconn.get_result()))
-        check("child insert", None, peer.pgconn.get_result())
-    conn.execute("DELETE FROM books")
-    tx(conn, "BEGIN", "BEGIN")
-    tx(conn, "UPDATE authors SET label='elm'", "UPDATE 1")
-    with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
-        peer.pgconn.send_query(INSERT.encode())
-        if not select.select([peer.pgconn.socket], [], [], 5)[0]:
-            raise AssertionError("non-key UPDATE blocked a parent lookup")
-        check("child insert", dict(tag="INSERT 0 1"), response(peer.pgconn.get_result()))
-        check("child insert", None, peer.pgconn.get_result())
-    query(conn, "ROLLBACK", [dict(tag="ROLLBACK")])
-    conn.execute("DELETE FROM books")
+    for column in ("name", "label"):
+        tx(conn, "BEGIN", "BEGIN")
+        tx(conn, f"UPDATE authors SET {column}='elm'", "UPDATE 1")
+        with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
+            if column == "name":
+                blocked(conn, peer, INSERT, reference, "ROLLBACK")
+            else:
+                peer.pgconn.send_query(INSERT.encode())
+            peer_result(peer, INSERT, dict(tag="INSERT 0 1"))
+        if column == "label":
+            query(conn, "ROLLBACK", [dict(tag="ROLLBACK")])
+        conn.execute("DELETE FROM books")
     conn.execute("DELETE FROM authors")
 
 
@@ -131,16 +120,8 @@ def index_wait(conn, reference):
     tx(conn, "BEGIN", "BEGIN")
     tx(conn, "CREATE INDEX fk_idx ON books(author_id)", "CREATE INDEX")
     with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
-        peer.pgconn.send_query(UPDATE.encode())
-        if reference:
-            local.reference_wait(conn, time.monotonic() + 4)
-        if select.select([peer.pgconn.socket], [], [], 0.08)[0]:
-            raise AssertionError("cascade did not wait for index DDL")
-        query(conn, "COMMIT", [dict(tag="COMMIT")])
-        if not select.select([peer.pgconn.socket], [], [], 5)[0]:
-            raise AssertionError("cascade still blocked")
-        check("cascade", dict(tag="UPDATE 1"), response(peer.pgconn.get_result()))
-        check("cascade", None, peer.pgconn.get_result())
+        blocked(conn, peer, UPDATE, reference, "COMMIT")
+        peer_result(peer, UPDATE, dict(tag="UPDATE 1"))
     check("new index", [(10,)], conn.execute("SELECT id FROM books WHERE author_id=2").fetchall())
     conn.execute("DELETE FROM books")
     conn.execute("DELETE FROM authors")
@@ -186,12 +167,8 @@ def exercise(conn, client, reference):
         query(conn, "ROLLBACK", [dict(tag="ROLLBACK")])
 
     if reference:
-        try:
-            query(conn, INSERT, [violation(client, "23001")])
-        except AssertionError as error:
-            check("wrong SQLSTATE", [violation(client)], error.args[0][2]["results"])
-        else:
-            raise AssertionError("missed orphan diagnostic mutation")
+        error = expect_raises(AssertionError, query, conn, INSERT, [violation(client, "23001")])
+        check("wrong SQLSTATE", [violation(client)], error.args[0][2]["results"])
 
 
 def main(executable=None):

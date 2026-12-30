@@ -27,7 +27,7 @@ Three rules govern every submission regardless of tooling:
 
 1. **Human accountability**: Autonomous or unsupervised bot accounts may not open issues, open pull requests or post review replies. You must review, understand and take responsibility for every line, design choice and complexity claim you submit.
 2. **Never fabricate verification output**: Run the checks you can locally and report exact commands and observed results. If you cannot run a check on your machine (for example, Linux `/proc/self/fd` process probes from macOS), explicitly list it under unexecuted checks—never guess or invent test logs.
-3. **Focused, idiomatic changes**: Write documentation, comments, diagnostics, commit messages and pull requests in English while preserving multilingual test inputs. Keep Cargo dependencies confined to `verification/rust`.
+3. **Focused, idiomatic changes**: Write documentation, comments, diagnostics, commit messages and pull requests in English while preserving multilingual test inputs. Keep Cargo dependencies confined to `verification/rust`. Submit each independently verifiable single concern (target `<= 1,500` changed lines and `<= 25` files) as its own small pull request targeting `main`; reserve multi-track integration branches strictly for tightly coupled changes that cannot build, pass verification or satisfy the specification alone. To minimize conflicts across parallel pull requests, place new regression tests in dedicated `*_tests.blood` files rather than appending to crowded shared test files, and update from `main` once before merging instead of rebasing repeatedly mid-review.
 
 ## Prepare and verify a change
 
@@ -55,7 +55,7 @@ Fill out every section of [`.github/pull_request_template.md`](.github/pull_requ
 1. **Structural & protected-surface gate**: Checks the open-PR limit, contributor license agreement, verification report completion and `accepted` issue linkage when protected specs, verifiers, existing test assertions or CI/tooling are modified.
 2. **Read-only quality check**: Screens out unvetted submissions ("AI slop"), fabricated test outputs, diff/description mismatches and hard repository rule violations.
 
-If triage closes your PR automatically, read the posted note—legitimate contributors are welcome to open the requested design issue or update their branch and ask to reopen. Once a fork PR passes triage (`triage/ready`), a maintainer inspects the patch and promotes the exact commit SHA to a trusted branch (`tools/adopt-pr`) to run full Nix verification and [independent reviews](docs/review.md) (`review/defect`, `review/scope` and advisory `review/design`) while preserving your Git author attribution.
+If triage closes your PR automatically, read the posted note—legitimate contributors are welcome to open the requested design issue or update their branch and ask to reopen. Once a fork PR passes triage (`triage/ready`), a maintainer inspects the patch and promotes the exact commit SHA to a trusted branch (`tools/adopt-pr`) to run full Nix verification and [independent reviews](docs/review.md) (`review/defect`, `review/scope` and advisory `review/design`) while preserving your Git author attribution. Every pull request requires maintainer review, passing CI verification, and passing `review/defect` and `review/scope` checks on the exact head revision before merging.
 
 ## Contributor license agreement
 

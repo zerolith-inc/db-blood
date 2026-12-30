@@ -1,8 +1,7 @@
 """Compare session-private tables and the unchanged pgJDBC pool transcript."""
-import os
-import socket
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
 import psycopg
@@ -22,22 +21,15 @@ def keys(conn, name, expected, state="IDLE"):
 def bound_views(conn):
     # Bind the permanent table, then shadow it. A second portal sees
     # the temporary table as of Bind even after the same session writes.
-    sync = wire.message(b"S")
-    active = (b"Z", b"T")
-    with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
-        sock.settimeout(5)
-
-        def exchange(request, *expected):
-            sock.sendall(request + sync)
-            for frame in (*expected, active):
-                check(request, frame, wire.receive(reader))
+    with wire.WireSession.borrowed(conn.pgconn) as session:
+        exchange = partial(session.sync, status=b"T")
 
         def bind(name):
             sql = 'SELECT k FROM "Draft" ORDER BY k'
             exchange(wire.parse(name, sql) + wire.bind(name, name), wire.PARSED, wire.BOUND)
 
         def simple(sql, tag):
-            exchange(wire.query(sql), wire.complete(tag), active)
+            exchange(wire.query(sql), wire.complete(tag), wire.ACTIVE)
 
         bind("before")
         simple(TABLE, "CREATE TABLE")
@@ -56,10 +48,9 @@ def readback(conn):
 
 
 def exercise(conn):
-    command(conn, 'CREATE TABLE "Draft"(k bigint PRIMARY KEY)', "CREATE TABLE")
-    command(conn, 'INSERT INTO "Draft" VALUES (9)', "INSERT 0 1")
-    command(conn, "CREATE TABLE draft(k bigint PRIMARY KEY)", "CREATE TABLE")
-    command(conn, "INSERT INTO draft VALUES (10)", "INSERT 0 1")
+    for table, key in [('"Draft"', 9), ("draft", 10)]:
+        command(conn, f"CREATE TABLE {table}(k bigint PRIMARY KEY)", "CREATE TABLE")
+        command(conn, f"INSERT INTO {table} VALUES ({key})", "INSERT 0 1")
 
     def tx(sql, tag):
         command(conn, sql, tag, state="INTRANS")

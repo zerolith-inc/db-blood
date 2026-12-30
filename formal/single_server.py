@@ -22,8 +22,8 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from client_history import History
 from harness.local import free_port
-from harness.process import compare
-from harness.sql import local_dsn
+from harness.process import compare, rclone_s3, wait_until
+from harness.sql import expect_raises, local_dsn
 
 workspace = runpy.run_path(str(HERE / "local_workspace.py"))
 local = workspace["local"]
@@ -59,10 +59,7 @@ def query(conn, sql, results, state="IDLE"):
 def model(root):
     shutil.copy(HERE / "SingleServer.tla", root)
     for fault in ("none", "early", "rewind", "drop", "surplus", "stale"):
-        (root / "SingleServer.cfg").write_text(
-            f'INIT Init\nNEXT Next\nINVARIANT Boundary Cases\nCONSTANT Fault = "{fault}"\n')
-        run = subprocess.run(["tlc", "-workers", "1", "SingleServer"], cwd=root,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        run = s3["fixture"]["tlc"](root, "SingleServer", "Boundary", f'Fault = "{fault}"')
         if fault == "none":
             if run.returncode or "No error has been found." not in run.stdout:
                 raise AssertionError(run.stdout)
@@ -83,6 +80,18 @@ def command(data, port, remote):
     return local["command"](binary, data, port) + ["--profile", "single_s3", *endpoint(remote)]
 
 
+def wait_connection(proc, dsn, failure, *, timeout, interval):
+    def connect():
+        if proc.poll() is not None:
+            raise AssertionError((*failure, proc.returncode))
+        try:
+            return HISTORY.connect(dsn, autocommit=True)
+        except psycopg.OperationalError:
+            return None
+
+    return wait_until(connect, timeout=timeout, interval=interval, failure=lambda: (*failure, proc.poll()))
+
+
 @contextmanager
 def running(data, remote, *, stderr=None, **extra_env):
     port = free_port()
@@ -91,17 +100,8 @@ def running(data, remote, *, stderr=None, **extra_env):
         watchdog = Timer(25, proc.kill)
         watchdog.start()
         try:
-            deadline = time.monotonic() + 10
-            while proc.poll() is None and time.monotonic() < deadline:
-                try:
-                    conn = HISTORY.connect(dsn, autocommit=True)
-                except psycopg.OperationalError:
-                    time.sleep(0.03)
-                    continue
-                with conn:
-                    yield proc, conn
-                return
-            raise AssertionError(("single_s3 startup", proc.poll()))
+            with wait_connection(proc, dsn, ("single_s3 startup",), timeout=10, interval=.03) as conn:
+                yield proc, conn
         finally:
             watchdog.cancel()
             if proc.poll() is None:
@@ -235,11 +235,8 @@ def descriptor_pressure(root, port, free):
             # may need to retry removing its pin after the limit is restored.
             with local["free_descriptors"](proc, 0 if free == 2 else free):
                 fail.set()
-                deadline = time.monotonic() + 3
-                while b"archive degraded" not in log.read_bytes():
-                    if time.monotonic() >= deadline:
-                        raise AssertionError(("missing archive failure", log.read_text()))
-                    time.sleep(0.01)
+                wait_until(lambda: b"archive degraded" in log.read_bytes(), timeout=3,
+                           failure=lambda: ("missing archive failure", log.read_text()))
             if free != 2:
                 compare("initial pin released", (data / "db.v2/.archive-v2").exists(), False)
             ident = (data / "identity.v2").read_bytes()[5:21].hex()
@@ -260,15 +257,9 @@ def descriptor_pressure(root, port, free):
                             raise AssertionError(("SQL waited for S3", free, index))
                         resume.set()
                     digest = sha256((data / "db.v2/log2-0/wal.v2").read_bytes()).digest()
-                    deadline = time.monotonic() + 5
-                    while time.monotonic() < deadline:
-                        # The disposable server replaces files in place. Poll its
-                        # disk so a GET never races an unfinished write.
-                        if selected.exists() and selected.read_bytes()[108:140] == digest:
-                            break
-                        time.sleep(0.03)
-                    else:
-                        raise AssertionError(("missing publication after retry", free))
+                    # Poll disk so a GET never races an unfinished in-place write.
+                    wait_until(lambda: selected.exists() and selected.read_bytes()[108:140] == digest,
+                               interval=.03, failure=("missing publication after retry", free))
                     record_point(selected)
             finally:
                 for _, resume in stops:
@@ -278,11 +269,7 @@ def descriptor_pressure(root, port, free):
 
 
 def wait_for(check, failure, timeout=6):
-    deadline = time.monotonic() + timeout
-    while not check():
-        if time.monotonic() >= deadline:
-            raise AssertionError(failure)
-        time.sleep(0.02)
+    wait_until(check, failure=failure, timeout=timeout, interval=.02)
 
 
 def limited_store(root, name):
@@ -319,14 +306,11 @@ def managed_space(root, port):
             cli("branch", "create", "brief", "--from", "main", "--ttl", "2")
             capacity(0)
             # One durable grant can cover several short statements first.
-            for _ in range(200):
-                try:
+            def spend_grant():
+                for _ in range(200):
                     conn.execute("SELECT id FROM items")
-                except psycopg.Error as error:
-                    compare("no space for execution time", error.sqlstate, "53100")
-                    break
-            else:
-                raise AssertionError("unbounded execution time on a full disk")
+
+            compare("no space for execution time", expect_raises(psycopg.Error, spend_grant).sqlstate, "53100")
             query(conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
             compare("lost rollback evidence", cli("transaction", "show", tracked)["status"], "unknown")
             request = dict(request_id="full", name="later", source_branch_id=0)
@@ -519,11 +503,14 @@ def transfer_progress(root, port):
         conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (8 * 1024 * 1024)}')")
         database = (data / "identity.v2").read_bytes()[5:21].hex()
         selected = root / f"store/zdb/database-v2/{database}/selected-v2"
-        deadline = time.monotonic() + 15
-        while point(selected)[0] != 3:
-            if b"archive degraded" in log.read_bytes() or time.monotonic() >= deadline:
+        def progressed():
+            if point(selected)[0] == 3:
+                return True
+            if b"archive degraded" in log.read_bytes():
                 raise AssertionError(("active upload did not progress", log.read_text()))
-            time.sleep(0.05)
+
+        wait_until(progressed, timeout=15, interval=.05,
+                   failure=lambda: ("active upload did not progress", log.read_text()))
         record_point(selected, 3)
         compare("one slow WAL PUT", len(uploads) == 1 and uploads[0] > 5, True)
         started.clear()
@@ -602,22 +589,22 @@ def check(root, port):
         # compare the durable frame count and full WAL to the S3 selector.
         position = int.from_bytes((log / "head.v2").read_bytes()[36:44], "little")
         digest = sha256(wal.read_bytes()).digest()
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            stored = root / "store/zdb" / key
+        stored = root / "store/zdb" / key
+
+        def published():
             if stored.is_file() and stored.read_bytes()[108:140] == digest:
                 record = selected()
                 if record[108:140] == digest:
-                    compare("selector", record[:20], b"ZAP2" + ident[5:21])
-                    compare("committed position", int.from_bytes(record[28:36], "little"), position)
-                    compare("selector checksum", sha256(record[:-32]).digest(), record[-32:])
-                    token = record[-32:].hex()
-                    compare("reported cut", subprocess.check_output(status, timeout=10, text=True),
-                            f"selected {position} {token}\n")
-                    HISTORY.position("selector", position, database=database, token=token, wal_sha256=digest.hex())
-                    return position, token
-            time.sleep(0.03)
-        raise AssertionError(("never published WAL", position, digest.hex()))
+                    return record
+
+        record = wait_until(published, timeout=10, interval=.03, failure=("never published WAL", position, digest.hex()))
+        compare("selector", record[:20], b"ZAP2" + ident[5:21])
+        compare("committed position", int.from_bytes(record[28:36], "little"), position)
+        compare("selector checksum", sha256(record[:-32]).digest(), record[-32:])
+        token = record[-32:].hex()
+        compare("reported cut", subprocess.check_output(status, timeout=10, text=True), f"selected {position} {token}\n")
+        HISTORY.position("selector", position, database=database, token=token, wal_sha256=digest.hex())
+        return position, token
 
     with running(data, port) as (_, conn):
         ident = (data / "identity.v2").read_bytes()
@@ -713,6 +700,6 @@ if __name__ == "__main__":
         root = Path(directory)
         model(root)
         (root / "store/zdb").mkdir(parents=True)
-        with s3["server"](root, writable=True) as (port, _), HISTORY.saved("single-server"):
+        with rclone_s3(root, writable=True) as (port, _), HISTORY.saved("single-server"):
             s3["conditions"](port)
             check(root, port)

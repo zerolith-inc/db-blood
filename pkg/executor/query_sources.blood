@@ -98,23 +98,29 @@ priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mu
     let table = cached_schema(mut e, s.tx, name, catalog.table_key(name)?, source.position, mut cache)?
     let access = row_access(mut e, s, table, "select", false, source.unqualified, source.position)?
     let oid = if s.origins { object_id(mut e, s.tx, name)? } else { 0u32 }
+    let heap_oid = if grouped && !table.columns.is_empty() && table.view.is_empty() {
+        if oid != 0 { oid } else { object_id(mut e, s.tx, name)? }
+    } else { 0u32 }
+    if source.temporary { e.use_temporary(s.tx,false)? }
+    let output = heap_descriptor(table, oid, source.position)
+    if heap_oid != 0 && !output.columns.is_empty() { output.columns[0].heap_oid = heap_oid }
+    (.{ table, access },move output)
+}
+
+priv fn heap_descriptor(table: catalog.Table, oid: u32, position: i32 = 0) -> CatalogRows {
     let output = CatalogRows {}
     for i in 0..table.columns.len() {
         let field = table.columns[i]
         output.columns.push(.{ collation: field.collation.clone(), field: .{ name: field.name.clone(), oid: field_oid(field),
             modifier: field_modifier(field), table_oid: oid, number: if oid == 0 { 0 } else { attribute_number(table,i).to_i16() } } })
     }
-    populate_primary_dependency(table, source.position, mut output.columns)
+    populate_primary_dependency(table, position, mut output.columns)
     if !output.columns.is_empty() {
-        if grouped && table.view.is_empty() {
-            output.columns[0].heap_oid = if oid != 0 { oid } else { object_id(mut e, s.tx, name)? }
-        }
         // Bind names even for unsupported physical values. A reference
         // shared by two independent ranges is ambiguous before evaluation.
         output.columns[0].missing = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"]
     }
-    if source.temporary { e.use_temporary(s.tx,false)? }
-    (.{ table, access },move output)
+    output
 }
 
 // Resolve only single-range expressions. Stars, whole rows, aliases that
@@ -140,8 +146,13 @@ priv fn mark_inputs(node: std.json.Value, table: catalog.Table, mut needed: Vec<
         match kind {
             "ResTarget" => mark_inputs(body.get_view("val") ?? fail NotFound {}, table, mut needed)?,
             "SortBy" => mark_inputs(body.get_view("node") ?? fail NotFound {}, table, mut needed)?,
-            "TypeCast" | "NullTest" | "BooleanTest" => mark_inputs(body.get_view("arg") ?? fail NotFound {}, table, mut needed)?,
-            "BoolExpr" => mark_inputs(body.get_view("args") ?? fail NotFound {}, table, mut needed)?,
+            "TypeCast" | "NullTest" | "BooleanTest" | "CollateClause" => mark_inputs(body.get_view("arg") ?? fail NotFound {}, table, mut needed)?,
+            "CaseExpr" | "CaseWhen" => {
+                for key in ["arg", "args", "defresult", "expr", "result"] {
+                    if body.get_view(key) is .Some(child) { mark_inputs(child, table, mut needed)? }
+                }
+            },
+            "BoolExpr" | "CoalesceExpr" | "MinMaxExpr" => mark_inputs(body.get_view("args") ?? fail NotFound {}, table, mut needed)?,
             "List" => mark_inputs(body.get_view("items") ?? fail NotFound {}, table, mut needed)?,
             "A_Expr" => {
                 if body.get_view("lexpr") is .Some(left) { mark_inputs(left, table, mut needed)? }
@@ -176,7 +187,7 @@ priv fn heap_projection(query: std.json.Value, table: catalog.Table, access: Row
 
 priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, opened: OpenHeap,
     data: CatalogData, query: std.json.Value, mut cache: SchemaCache, move output: CatalogRows, forced_heap: bool = false,
-    bitmap_only: Option<bool> = .None)
+    bitmap_only: Option<bool> = .None, move partner: Option<BoundTerm> = .None)
     -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if source.temporary { e.use_temporary(s.tx,true)? }
     if opened.sequence is .Some(seq) {
@@ -192,22 +203,26 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, op
     }
     let zone = data.time_zone
     let use_bitmap = bitmap_only ?? (!direct_index_enabled(s) && bitmap_scan_enabled(s))
-    let terms = if forced_heap { [] } else { query_terms(data, query, table, source.position, output.columns) ?? [] }
-    let plan: Option<OrderedProbe> = if forced_heap || use_bitmap || (opened.access.enabled && terms.is_empty()) { .None }
-        else { ordered_probe(mut e, s.tx, query, table, terms, mut cache)? }
-    // With row security the page counts permitted rows, not index entries.
-    let pushed: Option<OrderedProbe> = if opened.access.enabled { .None } else { plan }
-    let candidates = scan_candidates(mut e, s.tx, table, terms, mut cache, pushed)?
-    let (stop, reverse) = if !use_bitmap && candidates.is_some() && opened.access.enabled && plan is .Some(page) {
-        (page.limit, page.reverse)
-    } else { (100001u64, false) }
+    let has_partner = partner.is_some()
+    let children = if source.inherit && !source.temporary {
+        descendants(mut e, s.tx, table, .TableAccessShare, mut cache)?
+    } else { [] }
+    let plan: Option<OrderedProbe> = if forced_heap || use_bitmap || has_partner || !children.is_empty() { .None }
+        else { ordered_probe(mut e, s.tx, query, table, output.columns, mut cache, data, opened.access.enabled)? }
     let needed = heap_projection(query, table, opened.access) ?? []
     let projection: Option<[bool]> = if needed.is_empty() { .None } else { .Some(needed) }
-    let rows = read_records(mut e, s.tx, table, .All, .Heap, opened.access, "select",
-        move candidates, stop, reverse, forced_heap, projection, use_bitmap)?
-    if source.inherit && !source.temporary {
+    let rows = if plan is .Some(page) {
+        page_records(mut e, s.tx, table, page, opened.access, projection, mut cache)?
+    } else {
+        let terms = if forced_heap { [] } else { query_terms(data, query, table, source.position, output.columns) ?? [] }
+        if partner is .Some(term) { terms.push(move term) }
+        let candidates = scan_candidates(mut e, s.tx, table, terms, mut cache)?
+        read_records(mut e, s.tx, table, .All, .Heap, opened.access, "select",
+            move candidates, 100001u64, false, forced_heap, projection, use_bitmap)?
+    }
+    if !children.is_empty() {
         let rem = if rows.len() >= 100001 { 0u64 } else { 100001u64 - rows.len() }
-        let inherited = descendant_rows(mut e,s.tx,table,.All,opened.access,mut cache,rem)?
+        let inherited = collect_descendant_rows(mut e, s.tx, children, .All, opened.access, rem)?
         for row in move inherited { rows.push(move row) }
     }
     if rows.len() > 100000 {

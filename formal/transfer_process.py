@@ -21,7 +21,7 @@ import psycopg
 from psycopg import pq
 
 from harness import local
-from harness.sql import check, local_dsn
+from harness.sql import check, expect_raises, local_dsn
 
 HERE = Path(__file__).resolve().parent
 reference = runpy.run_path(str(HERE / "postgres/transfer.py"))
@@ -139,7 +139,8 @@ def dropped(conn, dsn, sql, data):
         with socket.socket(fileno=os.dup(pg.socket)) as peer:
             peer.shutdown(socket.SHUT_RDWR)
     # The key is free once the server has rolled that transaction back.
-    return run(conn, "INSERT INTO incoming(k) VALUES (90)"), run(conn, "DELETE FROM incoming WHERE k=90"), run(conn, "SELECT count(*) FROM incoming")
+    return tuple(run(conn, sql) for sql in ("INSERT INTO incoming(k) VALUES (90)", "DELETE FROM incoming WHERE k=90",
+                                            "SELECT count(*) FROM incoming"))
 
 
 def load(conn, dsn):
@@ -170,10 +171,10 @@ def load(conn, dsn):
              send(conn, "COPY incoming(k,t) FROM STDIN", b""), run(conn, "ROLLBACK TO s"), run(conn, count),
              send(conn, "COPY incoming(k,t) FROM STDIN", b"8\talso kept\n", extended=True), run(conn, "COMMIT"),
              run(conn, "BEGIN READ ONLY"), send(conn, "COPY incoming(k) FROM STDIN", b""), run(conn, "ROLLBACK")]
-    seen += [run(conn, "TRUNCATE incoming"), run(conn, "TRUNCATE TABLE incoming RESTRICT"), run(conn, "BEGIN"),
-             run(conn, "TRUNCATE incoming CASCADE"), run(conn, "SELECT count(*) FROM lines"), run(conn, "ROLLBACK"),
-             run(conn, "SELECT count(*) FROM lines"), run(conn, "TRUNCATE lines"),
-             send(conn, "COPY lines(parent,k) FROM STDIN (NULL 'none')", b"1\t10\nnone\t11\n")]
+    for sql in ("TRUNCATE incoming", "TRUNCATE TABLE incoming RESTRICT", "BEGIN", "TRUNCATE incoming CASCADE",
+                "SELECT count(*) FROM lines", "ROLLBACK", "SELECT count(*) FROM lines", "TRUNCATE lines"):
+        seen.append(run(conn, sql))
+    seen.append(send(conn, "COPY lines(parent,k) FROM STDIN (NULL 'none')", b"1\t10\nnone\t11\n"))
     return seen + exports(conn)
 
 
@@ -195,11 +196,7 @@ def controls(expected):
     """A lost row, a changed code and a swapped format must each be noticed."""
     places = {type(value): i for i, value in enumerate(expected) if value}
     for i in {*places.values(), len(expected) - 1}:
-        try:
-            check("control", expected, [*expected[:i], ("altered",), *expected[i + 1:]])
-        except AssertionError:
-            continue
-        raise AssertionError(("missed mutation", i))
+        expect_raises(AssertionError, check, "control", expected, [*expected[:i], ("altered",), *expected[i + 1:]])
 
 
 def main(executable=None):

@@ -15,32 +15,31 @@ from threading import Barrier, Thread
 
 import psycopg
 
+from harness.process import wait_until
+from harness.sql import expect_raises, expect_sqlstate, sql_outcome
+
 workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
 local, api, cli, check = (workspace[k] for k in ("local", "api", "cli", "check"))
+directories, login = workspace["directories"], workspace["login"]
 
 
-def denied(conn, sql, code):
-    try:
-        conn.execute(sql)
-    except psycopg.Error as error:
-        check(error.sqlstate, code)
-    else:
-        raise AssertionError(("unexpected success", sql))
+def approval(report):
+    return ("review", "approve", str(report["review_id"]), "--source-version", str(report["source_version"]),
+            "--target-version", str(report["target_version"]))
+
+
+def approve(report, *flags, **expected):
+    return cli(*approval(report), *flags, **expected)
 
 
 def scenario(exe, root):
-    local["configure"](root)
-    port = local["free_port"]()
-    data, state = root / "db", root / "state"
-    for directory in data, state:
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    data, port = directories(root)
 
     def connect(name):
         return closing(psycopg.connect(workspace["dsn"](port, name), autocommit=True))
 
     with local["running"](exe, data, port) as (proc, main):
-        prefix = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        prefix = workspace["database_path"]()
         main.execute("CREATE TABLE t(k bigint PRIMARY KEY, v text)")
         main.execute("INSERT INTO t VALUES (1,'one'),(2,'two')")
         trial = cli("branch", "create", "trial", "--from", "main")["id"]
@@ -53,10 +52,8 @@ def scenario(exe, root):
         # socket must see one durable version before this client is closed.
         main.pgconn.send_query(b"COMMIT")
         check(main.pgconn.flush(), 0)
-        deadline = time.monotonic() + 5
-        while cli("transaction", "show", tx)["status"] == "pending":
-            if time.monotonic() > deadline:
-                raise TimeoutError("tracked COMMIT")
+        wait_until(lambda: cli("transaction", "show", tx)["status"] != "pending",
+                   interval=0, failure="tracked COMMIT", exc_type=TimeoutError)
         main.close()
         main = psycopg.connect(workspace["dsn"](port, "main"), autocommit=True)
         check(cli("transaction", "show", "unrelated")["status"], "unknown")
@@ -65,33 +62,31 @@ def scenario(exe, root):
         aborted = main.execute("SELECT zerolith.track_transaction()").fetchone()[0]
         main.execute("ROLLBACK")
         check(cli("transaction", "show", aborted)["status"], "aborted")
-        denied(main, "SELECT zerolith.track_transaction()", "25001")
+        expect_sqlstate(main, "SELECT zerolith.track_transaction()", "25001")
         main.execute("BEGIN")
         main.execute("SAVEPOINT s")
-        denied(main, "SELECT zerolith.track_transaction()", "25001")
+        expect_sqlstate(main, "SELECT zerolith.track_transaction()", "25001")
         main.execute("ROLLBACK")
         with connect("trial") as branch:
-            branch.execute("UPDATE t SET v='conflict' WHERE k=1")
-            check(cli("review", "create", "trial", "--into", "main")["status"], "blocked")
-            branch.execute("UPDATE t SET v='target' WHERE k=1")
-            check(cli("review", "create", "trial", "--into", "main")["status"], "empty")
+            for value, status in (("conflict", "blocked"), ("target", "empty")):
+                branch.execute(f"UPDATE t SET v='{value}' WHERE k=1")
+                check(cli("review", "create", "trial", "--into", "main")["status"], status)
             branch.execute("UPDATE t SET v='source' WHERE k=2")
             checks = root / "checks.sql"
+
+            def preview():
+                return cli("review", "create", "trial", "--into", "main", "--checks", checks)
+
             for sql in ["SELECT false", "SELECT NULL", "SELECT 1", "SELECT true,true",
                         "SELECT true FROM t", "DELETE FROM t", "SELECT random()"]:
                 checks.write_text(sql)
-                check(cli("review", "create", "trial", "--into", "main", "--checks", checks)["status"], "blocked")
+                check(preview()["status"], "blocked")
             checks.write_text("SELECT NOT EXISTS (SELECT 1 FROM t WHERE k < 0)")
-            def preview():
-                return cli("review", "create", "trial", "--into", "main", "--checks", checks)
-            def approval(report):
-                return ("review", "approve", str(report["review_id"]), "--source-version",
-                        str(report["source_version"]), "--target-version", str(report["target_version"]))
             stale = preview()
             check(stale["status"], "ready")
             branch.execute("UPDATE t SET v='other' WHERE k=2")
             branch.execute("UPDATE t SET v='source' WHERE k=2")
-            cli(*approval(stale), error="stale_review")
+            approve(stale, error="stale_review")
             cli("review", "close", str(stale["review_id"]))
             cli("budget", "set", "postgres", "--rows", "1")
             barrier = Barrier(2, timeout=5)
@@ -99,14 +94,10 @@ def scenario(exe, root):
             def reserve(conn):
                 conn.execute("BEGIN")
                 barrier.wait()
-                try:
-                    conn.execute("UPDATE t SET v='held' WHERE k=1")
-                except psycopg.Error as error:
-                    return error.sqlstate
-                return "held"
+                return sql_outcome(conn, "UPDATE t SET v='held' WHERE k=1")
 
             with ThreadPoolExecutor(2) as workers:
-                check(sorted(workers.map(reserve, (main, branch))), ["53400", "held"])
+                check(sorted(workers.map(reserve, (main, branch))), ["53400", "UPDATE 1"])
             check(cli("budget", "show", "postgres")["reserved"]["rows"], 1)
             main.execute("ROLLBACK")
             branch.execute("ROLLBACK")
@@ -115,7 +106,7 @@ def scenario(exe, root):
             main.execute("SAVEPOINT hold")
             main.execute("UPDATE t SET v='discard' WHERE k=1")
             main.execute("UPDATE t SET v='discard' WHERE k=1")
-            denied(branch, "UPDATE t SET v='extra' WHERE k=2", "53400")
+            expect_sqlstate(branch, "UPDATE t SET v='extra' WHERE k=2", "53400")
             main.execute("ROLLBACK TO hold")
             check(cli("budget", "show", "postgres")["reserved"]["rows"], 0)
             main.execute("ROLLBACK")
@@ -170,26 +161,25 @@ def scenario(exe, root):
             main.execute("BEGIN")
             sql = "UPDATE t SET v='target' WHERE k=1"
             if extra < 0:
-                denied(main, sql, "53400")
+                expect_sqlstate(main, sql, "53400")
             else:
                 main.execute(sql)
                 check(cli("budget", "show", "postgres")["reserved"]["write_bytes"], cost)
             main.execute("ROLLBACK")
         cli("budget", "set", "postgres", "--execution-ms", "0")
-        denied(main, "SELECT * FROM t", "53400")
+        expect_sqlstate(main, "SELECT * FROM t", "53400")
         cli("budget", "set", "postgres", "--execution-ms", "1")
         oversized = ",".join(f"({i},'large')" for i in range(1000, 2000))
-        denied(main, "INSERT INTO t VALUES " + oversized, "53400")
+        expect_sqlstate(main, "INSERT INTO t VALUES " + oversized, "53400")
         used = cli("budget", "show", "postgres")["spent"]["execution_ms"]
         cli("budget", "set", "postgres", "--execution-ms", str(used + 5))
         stream = b"".join(f"{i}\tlarge\n".encode() for i in range(1000, 61000)) + b"1\t2\t3\n"
-        try:
+
+        def copy_large():
             with main.cursor().copy("COPY t FROM STDIN") as copy:
                 copy.write(stream)
-        except psycopg.Error as exc:
-            check(exc.sqlstate, "53400")
-        else:
-            raise AssertionError("expected COPY execution limit 53400")
+
+        check(expect_raises(psycopg.Error, copy_large).sqlstate, "53400")
         check(cli("budget", "show", "postgres")["spent"]["execution_ms"], used + 5)
         used = cli("budget", "show", "postgres")["spent"]["execution_ms"]
         cli("budget", "set", "postgres", "--execution-ms", str(used + 20))
@@ -204,15 +194,9 @@ def scenario(exe, root):
 
 
 def more_cases(exe, root):
-    local["configure"](root)
-    port = local["free_port"]()
-    data, state = root / "db", root / "state"
-    for directory in data, state:
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    login = runpy.run_path(str(Path(__file__).with_name("local_portable.py")))["login"]
+    data, port = directories(root)
     with local["running"](exe, data, port) as (proc, main):
-        prefix = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        prefix = workspace["database_path"]()
         workspace["sql"](port, "main", "CREATE TABLE t(k bigint PRIMARY KEY, v text); INSERT INTO t VALUES (1,'base')",
                          "CREATE TABLE\nINSERT 0 1\n")
         source = cli("branch", "create", "trial", "--from", "main")["id"]
@@ -230,8 +214,7 @@ def more_cases(exe, root):
             check(blocked["status"], "blocked")
             report = cli("review", "create", "trial", "--into", "main")
             check(report["status"], "ready")
-            invocation = ("review", "approve", str(report["review_id"]), "--source-version", str(report["source_version"]),
-                          "--target-version", str(report["target_version"]), "--request-id", "publish")
+            invocation = (*approval(report), "--request-id", "publish")
             accepted = cli(*invocation)
             check(cli(*invocation), accepted)
             check(main.execute("SELECT * FROM t ORDER BY k").fetchall(), [(1, "base", None), (2, "new", "detail"), (3, "other", None)])
@@ -249,7 +232,7 @@ def more_cases(exe, root):
             check((origin["principal"], origin["run"]), ("agent", "r1"))
             main.execute("BEGIN")
             main.execute("UPDATE t SET v='lock' WHERE k=1")
-            denied(agent, "UPDATE t SET v='denied' WHERE k=1", "53400")
+            expect_sqlstate(agent, "UPDATE t SET v='denied' WHERE k=1", "53400")
             main.execute("ROLLBACK")
             check(cli("budget", "show", "agent")["spent"]["execution_ms"], 200)
             cli("budget", "set", "agent", "--execution-ms", "199", error="conflict")
@@ -261,13 +244,12 @@ def more_cases(exe, root):
         with closing(login(port, "main", cred)) as waiter:
             waiter.pgconn.send_query(b"UPDATE t SET v='lost' WHERE k=1")
             check(waiter.pgconn.flush(), 0)
-            deadline = time.monotonic() + 5
-            while True:
-                before = cli("budget", "show", "agent")
-                if before["reserved"]["execution_ms"] > 0:
-                    break
-                if time.monotonic() > deadline:
-                    raise TimeoutError("no outstanding time grant")
+
+            def outstanding():
+                budget = cli("budget", "show", "agent")
+                return budget if budget["reserved"]["execution_ms"] > 0 else None
+
+            before = wait_until(outstanding, interval=0, failure="no outstanding time grant", exc_type=TimeoutError)
             proc.kill()
             proc.wait()
     with local["running"](exe, data, port):
@@ -277,15 +259,6 @@ def more_cases(exe, root):
               before["spent"]["execution_ms"] + before["reserved"]["execution_ms"], True)
         check(cli("budget", "show", "agent"), recovered)
         check(cli(*invocation), accepted)
-
-
-def directories(root):
-    local["configure"](root)
-    data, state = root / "db", root / "state"
-    for directory in data, state:
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    return data, local["free_port"]()
 
 
 def extended(conn, sql):
@@ -320,10 +293,7 @@ def time_limits(exe, root):
             replies = []
 
             def update():
-                try:
-                    replies.append(peer.execute("UPDATE t SET v='waiter' WHERE k=1").statusmessage)
-                except psycopg.Error as error:
-                    replies.append(error.sqlstate)
+                replies.append(sql_outcome(peer, "UPDATE t SET v='waiter' WHERE k=1"))
 
             main.execute("BEGIN")
             main.execute("UPDATE t SET v='holder' WHERE k=1")
@@ -363,13 +333,9 @@ def time_limits(exe, root):
             limit("--execution-ms", spent() + 400)
             check(blocked_update(lambda: (limit(*edit), time.sleep(0.6))), ["UPDATE 1"])
         limit("--execution-ms", spent() + 200)
-        try:
-            blocked_update(lambda: time.sleep(0.5))
-        except AssertionError as error:
-            check(error.args, (((False, None), (True, None)),))
-            main.execute("ROLLBACK")
-        else:
-            raise AssertionError("an exhausted waiter kept its statement")
+        error = expect_raises(AssertionError, blocked_update, lambda: time.sleep(0.5))
+        check(error.args, (((False, None), (True, None)),))
+        main.execute("ROLLBACK")
 
         # Exhaustion refuses work but not discarding it, in either protocol.
         for run in extended, simple:
@@ -407,12 +373,13 @@ def time_limits(exe, root):
                 limit("--execution-ms", before + 200)
                 send(conn.pgconn)
                 conn.pgconn.flush()
-                deadline = time.monotonic() + 5
-                while conn.pgconn.is_busy():
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("unmetered extended lock wait")
-                    time.sleep(0.01)
-                    conn.pgconn.consume_input()
+
+                def completed():
+                    if conn.pgconn.is_busy():
+                        conn.pgconn.consume_input()
+                    return not conn.pgconn.is_busy()
+
+                wait_until(completed, failure="unmetered extended lock wait", exc_type=TimeoutError)
                 check(conn.pgconn.get_result().error_field(67), b"53400")
                 check(spent(), before + 200)
                 # With nothing left, a wait ends at once on a live connection.
@@ -447,10 +414,6 @@ def review_reports(exe, root):
         check(report["status"], status)
         return report
 
-    def approve(report):
-        return cli("review", "approve", str(report["review_id"]), "--source-version", str(report["source_version"]),
-                   "--target-version", str(report["target_version"]))
-
     def show(report):
         return cli("review", "show", str(report["review_id"]))
 
@@ -472,9 +435,8 @@ def review_reports(exe, root):
             fresh = dict(primary_key="fresh_pkey", columns=[key, dict(name="n", type="bigint", constraint="nullable")],
                          indexes=[dict(name="by_n", column="n")])
             check(first["schema"], [dict(table="t", before=before, after=after), dict(table="fresh", before=None, after=fresh)])
-            check(first["locks"], [dict(table="t", mode="ACCESS EXCLUSIVE"), dict(table="t", mode="SHARE"),
-                                   dict(table="t", mode="ROW EXCLUSIVE"), dict(table="fresh", mode="ACCESS EXCLUSIVE"),
-                                   dict(table="fresh", mode="SHARE"), dict(table="fresh", mode="ROW EXCLUSIVE")])
+            check(first["locks"], [dict(table=table, mode=mode) for table in ("t", "fresh")
+                                   for mode in ("ACCESS EXCLUSIVE", "SHARE", "ROW EXCLUSIVE")])
             check((first["conflicts"], first["state"], show(first)), ([], "open", first))
             other = review("trial", "ready")
             cli("review", "close", str(other["review_id"]))
@@ -521,8 +483,7 @@ def review_reports(exe, root):
             review("peer", "empty")
             peer.execute("INSERT INTO twin VALUES (2)")
             check([c["kind"] for c in review("peer", "blocked")["conflicts"]], ["definition"])
-        while time.time() < first["expires_at"] + 1:
-            time.sleep(0.1)
+        time.sleep(max(0, first["expires_at"] + 1 - time.time()))
         for report in first, other:
             cli("review", "show", str(report["review_id"]), error="expired")
 
@@ -540,8 +501,7 @@ def repeated_reviews(exe, root):
     def publish(source, target):
         report = cli("review", "create", source, "--into", target)
         check(report["status"], "ready")
-        cli("review", "approve", str(report["review_id"]), "--source-version", str(report["source_version"]),
-            "--target-version", str(report["target_version"]))
+        approve(report)
 
     def creator(branch):
         return cli("branch", "origin", branch, "--table", "fresh", "--key", "1")["original"]
@@ -637,10 +597,6 @@ def relational_reviews(exe, root):
         check((report["status"], sorted({(c["kind"], c["table"], c["relation"]) for c in report["conflicts"]})), (status, sorted(reasons)))
         return report
 
-    def approve(report, *flags, **expected):
-        return cli("review", "approve", str(report["review_id"]), "--source-version", str(report["source_version"]),
-                   "--target-version", str(report["target_version"]), *flags, **expected)
-
     def on(name, *statements):
         with closing(psycopg.connect(workspace["dsn"](port, name), autocommit=True)) as conn:
             for statement in statements:
@@ -717,7 +673,7 @@ def relational_reviews(exe, root):
         review("keys", "blocked", [("foreign_key", "c", "c_parent_fkey")])
         on("keys", "DELETE FROM c WHERE id=15")
         approve(review("keys", "ready"))
-        denied(main, "INSERT INTO p VALUES (8,'six')", "23505")
+        expect_sqlstate(main, "INSERT INTO p VALUES (8,'six')", "23505")
 
         # Exchange two unique values. Every index entry must survive.
         fork("swap")
@@ -725,7 +681,7 @@ def relational_reviews(exe, root):
         approve(review("swap", "ready"))
         for id, code in [(1, "three"), (3, "one")]:
             check(main.execute("SELECT id FROM p WHERE code=%s", (code,)).fetchall(), [(id,)])
-            denied(main, f"INSERT INTO p VALUES (9,'{code}')", "23505")
+            expect_sqlstate(main, f"INSERT INTO p VALUES (9,'{code}')", "23505")
 
         # A moved key takes the target's rows along and never deletes them.
         # Keys that change places move once, whatever order the edits had.
@@ -767,7 +723,7 @@ def relational_reviews(exe, root):
         check(any("short CHECK" in text for text in report["constraints"][0]["added"]), True)
         approve(report)
         check(main.execute("SELECT id, code, size FROM p WHERE id=8").fetchall(), [(8, "eight", 5)])
-        denied(main, "INSERT INTO p(id,code) VALUES (9,'overlong')", "23514")
+        expect_sqlstate(main, "INSERT INTO p(id,code) VALUES (9,'overlong')", "23514")
         check(main.execute("INSERT INTO p(id,code) VALUES (9,'nine') RETURNING size").fetchall(), [(5,)])
         check(review("rules", "empty")["effects"], [])
 
@@ -786,7 +742,7 @@ def relational_reviews(exe, root):
         check(main.execute("SELECT code FROM codes ORDER BY code").fetchall()[0], ("eight",))
         for statement, state in [("INSERT INTO app.line VALUES (1,2,NULL,NULL,1)", "23505"), ("INSERT INTO app.line VALUES (2,1,1,true,1)", "23505"),
                                  ("INSERT INTO app.line VALUES (2,1,77,false,1)", "23503"), ("INSERT INTO app.line VALUES (2,1,1,false,0)", "23514")]:
-            denied(main, statement, state)
+            expect_sqlstate(main, statement, state)
         check(review("schema", "empty")["effects"], [])
         # Later work on the approved relation still compares by its origin.
         on("schema", "UPDATE app.line SET amount=9 WHERE b=2", "DELETE FROM app.line WHERE b=1")
@@ -843,18 +799,14 @@ def relational_reviews(exe, root):
         final = {table: rows(main, table) for table in ("p", "c", "g", "n", "seq")}
     with local["running"](exe, data, port) as (_, main):
         check({table: rows(main, table) for table in final}, final)
-        denied(main, "DELETE FROM p WHERE id=1", "23503")
+        expect_sqlstate(main, "DELETE FROM p WHERE id=1", "23503")
         main.execute("DELETE FROM c WHERE parent=3")
         main.execute("DELETE FROM p WHERE id=3")
         check(rows(main, "app.line", "b"), [(1, 2, 1, False, Decimal("3.00"))])
 
 
 if __name__ == "__main__":
-    for case in time_limits, review_reports, repeated_reviews, relational_reviews:
+    for case in time_limits, review_reports, repeated_reviews, relational_reviews, scenario, more_cases:
         with tempfile.TemporaryDirectory() as directory:
             case(sys.argv[1], Path(directory))
-    with tempfile.TemporaryDirectory() as directory:
-        scenario(sys.argv[1], Path(directory))
-    with tempfile.TemporaryDirectory() as directory:
-        more_cases(sys.argv[1], Path(directory))
     print("Agent work: time limits, reviewed publication, budgets, row origins, retention and tracked outcomes checked.")

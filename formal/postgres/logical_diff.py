@@ -13,6 +13,7 @@ import psycopg
 from psycopg.sql import SQL, Identifier
 
 from harness.reference import reference_dsn
+from harness.sql import expect_raises
 
 
 def fixtures():
@@ -180,13 +181,9 @@ def check_view(case, side, expected, actual):
 
 
 def reject(label, check, *args):
-    try:
-        check(*args)
-    except AssertionError as exc:
-        if exc.args[0][:len(label)] != label:
-            raise
-    else:
-        raise AssertionError(("missed mutation", label))
+    exc = expect_raises(AssertionError, check, *args)
+    if exc.args[0][:len(label)] != label:
+        raise exc
 
 
 def candidate_controls():
@@ -264,12 +261,7 @@ def replay_controls(case, base, views):
     elif case == "moved_index":
         # Creating i on a before releasing z's i must fail with 42P07.
         reversed_edits = right[::-1]
-        try:
-            reconstruct(base, reversed_edits, case, "right")
-        except psycopg.errors.DuplicateTable:
-            pass
-        else:
-            raise AssertionError("index name reused before drop")
+        expect_raises(psycopg.errors.DuplicateTable, reconstruct, base, reversed_edits, case, "right")
         reject(("logical diff", case), verify, case, EXPECTED[case] | {"right": reversed_edits})
         return 1
     for side, part, changes in bad_views:

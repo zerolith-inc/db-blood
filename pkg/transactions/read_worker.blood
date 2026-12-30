@@ -1,0 +1,83 @@
+namespace transactions
+
+// Only a clean statement with a live reader may lend its cut to another thread.
+pub fn Engine.shared_read_snapshot(mut e: Engine, tx: u64) -> (u64, branches.ReadImage)
+    fails { Error, branches.Error } {
+    let i = require_state(e, tx, true)?
+    let state = e.active[i]
+    if state.level != .ReadCommitted || state.temp.selected || !state.temp.base.empty() ||
+        !state.temp.edits.entries.is_empty() || !state.edits.entries.is_empty() || !state.portals.is_empty() {
+        fail Error.Invalid
+    }
+    e.db.shared_read_image(e.active[i].reader)?
+}
+
+pub fn Engine.live_stamp(e: Engine, branch: u64) -> (u64, u64, u64) fails { branches.Error } {
+    e.db.live_stamp(branch)?
+}
+
+pub fn Engine.catalog_at(e: Engine, cut: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { branches.Error } {
+    e.db.get_at_cut(cut, key)?
+}
+
+pub fn Temporary.empty(data: Temporary) -> bool { data.rows.is_empty() }
+
+priv linear struct ReadView {
+    cut: u64,
+    image: branches.ReadImage,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn release_view(move held: Option<ReadView>) {
+    if move held is .Some(v) {
+        let ReadView { image, cancel, .. } = move v
+        branches.release_read_image(move image)
+        std.sync.Shared.release_atomic(move cancel)
+    }
+}
+
+// Keep the executor's transaction interface, but give it neither a writable
+// journal nor a live branch. One private transaction slot per worker.
+pub fn Engine.read_worker() -> Engine {
+    let e = Engine.new(branches.Database.read_worker())
+    let _ = begin_with(mut e, .ReadCommitted, true, branches.worker_access(0)) ?? 0
+    move e
+}
+
+pub fn Engine.run_read<T>(mut e: Engine, branch: u64, cut: u64, move image: branches.ReadImage,
+    move cancel: std.sync.Shared<std.sync.Atomic<bool>>, mut cache: branches.ReadCache,
+    evaluate: |mut Engine, u64| -> T) -> T needs { std.sys.Fs } fails { branches.Error } {
+    let slot = ReadView { cut, image: move image, cancel: move cancel }
+    if e.worker.is_some() || e.active.len() != 1 || e.active[0].id != 1 || !e.active[0].read_only ||
+        e.active[0].executing || e.active[0].reader != 0 || !e.db.worker_only() {
+        release_view(.Some(move slot))
+        fail branches.Error.Invalid
+    }
+    e.active[0].branch = branch
+    e.active[0].executing = true
+    release_view(std.mem.replace(mut e.worker, .Some(move slot)))
+    defer {
+        e.active[0].executing = false
+        e.checks = branches.ReadChecks.new()
+        release_view(std.mem.replace(mut e.worker, .None))
+    }
+    let result = evaluate(mut e, 1)
+    let .Some(v) = e.worker else { fail branches.Error.Invalid }
+    let verified = v.cancel.with { flag => try v.image.verify(e.checks, mut cache, flag) }
+    verified?
+    move result
+}
+
+priv fn worker_origin(v: ReadView, key: Vec<u8>, mut checks: branches.ReadChecks)
+    -> Option<(u64, Vec<u8>)> fails { branches.Error } {
+    if (v.cancel.with { flag => flag.load(.Relaxed) }) { fail branches.Error.Invalid }
+    v.image.origin_at(v.cut, key, mut checks)
+}
+
+priv fn worker_scan(v: ReadView, lower: Vec<u8>, upper: Option<Vec<u8>>, limit: u64, reverse: bool,
+    mut checks: branches.ReadChecks) -> Vec<types.Change> fails { branches.Error } {
+    let rows = v.cancel.with { flag =>
+        try v.image.scan_bounded_at(v.cut, lower, upper, limit, reverse, mut checks, flag)
+    }
+    rows?
+}

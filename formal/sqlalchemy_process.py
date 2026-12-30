@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from harness import local
 from harness.reference import clear_pg_env
-from harness.sql import check
+from harness.sql import check, expect_raises
 
 ORM = Path(__file__).with_name("postgres") / "orm" / "sqlalchemy.jsonl"
 BANNER = "PostgreSQL 18.7 (Zerolith DB)"
@@ -83,13 +83,9 @@ def type_boundaries(port):
         check("literal type lookup", [(20,)], conn.execute(
             "SELECT t.oid FROM pg_catalog.pg_type t WHERE t.oid=to_regtype('int8') "
             "AND to_regtype('bigint'::text)=t.oid").fetchall())
-        try:
-            conn.execute(sql, (2**42,))
-        except psycopg.errors.UndefinedFunction as error:
-            check("bigint argument", ("42883", str(sql.index("to_regtype") + 1), "INERROR"),
-                  (error.sqlstate, error.diag.statement_position, conn.info.transaction_status.name))
-        else:
-            raise AssertionError("accepted bigint as type name")
+        error = expect_raises(psycopg.errors.UndefinedFunction, conn.execute, sql, (2**42,))
+        check("bigint argument", ("42883", str(sql.index("to_regtype") + 1), "INERROR"),
+              (error.sqlstate, error.diag.statement_position, conn.info.transaction_status.name))
         conn.rollback()
         check("rollback", "IDLE", conn.info.transaction_status.name)
         check("shadow removed", [(20,)], conn.execute(sql.replace("pg_catalog.", ""), ("int8",)).fetchall())
@@ -146,11 +142,7 @@ def main(executable):
             type_boundaries(port)
         for old, new in [("'hstore'", "'absent'"), ('"array_oid" 1247 15 26', '"array_oid" 1247 15 23'),
                          ('"SELECT 0"', '"SELECT 1"'), ("ReadyForQuery\t I", "ReadyForQuery\t T")]:
-            try:
-                compare(reference, reference.replace(old, new, 1))
-            except AssertionError:
-                continue
-            raise AssertionError(("missed trace mutation", old))
+            expect_raises(AssertionError, compare, reference, reference.replace(old, new, 1))
         print(f"SQLAlchemy, Alembic, Psycopg {versions} on PostgreSQL 18.7 rejected four mutations.", flush=True)
         port = local.free_port()
         with local.running(executable, root / "db", port):

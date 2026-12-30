@@ -101,3 +101,300 @@ priv fn load_tls(cert: str, key: str) -> tls.Context needs { std.sys.Fs, tls.Ope
     let chain = std.sys.Fs.read_regular_bounded(cert, 1048576) ?? fail StartupFailure.InvalidTls
     tls.Context.load(chain.view_of(), secret.view_of()) ?? fail StartupFailure.InvalidTls
 }
+
+@derive(Copy, Eq)
+priv struct ReadId { pid: u32, connection: u64, request: u64 }
+
+priv linear struct ReadWork {
+    id: ReadId, branch: u64, cut: u64, scan: bool,
+    image: branches.ReadImage,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake: std.sync.Shared<std.sync.Atomic<bool>>,
+    query: Box<executor.ReadQuery>,
+}
+
+priv linear struct ReadReply {
+    id: ReadId, scan: bool, image: branches.ReadImage, query: Box<executor.ReadQuery>, bytes: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct ReadWorkerContext { slot: u64, enabled: bool }
+
+priv linear struct PendingRead {
+    id: ReadId, cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv linear struct ReadLane {
+    enabled: bool,
+    pending: Vec<PendingRead> = [],
+    free_cancels: Vec<std.sync.Shared<std.sync.Atomic<bool>>> = [],
+    wake: std.sync.Shared<std.sync.Atomic<bool>>,
+    outstanding: u64 = 0,
+    scans: u64 = 0,
+    turn: u64 = 0,
+}
+
+priv fn open_read_lane(replicated: bool, system_poller: bool)
+    -> (ReadLane, std.sync.Channel<ReadWork>, std.sync.Channel<ReadWork>, std.sync.Channel<ReadReply>) {
+    let lane = ReadLane { enabled: !replicated && system_poller, wake: std.sync.Shared.new_atomic(false) }
+    (move lane, std.sync.Channel.new(64), std.sync.Channel.new(64), std.sync.Channel.new(64))
+}
+
+priv fn read_worker_context(lane: ReadLane, slot: u64) -> ReadWorkerContext {
+    .{ slot, enabled: lane.enabled }
+}
+
+priv fn read_response(move work: ReadWork, mut worker: transactions.Engine, mut cache: branches.ReadCache,
+    waker: std.sys.Waker, replies: std.sync.Channel<ReadReply>) needs { std.sys.Clock, std.sys.Fs } {
+    let ReadWork { id, branch, cut, scan, image, cancel, wake, query } = move work
+    defer std.sync.Shared.release_atomic(move wake)
+    let hold = image.share()
+    let bytes = if (cancel.with { flag => flag.load(.Acquire) }) {
+        branches.release_read_image(move image)
+        std.sync.Shared.release_atomic(move cancel)
+        Vec<u8>.new()
+    } else {
+        worker.run_read(branch, cut, move image, move cancel, mut cache) { mut e, tx =>
+            let slot = query.view_of_mut()
+            pgwire.encode_read(slot[0].execute(mut e, branch, tx)) ?? []
+        } ?? []
+    }
+    if move replies.send(.{ id, scan, image: move hold, query: move query, bytes: move bytes }) is .Err(err) {
+        match move err {
+            .Full { item } | .Closed { item } => {
+                let ReadReply { image: dropped, .. } = move item
+                branches.release_read_image(move dropped)
+            },
+        }
+    }
+    if !(wake.with { flag => flag.swap(true, .AcqRel) }) { waker.wake() }
+}
+
+priv fn run_read_worker(ctx: ReadWorkerContext, waker: std.sys.Waker,
+    fast: std.sync.Channel<ReadWork>, scans: std.sync.Channel<ReadWork>, replies: std.sync.Channel<ReadReply>)
+    needs { std.sys.Clock, std.sys.Fs } {
+    if !ctx.enabled { return }
+    let worker = transactions.Engine.read_worker()
+    defer transactions.Engine.close(move worker)
+    let cache = branches.ReadCache.new()
+    loop {
+        let work = if ctx.slot == 0 { fast.recv() ?? return }
+            else if scans.try_recv() is .Ok(item) { move item }
+            else if fast.try_recv() is .Ok(item) { move item }
+            else { scans.recv() ?? return }
+        read_response(move work, mut worker, mut cache, waker, replies)
+    }
+}
+
+priv fn stop_read_lane(fast: std.sync.Channel<ReadWork>, scans: std.sync.Channel<ReadWork>) {
+    std.sync.Channel.close(fast)
+    std.sync.Channel.close(scans)
+}
+
+priv fn discard_read(move work: ReadWork) {
+    let ReadWork { image, cancel, wake, .. } = move work
+    branches.release_read_image(move image)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move wake)
+}
+
+priv fn release_pending(mut free_cancels: Vec<std.sync.Shared<std.sync.Atomic<bool>>>,
+    move item: PendingRead, cancel: bool) {
+    let PendingRead { cancel: flag, .. } = move item
+    if cancel {
+        flag.with { value => value.store(true, .Release) }
+        std.sync.Shared.release_atomic(move flag)
+    } else if free_cancels.len() < 64 && !(flag.with { value => value.load(.Relaxed) }) {
+        free_cancels.push(move flag)
+    } else {
+        std.sync.Shared.release_atomic(move flag)
+    }
+}
+
+priv fn release_read_lane(move lane: ReadLane, move fast: std.sync.Channel<ReadWork>,
+    move scans: std.sync.Channel<ReadWork>, move replies: std.sync.Channel<ReadReply>) {
+    let ReadLane { pending, free_cancels, wake, .. } = move lane
+    for item in move pending {
+        release_pending(mut free_cancels, move item, true)
+    }
+    for flag in move free_cancels { std.sync.Shared.release_atomic(move flag) }
+    std.sync.Shared.release_atomic(move wake)
+    std.sync.Channel.close_drain(move fast) { move item => discard_read(move item) }
+    std.sync.Channel.close_drain(move scans) { move item => discard_read(move item) }
+    std.sync.Channel.close_drain(move replies) { move item =>
+        let ReadReply { image, .. } = move item
+        branches.release_read_image(move image)
+    }
+}
+
+priv fn forget_read(mut lane: ReadLane, id: ReadId, cancel: bool) -> bool {
+    for i in 0..lane.pending.len() {
+        if lane.pending[i].id == id {
+            let item = lane.pending.swap_remove(i) ?? return false
+            release_pending(mut lane.free_cancels, move item, cancel)
+            return true
+        }
+    }
+    false
+}
+
+priv fn cancel_inflight_read(mut lane: ReadLane, mut c: Client, mut e: transactions.Engine, req_id: u64)
+    -> bool fails { transactions.Error, branches.Error, pgwire.Error } {
+    if !forget_read(mut lane, .{ pid: c.pid, connection: c.conn_gen, request: req_id }, true) { return false }
+    let error = c.session.protocol_error(mut e, "57014", .Query)?
+    send_reply(mut c, error)?
+    true
+}
+
+priv fn on_client_closed_read(mut lane: ReadLane, pid: u32, conn_gen: u64) {
+    for item in lane.pending {
+        if item.id.pid == pid && item.id.connection == conn_gen {
+            item.cancel.with { flag => flag.store(true, .Release) }
+        }
+    }
+}
+
+priv fn drain_read_lane(mut lane: ReadLane, replies: std.sync.Channel<ReadReply>,
+    mut clients: Vec<Client>, mut active: Vec<u64>, slots: Map<u64, u64>,
+    mut e: transactions.Engine, mut poll: std.sys.Poller)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, tls.OpenSsl, commit.Events }
+    fails { std.sys.IoError, branches.Error, pgwire.Error } {
+    // A producer may post between clearing the flag and taking the last
+    // reply. Clear even on an otherwise idle wake so the next request
+    // cannot inherit a consumed notification.
+    lane.wake.with { flag => flag.store(false, .Release) }
+    if lane.outstanding == 0 { return }
+    for i in active {
+        if clients[i].closing && clients[i].query is .Reading(req) {
+            let id = ReadId { pid: clients[i].pid, connection: clients[i].conn_gen, request: req }
+            let _ = forget_read(mut lane, id, true)
+            clients[i].session.disconnect(mut e) ?? ()
+            clients[i].query = .Complete
+        }
+    }
+    while replies.try_recv() is .Ok(reply) {
+        let ReadReply { id, scan, image, query, bytes } = move reply
+        branches.release_read_image(move image)
+        lane.outstanding -= 1
+        if scan { lane.scans -= 1 }
+        if !forget_read(mut lane, id, false) { continue }
+        let .Some(i) = slots.lookup(id.pid.to_u64()) else { continue }
+        if clients[i].conn_gen != id.connection ||
+            !(clients[i].query is .Reading(req) && req == id.request) { continue }
+        let now = if !e.publication_busy() || e.has_listeners() { wall_seconds() } else { 0u64 }
+        if !e.publication_busy() { e.observe(now)? }
+        let box_q = move query
+        let slot = box_q.view_of_mut()
+        clients[i].session.finish_read(mut e, mut slot[0]) ?? fail branches.Error.Corrupt
+        clients[i].read_box = .Some(move box_q)
+        clients[i].query = .Complete
+        let notes: Vec<executor.Notification> = if e.has_listeners() {
+            clients[i].session.take_notifications(mut e, now)
+        } else { [] }
+        if bytes.is_empty() {
+            send_reply(mut clients[i], .{ results: [.Failure(.{ code: "XX000" })], notifications: move notes, state: .Idle })?
+        } else { clients[i].output = pgwire.finish_read_wire(move bytes, notes)? }
+        if !transfer(mut clients[i], true) { clients[i].closing = true; clients[i].output.clear(); discard(mut clients[i].stream) }
+        update_watch(mut clients[i], mut poll)?
+        activate(mut active, mut clients[i], i)
+    }
+}
+
+priv fn dispatch_read(mut lane: ReadLane, fast: std.sync.Channel<ReadWork>, scans: std.sync.Channel<ReadWork>,
+    mut c: Client, mut e: transactions.Engine, branch: u64, concurrent: bool)
+    -> bool needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery } {
+    let .Ok(.Some((.Query(sql), size))) = try pgwire.decode(c.input.view_of()) else { return false }
+    let .Some(planned_point) = c.session.plan_read(sql) else { return false }
+    if planned_point && !concurrent { return false }
+    let pinned = c.session.pin_read(mut e) ?? return false
+    let (cut, image, point, snapshot_stamp) = match move pinned {
+        .Ineligible => return false,
+        .Blocked => {
+            c.cycle.begin_query()
+            c.input.consume(size)
+            c.queued = 0
+            c.query = .Waiting
+            return true
+        },
+        .Ready { cut, image, point, stamp } => (cut, move image, point, stamp),
+    }
+    c.cycle.begin_query()
+    c.input.consume(size)
+    c.queued = 0
+    let scan = !point
+    let box_q = std.mem.replace(mut c.read_box, .None) ?? Box.new(executor.ReadQuery.empty())
+    let slot = box_q.view_of_mut()
+    c.session.fill_read(mut slot[0], snapshot_stamp) ?? {
+        branches.release_read_image(move image)
+        c.closing = true
+        return true
+    }
+    c.req_gen += 1
+    let id = ReadId { pid: c.pid, connection: c.conn_gen, request: c.req_gen }
+    let cancel = lane.free_cancels.pop() ?? std.sync.Shared.new_atomic(false)
+    let work = ReadWork { id, cut, branch, image: move image, cancel: cancel.share(),
+        wake: lane.wake.share(), query: move box_q, scan }
+    lane.pending.push(.{ id, cancel: move cancel })
+    lane.outstanding += 1
+    c.query = .Reading(id.request)
+    // Wake sleeping scan workers for three of every four point lookups.
+    // Once any scan is outstanding keep new points on the reserved queue.
+    lane.turn += 1
+    if work.scan { lane.scans += 1 }
+    let sent = if work.scan || (lane.scans == 0 && lane.turn % 4 != 0) { scans.try_send(move work) }
+        else { fast.try_send(move work) }
+    if move sent is .Err(err) {
+        match move err {
+            .Full { item } | .Closed { item } => discard_read(move item),
+        }
+        let _ = forget_read(mut lane, id, true)
+        lane.outstanding -= 1
+        if scan { lane.scans -= 1 }
+        c.query = .Complete
+        c.closing = true
+    }
+    true
+}
+
+priv fn try_dispatch_parallel_reads(mut lane: ReadLane, fast: std.sync.Channel<ReadWork>,
+    scans: std.sync.Channel<ReadWork>, wal_busy: bool, mut clients: Vec<Client>, active: Vec<u64>,
+    deferred: bool, has_reserved: bool, mut last: u64, mut served_expired: bool,
+    mut schedule: Schedule, mut e: transactions.Engine,
+    mut poll: std.sys.Poller, mut turn: u64) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events, parser.PgQuery }
+    fails { std.sys.IoError, branches.Error } {
+    if !lane.enabled || wal_busy || deferred || has_reserved || lane.outstanding >= 64 { return false }
+    let ready = 0u64
+    let branch: Option<u64> = .None
+    for i in active {
+        let c = clients[i]
+        if c.queued == 0 || c.closing { continue }
+        // Leave contested branch scheduling to next_client.
+        if ready != 0 && branch != c.session.branch_id() { return false }
+        branch = c.session.branch_id()
+        ready += 1
+    }
+    let .Some(id) = branch else { return false }
+    let now = wall_seconds()
+    refresh_schedule(mut schedule, mut e, now)?
+    let .Some(protected) = schedule.live.lookup(id) else { return false }
+    let dispatched = false
+    for i in active {
+        let c = clients[i]
+        if c.queued == 0 || c.closing || !(c.query is .Idle) || c.meter.is_some() || sending(c.output, c.stream) ||
+            c.input.len() == 0 || c.input.view_of()[0] != 'Q' { continue }
+        if e.policy(c.principal) is .Some((_, policy)) && policy.time_limit.is_some() { continue }
+        if c.login.credential() is .Some(login) && e.login(now, login)?.is_none() { continue }
+        if dispatch_read(mut lane, fast, scans, mut clients[i], mut e, id, ready > 1 || lane.outstanding > 0) {
+            turn += 1
+            dispatched = true
+            update_watch(mut clients[i], mut poll)?
+            if lane.outstanding >= 64 { break }
+        }
+    }
+    if dispatched {
+        served_expired = false
+        if protected { last = id }
+    }
+    dispatched
+}

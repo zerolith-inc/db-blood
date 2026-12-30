@@ -137,6 +137,8 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/executor/wave6_roles_reg_inherit_tests.blood", purpose = "Check waiting inheritance discovery, inherited tuple update ordering, foreign temporary child TRUNCATE isolation, role verifier rules, pg_authid access, reciprocal operator drops and regprocedure formatting."),
         impl.file("pkg/executor/wave6_temporal_sequence_tests.blood", purpose = "Compare timetz comparison and binary framing, BC/Julian date boundaries, signed-limit sequence cycling, read-only temporary sequence draws, savepoint sequence RESTART rollback and owned sequence lifetime with PostgreSQL 18.7."),
         impl.file("pkg/executor/wave6_jsonpath_unicode_tests.blood", purpose = "Compare SQL/JSON jsonpath canonicalization and soft input diagnostics, Unicode 16 normalization and builtin collation case mappings and regex classes across permanent and temporary tables with PostgreSQL 18.7."),
+        impl.file("pkg/executor/wave8a_lookup_plan_tests.blood", purpose = "Compare commuted comparisons, complete OR and = ANY probes, BETWEEN and BETWEEN SYMMETRIC three-valued bounds, parameter inference and composite IN deduplication with PostgreSQL 18.7."),
+        impl.file("pkg/executor/wave8b_pushdown_plan_tests.blood", purpose = "Check ordered expression LIMIT pushdown, RLS residual page refills, zero-row constant-folding diagnostics, extremum probes, inner-join partner probes and parameterized page bounds."),
         impl.file("formal/postgres/compat.py", purpose = "Calibrate per-message comparison on separate disposable clusters. Record product trials separately."),
         impl.file("formal/postgres/known.json", purpose = "Require a reviewed signature for each tolerated pair of observations."),
         impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),
@@ -146,7 +148,7 @@ impl.Bind(ref.invariant("sql_observations")) {
     ]
     unverified = [
         impl.Gap { reason = "Compare predicates and ordering that require actual tuple locations or transaction and command IDs. PostgreSQL evaluates these values. The candidate currently rejects such reads with 0A000." },
-        impl.Gap { reason = "The 761 Simple Query messages, 12 policy cases and nine client workflows match PostgreSQL. SQL outside those inputs, including triggers and user-defined functions, is refused with 0A000. Extend the corpus with each added feature and compare the remaining concurrent schedules." }
+        impl.Gap { reason = "The 767 Simple Query messages, 12 policy cases and nine client workflows match PostgreSQL. SQL outside those inputs, including user-defined functions, is refused with 0A000. Extend the corpus with each added feature and compare the remaining concurrent schedules." }
     ]
 }
 
