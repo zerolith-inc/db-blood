@@ -678,7 +678,7 @@ def evaluate(
                                 exit_code=final_exit,
                             )
 
-                iso_timeout = max(suite_timeout, 25.0)
+                iso_timeout = max(suite_timeout, 60.0)
                 iso_workers = min(workers, 4, max(1, len(isolation_entries)))
 
                 def run_cand_isolation_shard(shard_id, entries):

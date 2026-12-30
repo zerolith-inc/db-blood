@@ -210,11 +210,11 @@ priv fn base_index_names(base: [Image], schemas: Map<str, str>) -> Set<str> {
     taken
 }
 
-priv fn index_columns_text(table: catalog.Table, idx: catalog.Index) -> str {
-    if idx.tail.is_empty() { return table.columns[idx.column].name.clone() }
-    let positions: Vec<u64> = [idx.column]
-    for pos in idx.tail { positions.push(pos) }
-    column_list(table, positions)
+priv fn index_columns_value(table: catalog.Table, idx: catalog.Index) -> std.json.Value {
+    if idx.tail.is_empty() { return string_value(table.columns[idx.column].name) }
+    let cols: Vec<std.json.Value> = [string_value(table.columns[idx.column].name)]
+    for pos in idx.tail { cols.push(string_value(table.columns[pos].name)) }
+    array(move cols)
 }
 
 priv fn single_index_edit(tag: str, table_label: str, table: catalog.Table, idx: catalog.Index) -> std.json.Value {
@@ -224,10 +224,13 @@ priv fn single_index_edit(tag: str, table_label: str, table: catalog.Table, idx:
         else if idx.unique { "create_unique_index" }
         else { tag }
     let parts: Vec<std.json.Value> = [string_value(action), string_value(table_label), string_value(local_name(idx.name)),
-        string_value(index_columns_text(table, idx))]
+        index_columns_value(table, idx)]
     if idx.gist { parts.push(string_value("gist")) }
     else if idx.hash { parts.push(string_value("hash")) }
     else if !idx.pattern.is_empty() { parts.push(string_value(idx.pattern)) }
+    if tag != "drop_index" && (idx.lower || idx.nulls_equal || !idx.include.is_empty() || !idx.predicate.is_empty() || idx.deferrable) {
+        parts.push(string_value(index_text(table, idx)))
+    }
     array(move parts)
 }
 
@@ -396,19 +399,11 @@ priv fn adopt_names(base: [Image], target: [Image], schemas: Map<str, str>, surv
         let .Some(at) = by_oid.get_cloned(result[i].id.oid) else { continue }
         if target[at].storage != result[i].storage { continue }
         let (space, _) = relation_parts(result[i].storage)
-        let label = result[i].table.name.clone()
         let current = stored_primary(target[at])
         if primary is .Some(before) && current is .Some(after) && same_primary_key(result[i].table, target[at].table)? && before != after {
-            let dest_pk = relation_name(space, after)
-            if !table_taken.contains(dest_pk) && !index_taken.contains(dest_pk) && pre_labels[i].is_none() {
-                index_taken.insert(dest_pk)
-                rename_edit(mut out, "index", [label.clone(), before, after.clone()])
-                result[i].primary = .Some(after)
-            } else {
-                deferred.push(.{ kind: "index", base_idx: i, sec_pos: .None, is_primary: true,
-                    before: before.clone(), after: after.clone(),
-                    before_full: relation_name(space, before), after_full: dest_pk })
-            }
+            deferred.push(.{ kind: "index", base_idx: i, sec_pos: .None, is_primary: true,
+                before: before.clone(), after: after.clone(),
+                before_full: relation_name(space, before), after_full: relation_name(space, after) })
         }
         let indexes: Map<u32, u64> = Map.new()
         for j in 0..target[at].indexes.len() { indexes.insert(target[at].indexes[j].id.oid, j) }
@@ -418,27 +413,21 @@ priv fn adopt_names(base: [Image], target: [Image], schemas: Map<str, str>, surv
             let before_local = local_name(result[i].indexes[k].index.name)
             let other_local = local_name(other.index.name)
             if other_local == before_local { continue }
-            let dest_idx = relation_name(space, other_local)
-            if !table_taken.contains(dest_idx) && !index_taken.contains(dest_idx) && pre_labels[i].is_none() {
-                index_taken.insert(dest_idx)
-                rename_edit(mut out, "index", [label.clone(), before_local, other_local])
-                result[i].indexes[k].index.name = other.index.name.clone()
-            } else {
-                deferred.push(.{ kind: "index", base_idx: i, sec_pos: .Some(k), is_primary: false,
-                    before: before_local.clone(), after: other_local,
-                    before_full: relation_name(space, before_local), after_full: dest_idx })
-            }
+            deferred.push(.{ kind: "index", base_idx: i, sec_pos: .Some(k), is_primary: false,
+                before: before_local.clone(), after: other_local.clone(),
+                before_full: relation_name(space, before_local), after_full: relation_name(space, other_local) })
         }
     }
     (result, pre_labels, deferred)
 }
 
-priv fn plan_deferred_renames(mut base: Vec<Image>, target: [Image], inherited: Map<str, u64>,
+priv fn plan_deferred_renames(mut base: Vec<Image>, target: [Image], mut inherited: Map<str, u64>,
     pre_labels: [Option<str>], surviving_seqs: Set<str>, move pending: Vec<DeferredRename>)
     -> (Vec<DeferredRename>, Set<u32>, Set<str>) fails { catalog.Error } {
     let planned: Vec<DeferredRename> = []
     let broken_sec_oids: Set<u32> = Set.new()
     let broken_fk_parents: Set<str> = Set.new()
+    let broken_pk_tables: Set<str> = Set.new()
     if pending.is_empty() { return (planned, broken_sec_oids, broken_fk_parents) }
     let occupied: Set<str> = Set.new()
     for seq in surviving_seqs.items_view() { occupied.insert(seq.clone()) }
@@ -472,7 +461,11 @@ priv fn plan_deferred_renames(mut base: Vec<Image>, target: [Image], inherited: 
         } else {
             for idx in 0..pending.len() {
                 if pending[idx].sec_pos.is_some() { break idx }
-            } else { 0u64 }
+            } else {
+                for idx in 0..pending.len() {
+                    if pending[idx].is_primary { break idx }
+                } else { 0u64 }
+            }
         }
         let d = pending.remove(victim) ?? fail catalog.Error.Corrupt
         let _ = occupied.remove(d.before_full)
@@ -483,6 +476,23 @@ priv fn plan_deferred_renames(mut base: Vec<Image>, target: [Image], inherited: 
         } else if d.is_primary {
             mark_recreated_primary(mut base[d.base_idx].table)
             broken_fk_parents.insert(base[d.base_idx].storage.clone())
+            broken_pk_tables.insert(base[d.base_idx].storage.clone())
+        }
+    }
+    if !broken_pk_tables.is_empty() {
+        loop {
+            let changed = false
+            for i in 0..base.len() {
+                if base[i].table.view.is_empty() || !inherited.contains(base[i].storage) { continue }
+                let drop_dep = for src in view_source_names(base[i].table) {
+                    if !inherited.contains(src) || (broken_pk_tables.contains(src) && base[i].table.view.starts_with(QUERY_VIEW)) { break true }
+                } else { false }
+                if drop_dep {
+                    let _ = inherited.remove(base[i].storage)
+                    changed = true
+                }
+            }
+            if !changed { break }
         }
     }
     (planned, broken_sec_oids, broken_fk_parents)
@@ -601,7 +611,7 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
     let (base, pre_labels, pending_renames) = adopt_names(common, target, moved, surviving_seqs, mut items)?
     let inherited = inherited_tables(base, target)
     let (planned_renames, cycle_broken_sec_oids, broken_fk_parents) =
-        plan_deferred_renames(mut base, target, inherited, pre_labels, surviving_seqs, move pending_renames)?
+        plan_deferred_renames(mut base, target, mut inherited, pre_labels, surviving_seqs, move pending_renames)?
     // Release a reference before the key or table that it needs can go.
     for image in target {
         let .Some(i) = inherited.get_cloned(image.storage) else { continue }
@@ -654,9 +664,38 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
     }
     for name in gone { items.prefix.push(array([string_value("drop_schema"), string_value(name)])) }
     for name in created { items.prefix.push(array([string_value("create_schema"), string_value(name)])) }
-    // A view needs the table that it reads.
+    // A view needs the table or view that it reads.
     let order: Vec<u64> = []
-    for view in [false, true] { for i in 0..target.len() { if target[i].table.view.is_empty() != view { order.push(i) } } }
+    let ready_relations: Set<str> = Set.new()
+    for i in 0..target.len() {
+        if target[i].table.view.is_empty() {
+            order.push(i)
+            ready_relations.insert(target[i].storage.clone())
+        } else if inherited.contains(target[i].storage) {
+            ready_relations.insert(target[i].storage.clone())
+        }
+    }
+    let pending_views: Vec<u64> = []
+    for i in 0..target.len() { if !target[i].table.view.is_empty() { pending_views.push(i) } }
+    while !pending_views.is_empty() {
+        let next_views: Vec<u64> = []
+        for i in pending_views {
+            let deps_ok = for src in view_source_names(target[i].table) {
+                if !ready_relations.contains(src) { break false }
+            } else { true }
+            if deps_ok {
+                order.push(i)
+                ready_relations.insert(target[i].storage.clone())
+            } else {
+                next_views.push(i)
+            }
+        }
+        if next_views.len() == pending_views.len() {
+            for i in next_views { order.push(i) }
+            break
+        }
+        pending_views = move next_views
+    }
     let any_delta_table = for image in target {
         if image.table.view.is_empty() && inherited.get_cloned(image.storage) is .Some(i) &&
             common[i].storage == image.storage {
@@ -710,9 +749,14 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
             for field in table.columns {
                 columns.push(column_value(field, .None, .None, table.primary_deferrable, table.primary_deferred, inline_pk)?)
             }
-            let create: Vec<std.json.Value> = [string_value("create_table"), name.clone(), .List { items: columns }]
-            if inline_pk && image.primary is .Some(constraint) { create.push(string_value(constraint)) }
-            items.suffix.push(array(move create))
+            if table.view.starts_with(QUERY_VIEW) {
+                items.suffix.push(array([string_value("create_view"), name.clone(), .List { items: columns },
+                    string_value(table.view[QUERY_VIEW.len()..].clone())]))
+            } else {
+                let create: Vec<std.json.Value> = [string_value("create_table"), name.clone(), .List { items: columns }]
+                if inline_pk && image.primary is .Some(constraint) { create.push(string_value(constraint)) }
+                items.suffix.push(array(move create))
+            }
             if !inline_pk && stored_primary(image) is .Some(pk_name) {
                 items.suffix.push(primary_key_edit(table, pk_name)?)
             }
