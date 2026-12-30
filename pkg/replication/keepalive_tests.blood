@@ -21,3 +21,70 @@ test "idle TCP reuse distinguishes a late reply from clean EOF" {
         assert disconnected(closed)
     }
 }
+
+@tag("live")
+test "pooled Tcp.exchange reuses a clean socket, isolates late or partial replies and never retries after confirmation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, commit.Silent } {
+        provide { Tcp } {
+            let listener = std.sys.Net.listen(.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+            let late_ready: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move late_ready)
+            let probe2_seen: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move probe2_seen)
+            scope {
+                let server_task = fork {
+                    // 1. Two sequential JSON exchanges share one pooled socket; a delayed duplicate poisons it.
+                    let s1 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move s1)
+                    assert receive_line(s1, std.u64.MAX)? == "probe-1"
+                    send_line(s1, "{\"ok\":1}", std.u64.MAX)?
+                    assert receive_line(s1, std.u64.MAX)? == "probe-2"
+                    send_line(s1, "{\"ok\":2}", std.u64.MAX)?
+                    let _ = try probe2_seen.recv()
+                    send_line(s1, "{\"late\":true}", std.u64.MAX)?
+                    let _ = late_ready.send(())
+
+                    // 2. Partial reply followed by EOF fails without pooling the broken socket.
+                    {
+                        let s2 = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move s2)
+                        assert receive_line(s2, std.u64.MAX)? == "probe-4"
+                        std.sys.Net.send(s2, std.bytes.of_str("{\"partial\":"))?
+                    }
+
+                    // 3. Disconnect after echoed confirmation never opens a retry connection.
+                    {
+                        let s3 = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move s3)
+                        let req = receive_line(s3, std.u64.MAX)?
+                        assert req == "decide-1"
+                        send_line(s3, "confirm 0123456789abcdef0123456789abcdef ${fingerprint(req)}", std.u64.MAX)?
+                        let echoed = receive_line(s3, std.u64.MAX)?
+                        assert echoed.starts_with("confirm ")
+                    }
+
+                    // 4. Subsequent fresh exchange connects cleanly on a fourth socket.
+                    let s4 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move s4)
+                    assert receive_line(s4, std.u64.MAX)? == "probe-5"
+                    send_line(s4, "{\"ok\":5}", std.u64.MAX)?
+                }
+                let client_res = try {
+                    assert commit.Events.exchange(address, "probe-1", false, 0)? == "{\"ok\":1}"
+                    assert commit.Events.exchange(address, "probe-2", false, 0)? == "{\"ok\":2}"
+                    let _ = probe2_seen.send(())
+                    let _ = try late_ready.recv()
+                    assert (try commit.Events.exchange(address, "probe-3", false, 0)) is .Err(_)
+                    assert (try commit.Events.exchange(address, "probe-4", false, 0)) is .Err(_)
+                    assert (try commit.Events.exchange(address, "decide-1", true, 0)) is .Err(_)
+                    assert commit.Events.exchange(address, "probe-5", false, 0)? == "{\"ok\":5}"
+                }
+                let server_res = std.tasks.Task.join(move server_task)
+                server_res?
+                client_res?
+            }
+        }
+    }
+}

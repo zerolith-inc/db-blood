@@ -1,0 +1,407 @@
+namespace zerolith
+
+priv struct SqlClient {
+    fd: std.os.Fd,
+    pid: u32,
+    key: u32,
+    buf: std.bytes.Bytes,
+}
+
+priv struct ServerProbeState {
+    listening_sent: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    wal_syncs: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    fail_after_published: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    fail_on_written: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    gate_arm: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    cancel_armed: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    cancel_pid: std.sync.Atomic<u32> = std.sync.Atomic.new(0),
+    cancel_key: std.sync.Atomic<u32> = std.sync.Atomic.new(0),
+}
+
+priv fn release_probe(move probe: std.sync.Shared<ServerProbeState>) {
+    std.sync.Shared.release(move probe)
+}
+
+priv fn read_backend_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<(u8, Vec<u8>)>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    while buf.len() < 5 {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if n == 0 {
+            if buf.len() == 0 { return .None }
+            fail std.sys.io(.UnexpectedEof, "sql frame header")
+        }
+    }
+    let tag = buf.view_of()[0]
+    let size = std.bytes.load_u32_be(buf.view_of(), 1).to_u64()
+    if size < 4 { fail std.sys.io(.Invalid, "sql frame length") }
+    while buf.len() < 1 + size {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "sql frame body") }
+    }
+    let body = buf.view_of()[5..1 + size].to_vec()
+    buf.consume(1 + size)
+    .Some((tag, move body))
+}
+
+priv fn send_query_frame(fd: std.os.Fd, sql: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame: Vec<u8> = ['Q', 0, 0, 0, 0]
+    frame.push_str(sql)
+    frame.push(0)
+    frame.put_u32_be(1, (frame.len() - 1).to_u32())
+    std.sys.Net.send(fd, frame)?
+}
+
+priv fn read_until_ready(mut c: SqlClient) -> Vec<(u8, Vec<u8>)>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let frames: Vec<(u8, Vec<u8>)> = []
+    loop {
+        let .Some((tag, body)) = read_backend_frame(c.fd, mut c.buf)? else {
+            fail std.sys.io(.UnexpectedEof, "missing ReadyForQuery")
+        }
+        let done = tag == 'Z'
+        frames.push((tag, move body))
+        if done { return move frames }
+    }
+}
+
+priv fn sqlstate_of(frames: [(u8, Vec<u8>)]) -> Option<str> {
+    for (tag, body) in frames {
+        if tag != 'E' { continue }
+        let at = 0u64
+        while at < body.len() && body[at] != 0 {
+            let field = body[at]
+            at += 1
+            let start = at
+            while at < body.len() && body[at] != 0 { at += 1 }
+            if field == 'C' {
+                if (try std.text.from_utf8_slice(body[start..at])) is .Ok(code) {
+                    return .Some(code.clone())
+                }
+            }
+            if at < body.len() { at += 1 }
+        }
+    }
+    .None
+}
+
+priv fn command_tags(frames: [(u8, Vec<u8>)]) -> Vec<str> fails { std.Malformed } {
+    let tags: Vec<str> = []
+    for (tag, body) in frames {
+        if tag == 'C' && !body.is_empty() {
+            tags.push(std.text.from_utf8_slice(body[..body.len() - 1])?.clone())
+        }
+    }
+    move tags
+}
+
+priv fn connect_sql(port: u16, password: str, salt_b64: str, iterations: u32) -> SqlClient
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let startup: Vec<u8> = [0, 0, 0, 0, 0, 3, 0, 0]
+    startup.push_str("user\0postgres\0database\0main\0\0")
+    startup.put_u32_be(0, startup.len().to_u32())
+    std.sys.Net.send(fd, startup)?
+
+    let .Some((r1_tag, r1_body)) = read_backend_frame(fd, mut buf)? else {
+        fail std.sys.io(.UnexpectedEof, "missing SASL offer")
+    }
+    if r1_tag != 'R' || std.bytes.load_u32_be(r1_body, 0) != 10 {
+        fail std.sys.io(.Invalid, "unexpected SASL offer")
+    }
+    let bare = "n=,r=clientnonce123456"
+    let first_msg = "n,,$bare"
+    let sasl_init: Vec<u8> = ['p', 0, 0, 0, 0]
+    sasl_init.push_str("SCRAM-SHA-256\0")
+    sasl_init.push_u32_be(first_msg.len().to_u32())
+    sasl_init.push_str(first_msg)
+    sasl_init.put_u32_be(1, (sasl_init.len() - 1).to_u32())
+    std.sys.Net.send(fd, sasl_init)?
+
+    let .Some((r2_tag, r2_body)) = read_backend_frame(fd, mut buf)? else {
+        fail std.sys.io(.UnexpectedEof, "missing SASL challenge")
+    }
+    if r2_tag != 'R' || std.bytes.load_u32_be(r2_body, 0) != 11 {
+        fail std.sys.io(.Invalid, "unexpected SASL challenge")
+    }
+    let .Ok(raw_first) = try std.text.from_utf8_slice(r2_body[4..]) else {
+        fail std.sys.io(.Invalid, "malformed challenge")
+    }
+    let server_first = raw_first.clone()
+    let parts = std.text.split(server_first, ",")
+    let .Ok(nonce) = try std.text.strip_prefix(parts[0], "r=") else {
+        fail std.sys.io(.Invalid, "missing server nonce")
+    }
+    let .Ok(salt) = try std.enc.base64_decode_vec(salt_b64, .Standard) else {
+        fail std.sys.io(.Invalid, "malformed salt")
+    }
+    let .Ok(salted) = try std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(password), salt, iterations, 32) else {
+        fail std.sys.io(.Invalid, "pbkdf2")
+    }
+    let client_key = std.crypto.hmac_sha256(salted, "Client Key")
+    let stored_key = std.crypto.sha256(client_key)
+    let without_proof = "c=biws,r=$nonce"
+    let transcript = std.bytes.of_str("$bare,$server_first,$without_proof")
+    let signature = std.crypto.hmac_sha256(stored_key, transcript)
+    let proof: [u8; 32] = [0; 32]
+    for i in 0..32 { proof[i] = client_key[i] ^ signature[i] }
+    let final_msg = "$without_proof,p=${std.enc.base64_str(proof, .Standard)}"
+    let sasl_final: Vec<u8> = ['p', 0, 0, 0, 0]
+    sasl_final.push_str(final_msg)
+    sasl_final.put_u32_be(1, (sasl_final.len() - 1).to_u32())
+    std.sys.Net.send(fd, sasl_final)?
+
+    let pid = 0u32
+    let key = 0u32
+    loop {
+        let .Some((tag, body)) = read_backend_frame(fd, mut buf)? else {
+            fail std.sys.io(.UnexpectedEof, "login EOF")
+        }
+        if tag == 'K' && body.len() == 8 {
+            pid = std.bytes.load_u32_be(body, 0)
+            key = std.bytes.load_u32_be(body, 4)
+        }
+        if tag == 'Z' { break }
+    }
+    .{ fd, pid, key, buf }
+}
+
+priv layer GroupProbe(
+    port: u16,
+    entered_ch: std.sync.Channel<()>,
+    release_ch: std.sync.Channel<()>,
+    move probe: std.sync.Shared<ServerProbeState>
+): commit.Events needs { std.sys.Net } {
+    defer release_probe(move probe)
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "before" {
+            if (probe.with { s => s.fail_on_written.load(.Acquire) }) {
+                fail std.sys.io(.Invalid, "injected WAL group flush failure")
+            }
+            if (probe.with { s => s.gate_arm.swap(false, .AcqRel) }) {
+                let _ = entered_ch.send(())
+                let _ = try release_ch.recv()
+            } else if (probe.with { s => s.cancel_armed.swap(false, .AcqRel) }) {
+                let pid = probe.with { s => s.cancel_pid.load(.Acquire) }
+                let key = probe.with { s => s.cancel_key.load(.Acquire) }
+                if (try std.sys.Net.connect(.localhost(port), .None)) is .Ok(cancel_fd) {
+                    let pkt: Vec<u8> = []
+                    pkt.push_u32_be(16)
+                    pkt.push_u32_be(80877102)
+                    pkt.push_u32_be(pid)
+                    pkt.push_u32_be(key)
+                    let _ = try std.sys.Net.send(cancel_fd, pkt)
+                    std.sys.Net.close_quiet(move cancel_fd)
+                }
+            }
+        }
+        if stage == "wal_synced" {
+            probe.with { s => let _ = s.wal_syncs.fetch_add(1, .AcqRel) }
+        }
+        if stage == "published" && (probe.with { s => s.fail_after_published.swap(false, .AcqRel) }) {
+            probe.with { s => s.fail_on_written.store(true, .Release) }
+        }
+    }
+}
+
+priv layer ListeningFs(
+    listening_ch: std.sync.Channel<()>,
+    move probe: std.sync.Shared<ServerProbeState>
+): std.sys.Fs needs { std.sys.Fs } {
+    defer release_probe(move probe)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/dev/null" && !(probe.with { s => s.listening_sent.swap(true, .AcqRel) }) {
+            let _ = listening_ch.send(())
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn stage_concurrent_pair(
+    mut ctl: SqlClient,
+    a_fd: std.os.Fd,
+    a_sql: str,
+    b_fd: std.os.Fd,
+    b_sql: str,
+    entered_ch: std.sync.Channel<()>,
+    release_ch: std.sync.Channel<()>,
+    probe: std.sync.Shared<ServerProbeState>,
+    arm_cancel: bool,
+    fail_next_write: bool
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    probe.with { s => s.gate_arm.store(true, .Release) }
+    send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
+    let _ = try entered_ch.recv()
+    // While the reactor is paused inside ctl's commit flush, deliver both A and B
+    // frames to their sockets so the very next intake queues both together.
+    send_query_frame(a_fd, a_sql)?
+    send_query_frame(b_fd, b_sql)?
+    if arm_cancel {
+        probe.with { s => s.cancel_armed.store(true, .Release) }
+    }
+    if fail_next_write {
+        probe.with { s => s.fail_after_published.store(true, .Release) }
+    }
+    let _ = release_ch.send(())
+    let _ = read_until_ready(mut ctl)?
+}
+
+priv fn run_test_clients(
+    port: u16,
+    password: str,
+    salt_b64: str,
+    iterations: u32,
+    listening_ch: std.sync.Channel<()>,
+    entered_ch: std.sync.Channel<()>,
+    release_ch: std.sync.Channel<()>,
+    probe: std.sync.Shared<ServerProbeState>
+) needs { std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError } {
+    let _ = try listening_ch.recv()
+    let ctl = connect_sql(port, password, salt_b64, iterations)?
+    defer std.sys.Net.close_quiet(move ctl.fd)
+    let a = connect_sql(port, password, salt_b64, iterations)?
+    defer std.sys.Net.close_quiet(move a.fd)
+    let b = connect_sql(port, password, salt_b64, iterations)?
+    defer std.sys.Net.close_quiet(move b.fd)
+
+    send_query_frame(a.fd, "CREATE TABLE ctl_gate(id bigint PRIMARY KEY, v bigint); INSERT INTO ctl_gate VALUES (1, 0); CREATE TABLE items(id bigint PRIMARY KEY, tag text); CREATE INDEX items_tag_idx ON items(tag)")?
+    let .Ok(created_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "create tags") }
+    assert created_tags == ["CREATE TABLE", "INSERT 0 1", "CREATE TABLE", "CREATE INDEX"]
+
+    // 1. Two concurrent SQL client writes share a single WAL durability sync.
+    stage_concurrent_pair(
+        mut ctl,
+        a.fd, "INSERT INTO items VALUES (1, 'alpha')",
+        b.fd, "INSERT INTO items VALUES (2, 'beta')",
+        entered_ch, release_ch, probe, false, false
+    )?
+    let .Ok(a_ins) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "insert a") }
+    let .Ok(b_ins) = try command_tags(read_until_ready(mut b)?) else { fail std.sys.io(.Invalid, "insert b") }
+    assert a_ins == ["INSERT 0 1"]
+    assert b_ins == ["INSERT 0 1"]
+    // Setup (1 sync) + ctl_gate step 1 (1 sync) + shared A+B group (1 sync) = 3 total syncs,
+    // whereas ungrouped A and B would have required 4 total syncs.
+    assert (probe.with { s => s.wal_syncs.load(.Acquire) }) == 3
+
+    // 2. A CancelRequest arriving during A's execution cancels B's queued UPDATE before it runs.
+    // A's explicit COMMIT flushes mid-query (firing cancel_armed while A is still in service_frame),
+    // and A's trailing UPDATE stages 1 group commit so the loop reaches the inter-client poll guard.
+    probe.with { s =>
+        s.cancel_pid.store(b.pid, .Release)
+        s.cancel_key.store(b.key, .Release)
+    }
+    stage_concurrent_pair(
+        mut ctl,
+        a.fd, "BEGIN; UPDATE items SET tag = 'alpha_2' WHERE id = 1; COMMIT; UPDATE ctl_gate SET v = v + 1 WHERE id = 1",
+        b.fd, "UPDATE items SET tag = 'beta_cancelled' WHERE id = 2",
+        entered_ch, release_ch, probe, true, false
+    )?
+    let .Ok(a_upd) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "update a") }
+    assert a_upd == ["BEGIN", "UPDATE 1", "COMMIT", "UPDATE 1"]
+    assert sqlstate_of(read_until_ready(mut b)?) == .Some("57014")
+
+    // 3. If the shared WAL flush fails, neither client socket receives an acknowledgment.
+    stage_concurrent_pair(
+        mut ctl,
+        a.fd, "INSERT INTO items VALUES (3, 'unflushed_a')",
+        b.fd, "INSERT INTO items VALUES (4, 'unflushed_b')",
+        entered_ch, release_ch, probe, false, true
+    )?
+    assert read_backend_frame(a.fd, mut a.buf)?.is_none()
+    assert read_backend_frame(b.fd, mut b.buf)?.is_none()
+}
+
+priv fn free_loopback_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let probe_listener = std.sys.Net.listen(.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move probe_listener)
+    std.sys.Net.local_port(probe_listener)?
+}
+
+@tag("live")
+test "server batches concurrent SQL commits under one sync, withholds acks on flush failure, yields to cancellation and recovers indexes" {
+    provide {
+        runtime.Live,
+        httpwire.Http, tls.OpenSsl,
+        parser.PgQuery, executor.Pglz, runtime.ArchiveWorker
+    } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("db")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let (password, verifier_line) = pgwire.mint()?
+        let verifier = pgwire.Verifier.parse(verifier_line)?
+        let v_parts = std.text.split(std.text.trim_end(verifier_line), "$$")
+        let v_params = std.text.split(v_parts[1], ":")
+        let iterations = std.num.parse_u32(v_params[0]) ?? 4096
+        let salt_b64 = v_params[1].clone()
+
+        let port = free_loopback_port()?
+        let probe = std.sync.Shared.new(ServerProbeState {})
+        defer release_probe(move probe)
+        let listening_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move listening_ch)
+        let entered_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move entered_ch)
+        let release_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move release_ch)
+        let database: types.DatabaseId = .{ bytes: [9; 16] }
+
+        let network = Network { host: std.sys.IpAddr.parse("127.0.0.1")?, port }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let work: std.sync.Channel<ArchiveWork> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move work)
+        let replies: std.sync.Channel<ArchiveReply> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move replies)
+        let progress = ArchiveProgress {}
+        defer close_progress(move progress)
+
+        provide {
+            GroupProbe(port, entered_ch, release_ch, move probe.share()),
+            ListeningFs(listening_ch, move probe.share())
+        } {
+            let local = provide { commit.Silent } { host.Local.open_profile(root, .Local)? }
+            defer host.Local.close(move local)
+            let db_id = local.database
+            database = db_id
+            let operator = command.Context { database: std.enc.hex_str(db_id.bytes), principal: "postgres" }
+            scope {
+                let clients_task = fork {
+                    let client_probe = probe.share()
+                    defer release_probe(move client_probe)
+                    run_test_clients(port, password, salt_b64, iterations, listening_ch, entered_ch, release_ch, client_probe)?
+                }
+                let server_outcome: Option<()> = try serve_sql(mut local.engine, false, network, .None, signals, verifier, operator, .None, work, replies, mut progress, false)
+                std.tasks.Task.join(move clients_task)?
+                assert server_outcome.is_none()
+            }
+        }
+
+        // 4. Reopen after the aborted group flush: committed rows and secondary indexes match the acknowledged prefix.
+        provide { commit.Silent } {
+            let recovered = host.Local.open_profile(root, .Local)?
+            defer host.Local.close(move recovered)
+            assert recovered.database == database
+            let now = wall_seconds()
+            let s = executor.Session.new(0)
+            let heap = s.query(mut recovered.engine, now, "SELECT id, tag FROM items ORDER BY id")?
+            let .Rows { rows: heap_rows, .. } = heap.results[0] else { assert false; return }
+            assert heap_rows == [[.Some("1"), .Some("alpha_2")], [.Some("2"), .Some("beta")]]
+
+            let idx = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'alpha_2'")?
+            let .Rows { rows: idx_rows, .. } = idx.results[0] else { assert false; return }
+            assert idx_rows == [[.Some("1")]]
+
+            let idx_kept = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'beta'")?
+            let .Rows { rows: kept_rows, .. } = idx_kept.results[0] else { assert false; return }
+            assert kept_rows == [[.Some("2")]]
+
+            let idx_cancelled = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'beta_cancelled'")?
+            let .Rows { rows: cancelled_rows, .. } = idx_cancelled.results[0] else { assert false; return }
+            assert cancelled_rows.is_empty()
+            s.disconnect(mut recovered.engine)?
+        }
+    }
+}

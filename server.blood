@@ -865,6 +865,14 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
     let slots: Map<u64, u64> = Map.new()
     let schedule = Schedule {}
     let slot: Option<Reserved> = .None
+    defer {
+        if std.mem.replace(mut slot, .None) is .Some(r) {
+            close_socket(r.client.fd, mut r.client.stream)
+        }
+        for i in 0..clients.len() {
+            close_socket(clients[i].fd, mut clients[i].stream)
+        }
+    }
     // Keep a descriptor for cancellation separate from the WAL spare.
     // Releasing it lets accept retry under a lower soft limit. Capacity
     // may change again before that retry or a later queued connection.
@@ -989,6 +997,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     if k != j && !clients[k].closing && clients[k].queued != 0 { break true }
                 } else { false })
                 let steps = 0u64
+                let intake_ready = false
                 while !other_branch_contended && (!same_branch_contended || steps < 5) &&
                     granted && tag.is_some() && tag != .Some('S') && tag != .Some('H') &&
                     !clients[j].closing && clients[j].query is .Complete &&
@@ -1000,13 +1009,16 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                         // diagnostic. Keep timed work on its own send cycle.
                         if metered(clients[j]) && engine.policy(clients[j].principal) is .Some((_, policy)) &&
                             policy.time_limit.is_some() { break }
-                        if same_branch_contended || deferred || slot.is_some() ||
-                            poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? ||
-                            clients[j].closing { break }
+                        if same_branch_contended || deferred || slot.is_some() { break }
+                        if poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? {
+                            intake_ready = true
+                            break
+                        }
+                        if clients[j].closing { break }
                         let other = for event in events {
                             if event.token.raw != clients[j].pid.to_u64() { break true }
                         } else { false }
-                        if other { break }
+                        if other { intake_ready = true; break }
                     }
                     clients[j].query = .Idle
                     if !service_frame(mut clients[j], mut engine)? { break }
@@ -1017,9 +1029,17 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     served_expired = current_expired
                     if branch is .Some(id) { last = id }
                 }
-                if replicated || !granted || deferred || slot.is_some() ||
+                if replicated || !granted || deferred || slot.is_some() || intake_ready ||
                     clients[j].meter.is_some() || clients[j].input.len() != 0 ||
                     engine.staged_commits() == 0 || engine.staged_commits() >= 32 {
+                    break
+                }
+                // Yield immediately to intake when any startup socket is open
+                // or a new connection (including CancelRequest) arrives.
+                let pending_startup = for m in active {
+                    if !clients[m].closing && !clients[m].login.ready() { break true }
+                } else { false }
+                if pending_startup || poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? {
                     break
                 }
                 let next_expired = served_expired
@@ -1042,11 +1062,12 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             let _ = maintain(mut engine, now)?
         }
     }
-    if slot is .Some(r) { close_client(mut r.client, mut engine, mut poll) }
+    if std.mem.replace(mut slot, .None) is .Some(r) { close_client(mut r.client, mut engine, mut poll) }
     for i in 0..clients.len() {
         let _ = tick_meter(mut clients[i], mut engine, true) ?? false
         close_client(mut clients[i], mut engine, mut poll)
     }
+    clients.clear()
     // A clean stop has no outstanding work to charge on the next start.
     engine.settle_idle() ?? ()
 }
