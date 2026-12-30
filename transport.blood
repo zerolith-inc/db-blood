@@ -207,9 +207,7 @@ priv fn release_read_lane(move lane: ReadLane, move fast: std.sync.Channel<ReadW
     move scans: std.sync.Channel<ReadWork>, move replies: std.sync.Channel<ReadReply>) {
     let ReadLane { pending, free_cancels, wake, .. } = move lane
     for item in move pending {
-        let PendingRead { cancel: flag, .. } = move item
-        flag.with { value => value.store(true, .Release) }
-        std.sync.Shared.release_atomic(move flag)
+        release_pending(mut free_cancels, move item, true)
     }
     for flag in move free_cancels { std.sync.Shared.release_atomic(move flag) }
     std.sync.Shared.release_atomic(move wake)
@@ -293,10 +291,20 @@ priv fn dispatch_read(mut lane: ReadLane, fast: std.sync.Channel<ReadWork>, scan
     let .Some(planned_point) = c.session.plan_read(sql) else { return false }
     if planned_point && !concurrent { return false }
     let pinned = c.session.pin_read(mut e) ?? return false
+    let (cut, image, point, snapshot_stamp) = match move pinned {
+        .Ineligible => return false,
+        .Blocked => {
+            c.cycle.begin_query()
+            c.input.consume(size)
+            c.queued = 0
+            c.query = .Waiting
+            return true
+        },
+        .Ready { cut, image, point, stamp } => (cut, move image, point, stamp),
+    }
     c.cycle.begin_query()
     c.input.consume(size)
     c.queued = 0
-    let .Some((cut, image, point, snapshot_stamp)) = move pinned else { c.query = .Waiting; return true }
     let scan = !point
     let box_q = std.mem.replace(mut c.read_box, .None) ?? Box.new(executor.ReadQuery.empty())
     let slot = box_q.view_of_mut()
@@ -334,7 +342,8 @@ priv fn dispatch_read(mut lane: ReadLane, fast: std.sync.Channel<ReadWork>, scan
 
 priv fn try_dispatch_parallel_reads(mut lane: ReadLane, fast: std.sync.Channel<ReadWork>,
     scans: std.sync.Channel<ReadWork>, wal_busy: bool, mut clients: Vec<Client>, active: Vec<u64>,
-    deferred: bool, has_reserved: bool, mut e: transactions.Engine,
+    deferred: bool, has_reserved: bool, mut last: u64, mut served_expired: bool,
+    mut schedule: Schedule, mut e: transactions.Engine,
     mut poll: std.sys.Poller, mut turn: u64) -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events, parser.PgQuery }
     fails { std.sys.IoError, branches.Error } {
@@ -351,6 +360,8 @@ priv fn try_dispatch_parallel_reads(mut lane: ReadLane, fast: std.sync.Channel<R
     }
     let .Some(id) = branch else { return false }
     let now = wall_seconds()
+    refresh_schedule(mut schedule, mut e, now)?
+    let .Some(protected) = schedule.live.lookup(id) else { return false }
     let dispatched = false
     for i in active {
         let c = clients[i]
@@ -364,6 +375,10 @@ priv fn try_dispatch_parallel_reads(mut lane: ReadLane, fast: std.sync.Channel<R
             update_watch(mut clients[i], mut poll)?
             if lane.outstanding >= 64 { break }
         }
+    }
+    if dispatched {
+        served_expired = false
+        if protected { last = id }
     }
     dispatched
 }

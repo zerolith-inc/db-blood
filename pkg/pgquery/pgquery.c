@@ -367,9 +367,37 @@ static bool statement(Tape *t, Node *n) {
 
 // A miss projects the original entire tree to JSON in the same context.
 // Error strings, stderr and the result buffer follow pg_query_free_parse_result.
-PgQueryParseResult zdb_parse_tape(const char *sql, uint64_t *size) {
+static char *copy_cstr(const unsigned char *sql, size_t len, char *stack_buf, size_t stack_cap) {
+    char *buf = len < stack_cap ? stack_buf : (char *)malloc(len + 1);
+    if (!buf) return NULL;
+    if (len) memcpy(buf, sql, len);
+    buf[len] = '\0';
+    return buf;
+}
+
+PgQueryParseResult zdb_parse_slice(const unsigned char *sql, size_t len) {
+    char scratch[4096];
+    char *cstr = copy_cstr(sql, len, scratch, sizeof(scratch));
+    if (!cstr) {
+        PgQueryParseResult empty = {0};
+        return empty;
+    }
+    PgQueryParseResult res = pg_query_parse(cstr);
+    if (cstr != scratch) free(cstr);
+    return res;
+}
+
+PgQueryParseResult zdb_parse_tape(const unsigned char *raw_sql, size_t raw_len, uint64_t *size) {
+    char scratch[4096];
+    char *sql = copy_cstr(raw_sql, raw_len, scratch, sizeof(scratch));
+    if (!sql) {
+        *size = 0;
+        PgQueryParseResult empty = {0};
+        return empty;
+    }
     void *ctx = pg_query_enter_memory_context();
     RawParse parsed = pg_query_raw_parse(sql, PG_QUERY_PARSE_DEFAULT);
+    if (sql != scratch) free(sql);
     PgQueryParseResult result = { NULL, parsed.stderr_buffer, parsed.error };
     *size = 0;
     if (!parsed.error) {

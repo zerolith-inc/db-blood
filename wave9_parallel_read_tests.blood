@@ -55,7 +55,7 @@ test "parallel read executes a fixed cut while another session commits and honor
         let _ = owner.query(mut e, 0, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT INTO t VALUES(1,10),(2,20)")?
         let sql = "SELECT sum(v) FROM t"
         let _ = s.plan_read(sql) ?? fail NotFound {}
-        let .Some((cut, image, _, stamp)) = s.pin_read(mut e)? else { fail NotFound {} }
+        let .Ready { cut, image, stamp, .. } = s.pin_read(mut e)? else { fail NotFound {} }
         defer branches.release_read_image(move image)
         let q = executor.ReadQuery.empty()
         s.fill_read(mut q, stamp)?
@@ -71,7 +71,7 @@ test "parallel read executes a fixed cut while another session commits and honor
         s.finish_read(mut e, mut q)?
         assert owner.query(mut e, 0, "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE")?.state is .InTrans
         let _ = s.plan_read(sql) ?? fail NotFound {}
-        if s.pin_read(mut e)? is .Some((_, other, _, _)) {
+        if s.pin_read(mut e)? is .Ready { image: other, .. } {
             branches.release_read_image(move other)
             fail NotFound {}
         }
@@ -208,5 +208,105 @@ test "cold inline runs authenticate absent keys and empty ranges" {
         assert rows?.is_empty()
         assert (image.with { im => try im.verify(empty, mut fresh, flag) }) is .Err(.Corrupt)
         db.finish(reader)?
+    }
+}
+
+@tag("native")
+test "parallel read revalidates each cached table independently after DDL on another table" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let owner = executor.Session.new(0)
+        let reader = executor.Session.new(0)
+        let _ = owner.query(mut e, 0, "CREATE TABLE a(id int PRIMARY KEY, v int); CREATE TABLE b(id int PRIMARY KEY, v int); INSERT INTO a VALUES(1,10); INSERT INTO b VALUES(1,20)")?
+        let _ = reader.query(mut e, 0, "SELECT * FROM a WHERE id=1")?
+        let _ = reader.query(mut e, 0, "SELECT * FROM b WHERE id=1")?
+        let _ = owner.query(mut e, 0, "ALTER TABLE a ADD COLUMN c int DEFAULT 7")?
+        let worker = transactions.Engine.read_worker()
+        defer transactions.Engine.close(move worker)
+        let cache = branches.ReadCache.new()
+        let q = executor.ReadQuery.empty()
+        let cases: Vec<(str, Vec<Vec<Option<str>>>)> = [
+            ("SELECT v FROM b WHERE id=1", [[.Some("20")]]),
+            ("SELECT c FROM a WHERE id=1", [[.Some("7")]]),
+            ("SELECT * FROM a WHERE id=1", [[.Some("1"), .Some("10"), .Some("7")]]),
+        ]
+        for (sql, expected) in cases {
+            let _ = reader.plan_read(sql) ?? fail NotFound {}
+            let .Ready { cut, image, stamp, .. } = reader.pin_read(mut e)? else { fail NotFound {} }
+            defer branches.release_read_image(move image)
+            reader.fill_read(mut q, stamp)?
+            let reply = worker.run_read(0, cut, image.share(), std.sync.Shared.new_atomic(false), mut cache) { mut w, tx =>
+                q.execute(mut w, 0, tx)
+            }?
+            reader.finish_read(mut e, mut q)?
+            let .Rows { rows, .. } = reply.results[0] else { fail NotFound {} }
+            assert rows == expected
+        }
+        assert owner.query(mut e, 0, "CREATE VIEW av AS SELECT id, c + 0 AS c FROM a")?.results == [.Command("CREATE VIEW")]
+        assert owner.query(mut e, 0, "BEGIN; LOCK TABLE a IN ACCESS EXCLUSIVE MODE")?.state is .InTrans
+        let _ = reader.plan_read("SELECT * FROM av") ?? fail NotFound {}
+        if reader.pin_read(mut e)? is .Ready { image: other, .. } {
+            branches.release_read_image(move other)
+            fail NotFound {}
+        }
+        assert reader.query(mut e, 0, "SELECT * FROM av")?.waiting
+        let _ = owner.query(mut e, 0, "ROLLBACK")?
+        assert reader.resume(mut e, 0)?.results[0] is .Rows { rows: view_rows, .. } && view_rows == [[.Some("1"), .Some("7")]]
+    }
+}
+
+@tag("native")
+test "live read workers execute concurrent scan and point requests across threads" {
+    provide { runtime.Live, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = transactions.Engine.new(branches.Database.open(path, .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let a = read_client(1, "SELECT sum(id) FROM t")
+        let b = read_client(2, "SELECT id FROM t WHERE id=2")
+        let _ = b.session.query(mut e, 0, "CREATE TABLE t(id int PRIMARY KEY); INSERT INTO t VALUES(1),(2),(3),(4)")?
+        let _ = b.session.query(mut e, 0, "SELECT id FROM t WHERE id=2")?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let w0 = std.sys.Poller.waker(mut poll, .{ raw: WAL_WAKE_TOKEN })?
+        defer std.sys.Waker.release(move w0)
+        let w1 = std.sys.Poller.waker(mut poll, .{ raw: WAL_WAKE_TOKEN })?
+        defer std.sys.Waker.release(move w1)
+        let (lane, fast, scans, replies) = open_read_lane(false, true)
+        defer release_read_lane(move lane, move fast, move scans, move replies)
+        let c0 = read_worker_context(lane, 0)
+        let c1 = read_worker_context(lane, 1)
+        scope {
+            let t0 = fork { run_read_worker(c0, w0, fast, scans, replies) }
+            defer std.tasks.Task.join_ok(move t0)
+            let t1 = fork { run_read_worker(c1, w1, fast, scans, replies) }
+            defer std.tasks.Task.join_ok(move t1)
+            defer stop_read_lane(fast, scans)
+            assert dispatch_read(mut lane, fast, scans, mut a, mut e, 0, true)
+            assert dispatch_read(mut lane, fast, scans, mut b, mut e, 0, true)
+            let seen_scan = false
+            let seen_point = false
+            for _ in 0..2 {
+                let r = replies.recv()?
+                assert forget_read(mut lane, r.id, false)
+                let frames = decode_wire_frames(r.bytes)?
+                if r.scan {
+                    seen_scan = true
+                    assert r.id.pid == a.pid && frames[1] == ('D', [0,1,0,0,0,2,'1','0'])
+                    let rq = r.query.take()
+                    a.session.finish_read(mut e, mut rq)?
+                } else {
+                    seen_point = true
+                    assert r.id.pid == b.pid && frames[1] == ('D', [0,1,0,0,0,1,'2'])
+                    let rq = r.query.take()
+                    b.session.finish_read(mut e, mut rq)?
+                }
+            }
+            assert seen_scan && seen_point
+        }
     }
 }

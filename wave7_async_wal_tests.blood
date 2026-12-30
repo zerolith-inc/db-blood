@@ -15,7 +15,7 @@ priv fn release_wal_probe(move probe: std.sync.Shared<WalProbe>) {
 }
 
 priv layer PausedWal(listening: std.sync.Channel<()>, entered: std.sync.Channel<()>,
-    move probe: std.sync.Shared<WalProbe>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    unblock: std.sync.Channel<()>, move probe: std.sync.Shared<WalProbe>): std.sys.Fs needs { std.sys.Fs } {
     defer release_wal_probe(move probe)
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         if path == "/dev/null" && !(probe.with { p => p.listening.swap(true, .AcqRel) }) {
@@ -33,7 +33,7 @@ priv layer PausedWal(listening: std.sync.Channel<()>, entered: std.sync.Channel<
             let _ = probe.with { p => p.syncs.fetch_add(1, .AcqRel) }
             if (probe.with { p => p.pause.swap(false, .AcqRel) }) {
                 let _ = entered.send(())
-                std.sys.Clock.sleep(std.time.millis(150))
+                let _ = try unblock.recv()
             }
             if (probe.with { p => p.fail_sync.swap(false, .AcqRel) }) {
                 fail std.sys.io(.Other { code: std.os.EIO }, "WAL sync")
@@ -53,8 +53,9 @@ priv fn wal_read_value(mut c: SqlClient, expected: u8)
 }
 
 priv fn wal_clients(port: u16, password: str, salt: str, iterations: u32,
-    listening: std.sync.Channel<()>, entered: std.sync.Channel<()>, probe: std.sync.Shared<WalProbe>)
-    needs { std.sys.Net, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    listening: std.sync.Channel<()>, entered: std.sync.Channel<()>,
+    unblock: std.sync.Channel<()>, probe: std.sync.Shared<WalProbe>)
+    needs { std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
     let _ = try listening.recv()
     let departing = connect_sql(port, password, salt, iterations)?
     defer std.sys.Net.close_quiet(move departing.fd)
@@ -77,14 +78,16 @@ priv fn wal_clients(port: u16, password: str, salt: str, iterations: u32,
     // Removing an earlier slot moves the committing socket in the dense vector.
     std.sys.Net.send(departing.fd, ['X', 0, 0, 0, 4])?
     for i in 0..8 { send_query_frame(writers[i].fd, "UPDATE pipeline SET v=v+1 WHERE k=${i+1}")? }
-    let start = std.sys.Clock.now()
+    // Both Simple and Extended reads must return the prior cut while sync is gated.
     wal_read_value(mut reader, '0')?
-    let elapsed = std.sys.Clock.now() - start
     let extended = extended_packet("SELECT v FROM pipeline WHERE k=0")
     extended.push('S')
     extended.push_u32_be(4)
     std.sys.Net.send(reader.fd, extended)?
     let response = read_until_ready(mut reader)?
+    assert response.len() == 5 && response[2].0 == 'D'
+    assert response[2].1 == [0, 1, 0, 0, 0, 1, '0']
+    let _ = unblock.send(())
     assert command_tags(read_until_ready(mut first)?)? == ["COMMIT"]
     wal_read_value(mut reader, '1')?
     for i in 0..8 { assert command_tags(read_until_ready(mut writers[i])?)? == ["UPDATE 1"] }
@@ -97,9 +100,6 @@ priv fn wal_clients(port: u16, password: str, salt: str, iterations: u32,
     probe.with { p => p.fail_sync.store(true, .Release) }
     send_query_frame(first.fd, "COMMIT")?
     assert read_backend_frame(first.fd, mut first.buf)?.is_none()
-    assert response.len() == 5 && response[2].0 == 'D'
-    assert response[2].1 == [0, 1, 0, 0, 0, 1, '0']
-    assert elapsed < 5000000
     assert syncs == 2
 }
 
@@ -132,6 +132,8 @@ test "async WAL keeps the old cut readable, groups queued writers and fences on 
         defer std.sync.Channel.release(move listening)
         let entered: std.sync.Channel<()> = std.sync.Channel.new(1)
         defer std.sync.Channel.release(move entered)
+        let unblock: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move unblock)
         {
             let local = host.Local.open_profile(root, .Local)?
             defer host.Local.close(move local)
@@ -140,9 +142,9 @@ test "async WAL keeps the old cut readable, groups queued writers and fences on 
                 let clients = fork {
                     let state = probe.share()
                     defer release_wal_probe(move state)
-                    wal_clients(port, password, salt, iterations, listening, entered, state) ?? fail std.sys.io(.Invalid, "WAL clients")
+                    wal_clients(port, password, salt, iterations, listening, entered, unblock, state) ?? fail std.sys.io(.Invalid, "WAL clients")
                 }
-                let outcome: Result<(), branches.Error> = provide { PausedWal(listening, entered, move probe.share()) } {
+                let outcome: Result<(), branches.Error> = provide { PausedWal(listening, entered, unblock, move probe.share()) } {
                     try {
                         serve_sql(mut local.engine, false, network, .None, signals, verifier, operator, .None, work, replies, mut progress, false, true)?
                         .Ok(())
@@ -167,6 +169,7 @@ test "async WAL keeps the old cut readable, groups queued writers and fences on 
     }
 }
 
+@tag("native")
 test "WAL read admission excludes locking reads, side effects and mixed batches" {
     provide { parser.PgQuery } {
         let s = executor.Session.new(0)

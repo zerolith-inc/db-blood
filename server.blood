@@ -682,6 +682,11 @@ priv struct Schedule {
     live: Map<u64, bool> = Map.new(),
 }
 
+priv fn refresh_schedule(mut schedule: Schedule, mut e: transactions.Engine, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    Schedule.refresh(mut schedule, mut e, now)?
+}
+
 priv fn Schedule.refresh(mut schedule: Schedule, mut e: transactions.Engine, now: u64)
     needs { std.sys.Fs, commit.Events } fails { branches.Error } {
     let revision = e.schedule_revision(now)?
@@ -710,19 +715,38 @@ priv fn earlier(clients: Vec<Client>, i: u64, j: u64) -> bool {
 // Walk immutable creation IDs downward, then wrap. Newer roots cannot
 // continually extend a round. Within a branch, take the oldest ready
 // socket. Work shares the same queue order when no protected root is ready.
-priv fn next_client(clients: Vec<Client>, active: Vec<u64>, deferred: bool, last: u64, mut served_expired: bool,
+priv fn next_client(mut clients: Vec<Client>, active: Vec<u64>, deferred: bool, last: u64, mut served_expired: bool,
     mut schedule: Schedule, mut e: transactions.Engine)
     -> Option<(u64, Option<u64>)> needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery } fails { branches.Error } {
     let refreshed = false
     let wal_busy = e.publication_busy()
+    let protected_wal = false
+    if wal_busy {
+        refresh_schedule(mut schedule, mut e, wall_seconds())?
+        refreshed = true
+        for k in active {
+            if clients[k].closing { continue }
+            if !(clients[k].query is .Committing(_)) && clients[k].queued == 0 { continue }
+            if clients[k].session.branch_id() is .Some(bid) && schedule.live.lookup(bid) == .Some(true) {
+                protected_wal = true
+                break
+            }
+        }
+    }
     let best: Option<(u64, Option<u64>)> = .None
     let expired: Option<u64> = .None
     for i in active {
+        if clients[i].closing || clients[i].queued == 0 || clients[i].output.len() != 0 ||
+            clients[i].query is .Reading(_) || clients[i].query is .Committing(_) ||
+            (deferred && needs_admission(clients[i])) { continue }
+        if wal_busy {
+            if protected_wal {
+                let allowed = clients[i].session.branch_id() is .Some(bid) && schedule.live.lookup(bid) == .Some(true)
+                if !allowed { continue }
+            }
+            if !can_dispatch_while_wal_busy(mut clients[i], e) { continue }
+        }
         let c = clients[i]
-        if c.closing || c.queued == 0 || c.output.len() != 0 ||
-            c.query is .Reading(_) || c.query is .Committing(_) ||
-            (deferred && needs_admission(c)) { continue }
-        if wal_busy && !can_dispatch_while_wal_busy(c, e) { continue }
         if !refreshed {
             schedule.refresh(mut e, wall_seconds())?
             refreshed = true
@@ -961,6 +985,18 @@ priv fn maintain(mut e: transactions.Engine, now: u64) -> bool
     }
 }
 
+priv fn service_background(mut admin: Operator, mut poll: std.sys.Poller, mut e: transactions.Engine, mut last_tick: u64)
+    needs { std.sys.Env, parser.PgQuery, executor.Pglz, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, httpwire.Http, commit.Events, std.sys.Random, tls.OpenSsl }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    if e.publication_busy() { return }
+    service_operator(mut admin, mut poll, mut e)?
+    let now = wall_seconds()
+    if now != last_tick {
+        last_tick = now
+        let _ = maintain(mut e, now)?
+    }
+}
+
 priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Network, security: Option<tls.Context>, signals: std.sys.SignalWatcher,
     verifier: pgwire.Verifier, operator: command.Context, socket: Option<str>, work: std.sync.Channel<ArchiveWork>,
     replies: std.sync.Channel<ArchiveReply>, mut progress: ArchiveProgress, archive: bool, local_silent_wal: bool = false)
@@ -1093,7 +1129,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     !(clients[i].query is .Committing(_)) && clients[i].output.len() == 0
                 refresh_meter(mut clients[i], mut engine, done)?
                 if prepare(mut clients[i], turn) {
-                    if !engine.publication_busy() || can_dispatch_while_wal_busy(clients[i], engine) {
+                    if !engine.publication_busy() || can_dispatch_while_wal_busy(mut clients[i], engine) {
                         if service_frame(mut clients[i], mut engine, !replicated)? {
                             prepared = true
                             if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, tx_id)) {
@@ -1130,14 +1166,15 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 else { std.sys.Fs.close_quiet(move fd) }
             }
         }
-        if try_dispatch_parallel_reads(mut read_lane, fast_read_work, scan_read_work, engine.publication_busy(), mut clients, active, deferred, slot.is_some(), mut engine, mut poll, mut turn)? {
+        service_background(mut admin, mut poll, mut engine, mut last_tick)?
+        if try_dispatch_parallel_reads(mut read_lane, fast_read_work, scan_read_work, engine.publication_busy(), mut clients, active, deferred, slot.is_some(), mut last, mut served_expired, mut schedule, mut engine, mut poll, mut turn)? {
             immediate = true
         }
         // A retry can release one lock and wait on another without a
         // reply. Take cancellation traffic before the next SQL dispatch
         // even then, and only charge a turn for a grant.
         let expired = served_expired
-        let next = try { next_client(clients, active, deferred, last, mut expired, mut schedule, mut engine)? } catch {
+        let next = try { next_client(mut clients, active, deferred, last, mut expired, mut schedule, mut engine)? } catch {
             branches.Error.Unavailable if replicated => oldest_client(clients, active, deferred),
             _ => ?,
         }
@@ -1169,7 +1206,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     clients[j].output.len() < 65536 && clients[j].meter.is_none() {
                     tag = clients[j].cycle.buffered(clients[j].input.view_of())
                     if tag.is_none() { break }
-                    if engine.publication_busy() && !can_dispatch_while_wal_busy(clients[j], engine) { break }
+                    if engine.publication_busy() && !can_dispatch_while_wal_busy(mut clients[j], engine) { break }
                     if steps == 0 {
                         let client_branch = clients[j].session.branch_id()
                         let blocked = for k in active {
@@ -1248,7 +1285,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 }
                 if intake_ready { break }
                 let next_expired = served_expired
-                let candidate = next_client(clients, batch_candidates, deferred, last, mut next_expired, mut schedule, mut engine)?
+                let candidate = next_client(mut clients, batch_candidates, deferred, last, mut next_expired, mut schedule, mut engine)?
                 let .Some((k, next_branch)) = candidate else { break }
                 let k_view = clients[k].input.view_of()
                 if next_branch != first_branch || clients[k].session.branch_id() != first_client_branch ||
@@ -1273,14 +1310,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 }
             }
         }
-        if !engine.publication_busy() {
-            service_operator(mut admin, mut poll, mut engine)?
-            let now = wall_seconds()
-            if now != last_tick {
-                last_tick = now
-                let _ = maintain(mut engine, now)?
-            }
-        }
+        service_background(mut admin, mut poll, mut engine, mut last_tick)?
     }
     wait_wal_lane_idle(mut wal_lane, wal_replies, mut clients, mut active, slots, mut engine, mut poll)?
     if std.mem.replace(mut slot, .None) is .Some(r) { close_client(mut r.client, mut engine, mut poll) }

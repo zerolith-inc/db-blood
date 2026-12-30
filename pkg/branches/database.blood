@@ -697,37 +697,50 @@ priv struct ColdWindow {
     rows: Vec<storage.BlockRow> = [],
 }
 
+// Shared by foreground cold scans and immutable worker read verification so
+// block selection, cache population, key comparison and external CRC checks
+// have a single implementation.
+priv fn read_cold_indexed_row(database: types.DatabaseId, header: (u64, u64), node: Node, row_idx: u64,
+    indexed_run: ColdIndexedRun, mut cache: storage.BlockCache, mut window: ColdWindow,
+    clone_inline: bool, fetch: |u64, u64| -> Vec<u8> fails E)
+    -> Option<Vec<u8>> fails { Error, E } {
+    let key = node.changes[row_idx].key
+    if window.header != .Some(header) || row_idx < window.first || row_idx >= window.first + window.rows.len() {
+        let b = indexed_run.index.block_for(key) ?? fail Error.Corrupt
+        let block = indexed_run.index.blocks[b]
+        let cache_key = storage.BlockCacheKey {
+            database: database.bytes.to_vec(), origin: header.0, run_id: node.id,
+            offset: block.offset, length: block.length,
+        }
+        window.rows = cache.load_block(cache_key, block, indexed_run.index.value_bytes, commit.MAX_ENTRY_SIZE) { off, len =>
+            fetch(indexed_run.data_base + off, len)?
+        }? ?? fail Error.Corrupt
+        window.header = .Some(header)
+        window.first = block.row
+    }
+    if row_idx < window.first || row_idx >= window.first + window.rows.len() { fail Error.Corrupt }
+    let row = window.rows[row_idx - window.first]
+    if row.key != key { fail Error.Corrupt }
+    match row.value {
+        .Deleted => .None,
+        .Inline(v) => if clone_inline { .Some(v.clone()) } else { .None },
+        .External { offset, length, crc } => .Some(
+            fetch_verified_external(indexed_run.payload_base, offset, length, crc) { off, len =>
+                fetch(off, len)?
+            }?
+        ),
+    }
+}
+
 priv fn cold_value(db: Database, mut cache: storage.BlockCache, mut window: ColdWindow, hit: Revision)
     -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     let node = db.catalog.nodes[hit.node]
     let .Some(header) = window.header else { return row_value(node, hit.row) }
     let .Some(run) = db.cold_headers.get_view(header) else { fail Error.Corrupt }
     let .Indexed(indexed_run) = run else { return row_value(node, hit.row) }
-    let key = node.changes[hit.row].key
-    if hit.row < window.first || hit.row >= window.first + window.rows.len() {
-        let b = indexed_run.index.block_for(key) ?? fail Error.Corrupt
-        let block = indexed_run.index.blocks[b]
-        let cache_key = storage.BlockCacheKey {
-            database: db.database.bytes.to_vec(), origin: header.0, run_id: node.id,
-            offset: block.offset, length: block.length,
-        }
-        window.rows = cache.load_block(cache_key, block, indexed_run.index.value_bytes, commit.MAX_ENTRY_SIZE) { off, len =>
-            fetch_local_run_range(db, node.id, indexed_run.data_base + off, len)?
-        }? ?? fail Error.Corrupt
-        window.first = block.row
-    }
-    if hit.row < window.first || hit.row >= window.first + window.rows.len() { fail Error.Corrupt }
-    let row = window.rows[hit.row - window.first]
-    if row.key != key { fail Error.Corrupt }
-    match row.value {
-        .Deleted => .None,
-        .Inline(v) => .Some(v.clone()),
-        .External { offset, length, crc } => .Some(
-            fetch_verified_external(indexed_run.payload_base, offset, length, crc) { off, len =>
-                fetch_local_run_range(db, node.id, off, len)?
-            }?
-        ),
-    }
+    read_cold_indexed_row(db.database, header, node, hit.row, indexed_run, mut cache, mut window, true) { off, len =>
+        fetch_local_run_range(db, node.id, off, len)?
+    }?
 }
 
 pub fn Database.scan_cold_bounded(mut db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
