@@ -1,0 +1,121 @@
+namespace zerolith
+
+priv fn queued_point(pid: u32, branch: u64) -> Client {
+    let c = read_client(pid, "SELECT v FROM t WHERE id=1")
+    c.watch = .Paused
+    c.session = executor.Session.new(branch)
+    move c
+}
+
+@tag("native")
+test "worker admission pins a cold committed image during local publication" {
+    provide { runtime.Live, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = transactions.Engine.new(branches.Database.open(path, .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let writer = executor.Session.new(0)
+        let _ = writer.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY,v int); INSERT INTO t VALUES(1,10)")?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let waker = std.sys.Poller.waker(mut poll, .{ raw: WAL_WAKE_TOKEN })?
+        defer std.sys.Waker.release(move waker)
+        let (lane, fast, scans, replies) = open_read_lane(false, true)
+        defer release_read_lane(move lane, move fast, move scans, move replies)
+        let clients: Vec<Client> = [queued_point(1, 0), queued_point(2, 0)]
+        let schedule = Schedule {}
+        let last = 0u64
+        let expired = false
+        let turn = 1u64
+        writer.set_defer_commit(true)
+        let _ = writer.query_live(mut e, "UPDATE t SET v=20 WHERE id=1")?
+        writer.set_defer_commit(false)
+        let .Some((now, tx)) = writer.deferred_commit_item() else { fail NotFound {} }
+        let .Some((log, frames)) = e.prepare_queued(now)? else { fail NotFound {} }
+        let granted: Option<bool> = try try_dispatch_parallel_reads(mut lane, fast, scans, true, mut clients, [0,1],
+            false, false, mut last, mut expired, mut schedule, mut e, mut poll, mut turn)
+        // Complete the first request before allowing even the WAL append.
+        let before: Option<Vec<u8>> = try {
+            let work = scans.try_recv()?
+            let worker = transactions.Engine.read_worker()
+            defer transactions.Engine.close(move worker)
+            let cache = branches.ReadCache.new()
+            read_response(move work, mut worker, mut cache, waker, replies)
+            let ReadReply { id, image, query, bytes, .. } = move replies.try_recv()?
+            branches.release_read_image(move image)
+            let q = query.take()
+            clients[0].session.finish_read(mut e, mut q)?
+            if id.pid != 1 { fail NotFound {} }
+            move bytes
+        }
+        let synced: Option<()> = try { log.append(frames[0])?; () }
+        e.publish_queued(move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+        assert granted == .Some(true) && clients[1].query is .Reading(_)
+        let first = decode_wire_frames(before ?? fail NotFound {})?
+        assert first[1] == ('D', [0,1,0,0,0,2,'1','0'])
+        assert frames.len() == 1
+        let outcomes = e.finish_queued_commits(now, [tx])?
+        let .Ok(.Published(version)) = outcomes[0] else { fail NotFound {} }
+        let _ = writer.complete_deferred_commit(mut e, .Published(version))?
+        // Keep the second pin until publication invalidates the cache.
+        stop_read_lane(fast, scans)
+        run_read_worker(read_worker_context(lane, 1), waker, fast, scans, replies)
+        let .Ok(reply) = replies.try_recv() else { fail NotFound {} }
+        let ReadReply { image, query, bytes, .. } = move reply
+        branches.release_read_image(move image)
+        let result = decode_wire_frames(bytes)?
+        assert result[1] == ('D', [0,1,0,0,0,2,'1','0'])
+        let q = query.take()
+        clients[1].session.finish_read(mut e, mut q)?
+        let latest = clients[1].session.query_live(mut e, "SELECT v FROM t WHERE id=1")?
+        assert latest.results[0] is .Rows { rows, .. } && rows == [[.Some("20")]]
+    }
+}
+
+@tag("native")
+test "worker admission rotates protected branches before spare work" {
+    provide { runtime.Live, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = transactions.Engine.new(branches.Database.open(path, .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let owner = executor.Session.new(0)
+        let _ = owner.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY,v int); INSERT INTO t VALUES(1,10)")?
+        let admin = branches.Actor { principal: "postgres" }
+        let now = wall_seconds()
+        let prod = e.request(now, admin, "p", .Fork { branch: 0, at: .Head, name: "prod", ttl: .None })?.version
+        let work = e.request(now, admin, "w", .Fork { branch: 0, at: .Head, name: "work", ttl: .None })?.version
+        let _ = e.request(now, admin, "protect", .Protection { id: prod, protected: true })?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let (lane, fast, scans, replies) = open_read_lane(false, true)
+        defer release_read_lane(move lane, move fast, move scans, move replies)
+        let clients: Vec<Client> = [queued_point(1, work), queued_point(2, 0), queued_point(3, prod),
+            queued_point(4, prod), queued_point(5, 0)]
+        let schedule = Schedule {}
+        let last = 0u64
+        let expired = false
+        let turn = 1u64
+        // Mixed priorities stay on the serial path so spare work cannot
+        // reply ahead of the protected grant.
+        assert !try_dispatch_parallel_reads(mut lane, fast, scans, false, mut clients, [0,3,4,2,1],
+            false, false, mut last, mut expired, mut schedule, mut e, mut poll, mut turn)?
+        assert next_client(mut clients, [0,3,4,2,1], false, last, mut expired, mut schedule, mut e)? == .Some((2u64, .Some(prod)))
+        clients[0].queued = 0
+        for i in [2u64, 1, 3, 4] {
+            assert try_dispatch_parallel_reads(mut lane, fast, scans, false, mut clients, [3,4,2,1],
+                false, false, mut last, mut expired, mut schedule, mut e, mut poll, mut turn)?
+            assert clients[i].query is .Reading(_) && lane.outstanding == turn - 1
+        }
+        clients[0].queued = turn
+        assert try_dispatch_parallel_reads(mut lane, fast, scans, false, mut clients, [0,3,4,2,1],
+            false, false, mut last, mut expired, mut schedule, mut e, mut poll, mut turn)?
+        assert clients[0].query is .Reading(_)
+        assert lane.outstanding == 5
+        for c in mut clients { c.session.disconnect(mut e)? }
+    }
+}
