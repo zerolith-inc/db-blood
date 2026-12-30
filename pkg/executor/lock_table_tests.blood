@@ -55,6 +55,9 @@ test "LOCK TABLE checks transaction scope, access, relation lists and NOWAIT on 
         assert b.query(mut e,4,"ROLLBACK")?.state is .Idle
         assert a.resume(mut e,4)?.results == [.Command("LOCK TABLE")]
         assert a.query(mut e,4,"ROLLBACK")?.state is .Idle
+        // PostgreSQL 18.7 classifies LOCK TABLE in all eight modes as COMMAND_OK_IN_READ_ONLY_TXN on live branches.
+        assert a.query(mut e,5,"BEGIN READ ONLY; LOCK TABLE a IN ACCESS EXCLUSIVE MODE; ROLLBACK")?.results ==
+            [.Command("BEGIN"), .Command("LOCK TABLE"), .Command("ROLLBACK")]
         assert a.query(mut e,5,"INSERT INTO a DEFAULT VALUES; INSERT INTO a DEFAULT VALUES; INSERT INTO b DEFAULT VALUES")?.results ==
             [.Command("INSERT 0 1"), .Command("INSERT 0 1"), .Command("INSERT 0 1")]
         assert a.query(mut e,5,"SELECT * FROM a FOR UPDATE")?.results[0] is .Rows { fields, rows, tag: "SELECT 2", .. } &&
@@ -192,13 +195,19 @@ test "per-row advisory predicates, mixed deadlocks, parent FOR UPDATE and column
         assert b.resume(mut e,5)?.results == [.Command("INSERT 0 1")]
         assert b.query(mut e,5,"COMMIT")?.state is .Idle
         assert a.query(mut e,6,"BEGIN; SELECT * FROM parent WHERE id=1 FOR KEY SHARE")?.state is .InTrans
+        assert b.query(mut e,6,"SELECT missing_col+1 FROM parent FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "42703", .. })
         assert b.query(mut e,6,"INSERT INTO parent VALUES(1,'nonkey') ON CONFLICT(id) DO UPDATE SET v=excluded.v")?.results ==
             [.Command("INSERT 0 1")]
         let false_cond_wait = b.query(mut e,6,"BEGIN; INSERT INTO parent VALUES(1,'move') ON CONFLICT(id) DO UPDATE SET id=99 WHERE false")?
         assert false_cond_wait.waiting && false_cond_wait.results == [.Command("BEGIN")]
         assert a.query(mut e,6,"ROLLBACK")?.state is .Idle
         assert b.resume(mut e,6)?.results == [.Command("INSERT 0 0")]
+        // Retained conflict lock on referenced primary key still blocks child FK INSERT until transaction end.
+        let child_after_false = a.query(mut e,6,"BEGIN; INSERT INTO child VALUES(1)")?
+        assert child_after_false.waiting && child_after_false.results == [.Command("BEGIN")]
         assert b.query(mut e,6,"ROLLBACK")?.state is .Idle
+        assert a.resume(mut e,6)?.results == [.Command("INSERT 0 1")]
+        assert a.query(mut e,6,"ROLLBACK")?.state is .Idle
         assert a.query(mut e,7,"BEGIN; SELECT * FROM parent WHERE id=1 FOR KEY SHARE")?.state is .InTrans
         let move_wait = b.query(mut e,7,"BEGIN; INSERT INTO parent VALUES(1,'move') ON CONFLICT(id) DO UPDATE SET id=99")?
         assert move_wait.waiting && move_wait.results == [.Command("BEGIN")]
@@ -213,17 +222,24 @@ test "per-row advisory predicates, mixed deadlocks, parent FOR UPDATE and column
         assert b.query(mut e,8,"SELECT pg_try_advisory_lock(1), pg_try_advisory_lock(2), pg_try_advisory_lock(3)")?.results[0] is .Rows { rows: held_all, .. } &&
             held_all == [[.Some("f"), .Some("f"), .Some("f")]]
         let _ = a.query(mut e,8,"SELECT pg_advisory_unlock_all()")?
-        // Deferrable safe_snapshot deadlocks against a serializable writer waiting on a relation lock.
+        // Deferrable safe_snapshot deadlocks inside a SAVEPOINT and still waits and reacquires after ROLLBACK TO.
+        let c = Session.new(0)
         let ser = "BEGIN ISOLATION LEVEL SERIALIZABLE"
-        assert a.query(mut e,9,"$ser READ ONLY DEFERRABLE; LOCK TABLE unidx IN ACCESS SHARE MODE")?.results ==
-            [.Command("BEGIN"), .Command("LOCK TABLE")]
-        assert b.query(mut e,9,"$ser; SELECT id FROM unidx LIMIT 1")?.state is .InTrans
-        assert b.query(mut e,9,"LOCK TABLE unidx IN ACCESS EXCLUSIVE MODE")?.waiting
-        let .Failure(def_dead) = a.query(mut e,9,"SELECT id FROM unidx")?.results[0] else { fail NotFound {} }
+        assert b.query(mut e,9,"$ser; SELECT v FROM parent WHERE id=2")?.state is .InTrans
+        assert c.query(mut e,9,"$ser; UPDATE parent SET v='c2' WHERE id=2; COMMIT")?.results[2] == .Command("COMMIT")
+        assert a.query(mut e,9,"$ser READ ONLY DEFERRABLE; SAVEPOINT sp; LOCK TABLE parent IN ACCESS SHARE MODE")?.results ==
+            [.Command("BEGIN"), .Command("SAVEPOINT"), .Command("LOCK TABLE")]
+        assert b.query(mut e,9,"LOCK TABLE parent IN ACCESS EXCLUSIVE MODE")?.waiting
+        let .Failure(def_dead) = a.query(mut e,9,"SELECT v FROM parent WHERE id=1")?.results[0] else { fail NotFound {} }
         assert def_dead.code == "40P01"
-        assert a.query(mut e,9,"ROLLBACK")?.state is .Idle
         assert b.resume(mut e,9)?.results == [.Command("LOCK TABLE")]
-        assert b.query(mut e,9,"ROLLBACK")?.state is .Idle
+        assert b.query(mut e,9,"UPDATE parent SET v='b1' WHERE id=1")?.results == [.Command("UPDATE 1")]
+        assert a.query(mut e,9,"ROLLBACK TO sp")?.results == [.Command("ROLLBACK")]
+        assert a.query(mut e,9,"SELECT v FROM parent WHERE id=1")?.waiting
+        assert b.query(mut e,9,"COMMIT")?.results == [.Command("COMMIT")]
+        assert a.resume(mut e,9)?.results[0] is .Rows { rows: safe_val, .. } && safe_val == [[.Some("b1")]]
+        assert a.query(mut e,9,"COMMIT")?.results == [.Command("COMMIT")]
+        c.disconnect(mut e)?
         a.disconnect(mut e)?
         b.disconnect(mut e)?
     }
@@ -253,10 +269,15 @@ test "extended locking portals defer execution beyond Parse and lock incremental
         assert a.query_live(mut e,"BEGIN")?.results == [.Command("BEGIN")]
         assert a.parse_live(mut e,"SELECT id, v FROM parent ORDER BY id FOR SHARE",[],"s_lock")?.results[0] is .Rows { .. }
         assert a.resolve_live(mut e,.Some(0),.{},"s_lock","p_lock")?.results[0] is .Rows { .. }
+        assert a.sync_live(mut e)? is .InTrans
+        assert a.query_live(mut e,"SAVEPOINT sp_p")?.results == [.Command("SAVEPOINT")]
         let p1 = a.execute_live(mut e,1,"p_lock")?
         assert p1.suspended && p1.results[0] is .Rows { rows: pr1, .. } && pr1 == [[.Some("1"), .Some("v1")]]
         assert b.query_live(mut e,"SELECT id FROM parent WHERE id=1 FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "55P03", .. })
         assert b.query_live(mut e,"UPDATE parent SET v='v2_new' WHERE id=2")?.results == [.Command("UPDATE 1")]
+        assert a.sync_live(mut e)? is .InTrans
+        assert a.query_live(mut e,"ROLLBACK TO sp_p")?.results == [.Command("ROLLBACK")]
+        assert b.query_live(mut e,"SELECT id FROM parent WHERE id=1 FOR UPDATE NOWAIT")?.results[0] is .Rows { .. }
         let p2 = a.execute_live(mut e,1,"p_lock")?
         assert p2.suspended && p2.results[0] is .Rows { rows: pr2, .. } && pr2 == [[.Some("2"), .Some("v2_new")]]
         assert a.execute_live(mut e,1,"p_lock")?.results == [.Command("SELECT 0")]
