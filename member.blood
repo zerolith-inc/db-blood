@@ -30,7 +30,39 @@ priv fn run_member(args: Vec<str>) -> u8
         defer replication.Replica.close(move node)
         let port = std.sys.Net.local_port(listener)?
         std.sys.Stdio.write_out("member $id $port\n")?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let readable = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, readable)?
+        // Idle leaders must not block a competing election. Keep only a
+        // bounded set of sockets and serialize each request through its
+        // confirmation, just as for a single-use connection.
+        let peers: [i32; 16] = [-1; 16]
+        defer {
+            for k in 0..peers.len() {
+                let raw = peers[k]
+                if raw >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+            }
+        }
+        let events = Vec.with_capacity(std.sys.POLL_BATCH)
+        let next = 0u64
         loop {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
+            let incoming = false
+            // Finish the batch before reusing any token.
+            for event in events {
+                if event.token.raw == 0 { incoming = true; continue }
+                let i = event.token.raw - 1
+                if peers[i] < 0 { continue }
+                let fd = std.os.from_raw(peers[i])
+                if event.error || (try node.respond(fd)) is .Err(_) {
+                    std.sys.Poll.deregister(mut poll, peers[i]) ?? ()
+                    peers[i] = -1
+                    std.sys.Net.close_quiet(move fd)
+                } else { let _ = std.os.into_raw(move fd) }
+            }
+            if !incoming { continue }
             let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
                 err => {
                     if transient(err) { continue }
@@ -40,9 +72,18 @@ priv fn run_member(args: Vec<str>) -> u8
                     fail err
                 },
             }
-            defer std.sys.Net.close_quiet(move fd)
-            // A disconnected caller cannot take the voter down.
-            if (try node.respond(fd)) is .Err(_) { continue }
+            errdefer std.sys.Net.close_quiet(move fd)
+            let i = for j in 0..peers.len() {
+                if peers[j] < 0 { break j }
+            } else { next }
+            if peers[i] >= 0 {
+                std.sys.Poll.deregister(mut poll, peers[i])?
+                std.sys.Net.close_quiet(move std.os.from_raw(peers[i]))
+                peers[i] = -1
+                next = (next + 1) % peers.len()
+            }
+            std.sys.Poll.register_fd(mut poll, fd.borrow(), .{ raw: i + 1 }, readable)?
+            peers[i] = std.os.into_raw(move fd)
         }
     }
 }
