@@ -51,6 +51,7 @@ priv fn index_member(table: catalog.Table, index: catalog.Index, row: Record, mu
 
 priv fn index_value(table: catalog.Table, idx: catalog.Index, row: Record) -> keys.Value fails { Diagnostic } {
     let cell = row.values[idx.column]
+    if idx.gist { return cell.clone() }
     if idx.lower && cell is .Text(value) { return .Text(std.text.ascii_lower_str(value)) }
     key_cell(table.columns[idx.column], cell)?
 }
@@ -122,7 +123,7 @@ priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, ind
     }
 }
 
-priv struct InsertRow { values: Vec<keys.Value>, generate: Vec<u64> }
+priv struct InsertRow { values: Vec<keys.Value>, generate: Vec<u64>, deferred_exprs: Vec<(u64, str, i32)> = [] }
 
 // Key every SERIAL and IDENTITY counter by its immutable 1-based attribute
 // number so primary-key promotion, column drops and portable exports preserve
@@ -224,6 +225,7 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
         }
         let values = Vec.filled(table.columns.len(),keys.Value.Null)
         let generate: Vec<u64> = []
+        let deferred_exprs: Vec<(u64, str, i32)> = []
         for i in 0..row.len() {
             if row[i] is .Default { continue }
             let offset = value_offset(at, row_index, i)
@@ -242,7 +244,9 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
                 if !assignable(expr.field.oid, field_oid(field)) {
                     fail Diagnostic { code: "42804", position: offset }
                 }
-                if fold && (!planning || !has_sublink_or_volatile(expr)) {
+                if params.subqueries.contains(raw) || has_sublink_or_volatile(expr) {
+                    if fold && !planning { deferred_exprs.push((pos, raw.clone(), offset)) }
+                } else if fold {
                     let row_rt = params.runtime.clone()
                     row_rt.locator = row_index + 1
                     row_rt.column = pos + 1
@@ -264,7 +268,7 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
         // them. Subsequent rows see these parameters as already typed.
         params.inferred_in_row = []
         for pos in defaults { if supplied[pos] != row_index + 1 { generate.push(pos) } }
-        batch.push(.{ values: move values, generate })
+        batch.push(.{ values: move values, generate, deferred_exprs: move deferred_exprs })
     }
     if range_error { return .None }
     .Some(batch)
@@ -332,9 +336,35 @@ priv fn conflict_lock_mode(table: catalog.Table, indexes: [WriteIndex], assignme
     .NoKeyUpdate
 }
 
-priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, access: RowAccess, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
+priv fn eval_insert_expr(mut e: transactions.Engine, s: Session, tx: u64, table: catalog.Table, pos: u64, raw: str, offset: i32,
+    locator: u64, temporary: bool, mut evaluated_subqueries: Set<str>, mut params: Parameters)
+    -> keys.Value needs { commit.Events, std.sys.Fs, std.sys.Clock }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if params.subqueries.contains(raw) && evaluated_subqueries.insert(raw.clone()) {
+        try {
+            if temporary { e.use_temporary(tx, false)? }
+            write_subquery(mut e, s, .Expression(raw.clone()), false, mut params)?
+        } catch {
+            err => {
+                if temporary { e.use_temporary(tx, true) ?? () }
+                fail err
+            },
+        }
+        if temporary { e.use_temporary(tx, true)? }
+    }
+    let empty = catalog.Table { name: "", columns: [], indexes: [] }
+    let expr = write_expression(empty, raw, "", mut params)?
+    let row_rt = params.runtime.clone()
+    row_rt.locator = locator
+    row_rt.column = pos + 1
+    if uses_wall_clock(expr) { row_rt.wall_ns = std.sys.Clock.wall().ns }
+    let result = evaluate_column(empty, [], expr, params.time_zone, row_rt, params.date_style, params.interval_style)?
+    assign_cell(table.columns[pos], expr.field.oid, result, params.time_zone, offset, params.date_style, params.interval_style)?
+}
+
+priv fn insert_rows(mut e: transactions.Engine, s: Session, tx: u64, now: u64, table: catalog.Table, access: RowAccess, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
     conflict: Option<parser.Conflict>, returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
-    mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
+    mut fetch: Fetch, mut command_started: bool, mut refs: References, temporary: bool = false) -> Output
     needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let values = resolve_values(table, targets, rows, at, mut params)?
@@ -360,20 +390,39 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
         if sources.is_empty() { return .Command("INSERT 0 0") }
         return return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move sources, [], "INSERT 0")?
     }
-    let .Some(id) = e.reserve_range(tx, catalog.counter(object.oid), batch.len(), true)? else { fail Diagnostic { code: "54000" } }
+    let batch_len = batch.len()
+    let .Some(id) = e.reserve_range(tx, catalog.counter(object.oid), batch_len, true)? else { fail Diagnostic { code: "54000" } }
     let describe = conflict.is_some() && params.role == "postgres"
     let affected: Set<u64> = Set.new()
     let parent_keys: Vec<(Vec<keys.Value>, Option<Vec<keys.Value>>)> = []
+    let evaluated_subqueries: Set<str> = Set.new()
     let count = 0u64
     let data: Vec<Record> = []
     for row in move batch {
         check_time(e.deadline())?
         id += 1
-        let InsertRow { values, generate } = move row
-        // Evaluate volatile defaults only as their row reaches execution.
-        // The reserved heap locator is stable through a lock wait.
-        for pos in generate {
-            values[pos] = row_default(mut e,tx,now,table,object.oid,pos,id,params,mut bound)?
+        let InsertRow { values, generate, deferred_exprs } = move row
+        // Evaluate volatile expressions and defaults only as their row reaches execution.
+        // Single-row Result evaluates targetlist in table-column order; multi-row ValuesScan
+        // evaluates the row's VALUES expressions before ModifyTable draws row defaults.
+        if batch_len == 1 && !deferred_exprs.is_empty() {
+            for col_pos in 0..table.columns.len() {
+                for (pos, raw, offset) in deferred_exprs {
+                    if pos == col_pos {
+                        values[pos] = eval_insert_expr(mut e, s, tx, table, pos, raw, offset, id, temporary, mut evaluated_subqueries, mut params)?
+                    }
+                }
+                if generate.contains(col_pos) {
+                    values[col_pos] = row_default(mut e,tx,now,table,object.oid,col_pos,id,params,mut bound)?
+                }
+            }
+        } else {
+            for (pos, raw, offset) in deferred_exprs {
+                values[pos] = eval_insert_expr(mut e, s, tx, table, pos, raw, offset, id, temporary, mut evaluated_subqueries, mut params)?
+            }
+            for pos in generate {
+                values[pos] = row_default(mut e,tx,now,table,object.oid,pos,id,params,mut bound)?
+            }
         }
         generate_stored(table, mut values, mut bound)?
         if !permits_row(access, values, "insert", true)? { fail Diagnostic { code: "42501" } }
@@ -422,7 +471,7 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
             if !target.assignments.is_empty() { let _ = affected.insert(id) }
         }
         count += 1
-        stage_insert(mut e,tx,table,object,indexes,record,mut refs,mut bound,describe)?
+        stage_insert(mut e,tx,table,object,indexes,record,mut refs,mut bound,describe || (origins && params.role == "postgres"))?
         if list is .Some(output) { buffer_returning(mut data,transition_row(output,record.values,[],"INSERT",params.runtime,record.id,params.date_style,params.interval_style)?,output.sources)? }
         else { buffer_returning(mut data, move record, sources)? }
     }
@@ -467,6 +516,7 @@ priv fn write_parameters(node: std.json.Value, columns: [CatalogColumn], mut par
 priv fn write_expression(table: catalog.Table, raw: str, alias: str, mut params: Parameters,
     conflict: bool = false, predicate: bool = false) -> Scalar fails { Diagnostic } {
     if raw.is_empty() { return scalar("", 16, .Some("t")) }
+    if params.subqueries.get_cloned(raw) is .Some(expr) { return expr }
     if !conflict && alias.is_empty() && !params.enabled {
         if predicate { return bind_predicate(table,raw,viewer(params))? }
         return bind_expression(table,raw,viewer(params))?
@@ -589,7 +639,7 @@ priv fn project_changes(mut e: transactions.Engine, tx: u64, now: u64, table: ca
     changes
 }
 
-priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, access: RowAccess, move joined: Option<WriteJoin>, plan: Plan, predicate: Option<parser.Comparison>, excluded: bool,
+priv fn modify(mut e: transactions.Engine, s: Session, tx: u64, now: u64, table: catalog.Table, temporary: bool, access: RowAccess, move joined: Option<WriteJoin>, plan: Plan, predicate: Option<parser.Comparison>, excluded: bool,
     assignment: Option<parser.Comparison>, extra: [(str, parser.Literal, i32, i32)], returning: [parser.ResultTarget], at: parser.Locations, origins: bool,
     mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
     needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
@@ -633,6 +683,10 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     let referenced = e.get(tx, catalog.referenced(table.name)?)?.is_some()
     let cond_wall = !at.condition.is_empty() && uses_wall_clock(condition)
     let target_field = if pos < table.columns.len() { table.columns[pos].clone() } else { catalog.Field { name: "", kind: .Int4 } }
+    let has_update_subquery = assignment is .Some(set) &&
+        ((set.value is .Expression(raw) && raw.contains("\"SubLink\"")) ||
+         (for (_, cell, _, _) in extra { if cell is .Expression(raw) && raw.contains("\"SubLink\"") { break true } } else { false }))
+    let subqueries_evaluated = false
     for candidate in candidates {
         check_time(e.deadline())?
         if !at.condition.is_empty() {
@@ -672,6 +726,25 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             if eval_locking_condition(mut e, tx, table, old.values, condition, params, old.id)? != .Some("t") { continue }
         }
         if !accepts(filter, old.values)? || !permits_row(access, old.values, action)? { continue }
+        if has_update_subquery && !subqueries_evaluated && assignment is .Some(set) {
+            try {
+                if temporary { e.use_temporary(tx, false)? }
+                write_subquery(mut e, s, set.value, false, mut params)?
+                for (_, cell, _, _) in extra { write_subquery(mut e, s, cell, false, mut params)? }
+            } catch {
+                err => {
+                    if temporary { e.use_temporary(tx, true) ?? () }
+                    fail err
+                },
+            }
+            if temporary { e.use_temporary(tx, true)? }
+            assignments.clear()
+            let .Some(rebound_first) = resolve_assignment(table, assignment, at, mut params)? else { fail Diagnostic { code: "22003" } }
+            assignments.push(move rebound_first)
+            for item in move additional_assignments(table, .Some(pos), extra, at.target_alias, mut params)? { assignments.push(move item) }
+            fold_assignments(table, mut assignments, params)?
+            subqueries_evaluated = true
+        }
         // EvalPlanQual projects the successor again, including nextval.
         // Distinguish that second evaluation from replay of either slot.
         let recheck = !pre_defaults.is_empty() && (for v in pre_defaults { if v.is_some() { break true } } else { false }) &&
@@ -696,6 +769,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             e.record_row(tx, logical_size(table, .Delete, old.values, [])?)?
             e.stage(tx, .{ key, value: .None })?
             index_row(mut e, tx, table, plan.writes, old, false, mut bound)?
+            untrack_deferred_row(table, plan.writes, old, temporary, mut refs, mut bound)?
             move old
         } else {
             replace_row(mut e, tx, table, plan.writes, object, old, changes, mut refs, mut bound, access)?
@@ -762,8 +836,8 @@ priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
         let changed = [item.clone()]
         index_row(mut e, tx, table, changed, old, false, mut bound)?
         index_row(mut e, tx, table, changed, next, true, mut bound, describe)?
-        queue_unique(table, changed, next, mut refs, mut bound)?
     }
+    queue_unique(mut e, tx, table, indexes, next, .Some(old.clone()), mut refs, mut bound, e.temporary_selected(tx)?)?
     if table.reference is .Some(fk) && key_values(old.values, fk.column, fk.tail) != key_values(next.values, fk.column, fk.tail) {
         child_change(table, next, mut refs)
     }
@@ -778,6 +852,6 @@ priv fn stage_insert(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     e.record_row(tx, logical_size(table, .Insert, [], record.values)?)?
     e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, record.values)?) })?
     index_row(mut e, tx, table, indexes, record, true, mut bound, describe)?
-    queue_unique(table, indexes, record, mut refs, mut bound)?
+    queue_unique(mut e, tx, table, indexes, record, .None, mut refs, mut bound, e.temporary_selected(tx)?)?
     child_change(table, record, mut refs)
 }

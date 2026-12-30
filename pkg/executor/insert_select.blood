@@ -2,10 +2,11 @@ namespace executor
 
 // Read every source at the INSERT statement's existing snapshot. Materialize
 // the complete input before reserving locators, including for a self-insert.
-priv fn insert_select(mut e: transactions.Engine, s: Session, query: std.json.Value, table: catalog.Table,
+priv fn insert_select(mut e: transactions.Engine, s: Session, source: std.json.Value, table: catalog.Table,
     targets: [(str, i32)], describe: bool, mut params: Parameters)
     -> Vec<Vec<parser.Literal>> needs { commit.Events, std.sys.Fs, std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
-    let sources = write_sources(mut e, s, query)?
+    let query = series_source(source)?
+    let sources = write_sources(mut e, s, query, true)?
     if !describe && direct_projection(mut e, s, query, sources, mut params.decoded)? is .Some(projection) {
         let width = projection.fields.len()
         if width > table.columns.len() || (!targets.is_empty() && width != targets.len()) { fail Diagnostic { code: "42601" } }
@@ -35,6 +36,15 @@ priv fn insert_select(mut e: transactions.Engine, s: Session, query: std.json.Va
     let (_, input) = query_result(mut e, s, query, sources, describe, mut params)?
     let width = input.columns.len()
     if width > table.columns.len() || (!targets.is_empty() && width != targets.len()) { fail Diagnostic { code: "42601" } }
+    // Standalone SELECT resolves unknown constants to text. INSERT binds
+    // those constants to the destination type, including a literal NULL.
+    if (try query.get("targetList")) is .Ok(list) && list.len() == width {
+        for i in 0..width {
+            if input.columns[i].field.oid == 25 && (try { list.at(i)?.get("ResTarget")?.get("val")?.get("A_Const")? }) is .Ok(_) {
+                input.columns[i].field.oid = 705
+            }
+        }
+    }
     let destinations: Vec<u64> = []
     destinations.reserve(width)
     let slots = if targets.is_empty() { Map<str,u64>.new() } else { write_slots(table) }
@@ -57,9 +67,10 @@ priv fn insert_select(mut e: transactions.Engine, s: Session, query: std.json.Va
             let oid = input.columns[values.len()].field.oid
             let .Some(value) = move cell else { values.push(.Null); continue }
             let dest = destinations[values.len()]
-            if catalog.element_type(oid) != 0 {
+            if oid == 705 { values.push(.String(move value)) }
+            else if catalog.element_type(oid) != 0 {
                 // The literal keeps every dimension and bound.
-                values.push(.String(array_output(value)?))
+                values.push(.String(array_output(value,catalog.element_type(oid))?))
             } else if oid != dest && !(catalog_integer(oid) && catalog_integer(dest)) {
                 values.push(.String(typed_text(oid, value, dest, params.time_zone, 0)?))
             } else if catalog_integer(oid) { values.push(.Integer(std.num.parse_i64(value) ?? fail Diagnostic { code: "22003" })) }
@@ -71,7 +82,7 @@ priv fn insert_select(mut e: transactions.Engine, s: Session, query: std.json.Va
     rows
 }
 
-priv fn write_sources(mut e: transactions.Engine, s: Session, query: std.json.Value)
+priv fn write_sources(mut e: transactions.Engine, s: Session, query: std.json.Value, allow_temp: bool = false)
     -> Vec<HeapSource> needs { commit.Events, std.sys.Fs } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let sources: Vec<HeapSource> = []
     if (try query_sources(query, mut sources)) is .Err(_) { fail Diagnostic { code: "0A000" } }
@@ -80,8 +91,66 @@ priv fn write_sources(mut e: transactions.Engine, s: Session, query: std.json.Va
             source.name = path_relation(mut e, s, source.name, false, source.position)?
         }
         let key = catalog.table_key(source.name)?
-        if source.unqualified && e.temporary_exists(s.tx, key)? { fail Diagnostic { code: "0A000" } }
+        if source.unqualified && e.temporary_exists(s.tx, key)? {
+            if !allow_temp { fail Diagnostic { code: "0A000" } }
+            source.temporary = true
+            continue
+        }
         e.reference_lock(s.tx, key, .TableAccessShare)?
     }
     sources
+}
+
+// A single target-list set-returning function in a SELECT without FROM
+// supplies the projection's rows. Lower it to the existing range evaluator
+// so surrounding arithmetic, coercions, and LIMIT retain normal semantics.
+priv fn expand_series(node: std.json.Value, mut series: Option<std.json.Value>) -> std.json.Value fails { Diagnostic } {
+    if node is .List { items } {
+        let result: Vec<std.json.Value> = []
+        for i in 0..items.len() { result.push(expand_series(items.get(i), mut series)?) }
+        return array(move result)
+    }
+    let .Object { keys, values } = node else { return node.clone() }
+    if (try node.get("SubLink")) is .Ok(_) { return node.clone() }
+    if (try { catalog_name(node.get("FuncCall")?.get("funcname")?)? }) == .Ok("generate_series") {
+        if series.is_some() { fail Diagnostic { code: "0A000" } }
+        series = .Some(node.clone())
+        return std.json.Value.parse("{\"ColumnRef\":{\"fields\":[{\"String\":{\"sval\":\"generate_series\"}}]}}") ?? fail Diagnostic { code: "XX000" }
+    }
+    let cells = std.buf.new<std.json.Value>()
+    for i in 0..keys.len() { cells.push(expand_series(values.get(i), mut series)?) }
+    .Object { keys: keys.clone(), values: cells }
+}
+
+priv fn series_source(query: std.json.Value) -> std.json.Value fails { Diagnostic } {
+    if (try query.get("fromClause")) is .Ok(_) { return query.clone() }
+    let .Ok(targets) = try query.get("targetList") else { return query.clone() }
+    let series: Option<std.json.Value> = .None
+    let projection = expand_series(targets, mut series)?
+    let .Some(call) = series else { return query.clone() }
+    let range = std.json.Value.parse("[{\"RangeFunction\":{\"functions\":[{\"List\":{\"items\":[${std.json.encode(call)},{}]}}]}}]") ?? fail Diagnostic { code: "XX000" }
+    let select = json_replace(query, ["targetList"], projection, true)?
+    json_replace(select, ["fromClause"], range, true)?
+}
+
+// Evaluate an uncorrelated scalar subquery once at this statement's cut.
+// query_result reads authorized heaps through the transaction's read API,
+// including SSI spans. Analysis supplies only the type, never a cached value.
+priv fn write_subquery(mut e: transactions.Engine, s: Session, value: parser.Literal, describe: bool, mut params: Parameters)
+    needs { commit.Events, std.sys.Fs, std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let .Expression(raw) = value else { return }
+    if !raw.contains("\"SubLink\"") { return }
+    let .Ok(link) = try std.json.Value.parse(raw) else { fail Diagnostic { code: "XX000" } }
+    let .Ok(sub) = try link.get("SubLink") else { return }
+    if (try attribute(sub, "subLinkType")) != .Ok("EXPR_SUBLINK") { return }
+    let .Ok(query) = try { sub.get("subselect")?.get("SelectStmt")? } else { fail Diagnostic { code: "0A000" } }
+    if s.credential.is_some() && (s.rights & branches.READ) == 0 { fail Diagnostic { code: "42501" } }
+    let sources = write_sources(mut e, s, query)?
+    let (_, result) = query_result(mut e,s,query,sources,describe,mut params)?
+    if result.columns.len() != 1 { fail Diagnostic { code: "42601", message: "subquery must return only one column" } }
+    if !describe && result.rows.len() > 1 {
+        fail Diagnostic { code: "21000", message: "more than one row returned by a subquery used as an expression" }
+    }
+    let cell: Option<str> = if describe || result.rows.is_empty() { .None } else { result.rows[0][0].clone() }
+    params.subqueries.insert(raw.clone(),scalar("", result.columns[0].field.oid, cell, parser.value_location(sub)))
 }

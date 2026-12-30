@@ -9,8 +9,10 @@ pub enum Error { Invalid, Failed, MissingSavepoint, ReadOnly, Serialization, Loc
 @derive(Copy, Eq, Show)
 pub enum Resolution { Published(u64), ReadOnly, RolledBack }
 
-priv struct Savepoint { scope_id: u64, name: str, edits: u64, temporary: u64, ranges: u64, mark: u64, cost: LogicalCost }
+priv struct Savepoint { actions: u64, notify_bytes: u64, scope_id: u64, name: str, edits: u64, temporary: u64, ranges: u64, mark: u64, cost: LogicalCost }
 priv struct Transaction {
+    actions: Vec<AsyncAction> = [],
+    notify_bytes: u64 = 0,
     id: u64,
     branch: u64,
     access: branches.Access,
@@ -18,6 +20,7 @@ priv struct Transaction {
     read_only: bool,
     connection: u64 = 0,
     advisory_keys: Set<(bool, i64)> = Set.new(),
+    database: str = "main",
     advisory_wait: Option<AdvisoryTag> = .None,
     snapshot_taken: bool = false,
     safe_wait: Vec<u64> = [],
@@ -83,6 +86,7 @@ pub linear struct Engine {
     priv account_slots: Map<str, u64> = Map.new(),
     priv unsettled: Set<u64> = Set.new(),
     priv backends: Map<u64,u32> = Map.new(),
+    priv listeners: Vec<Listener> = [],
     priv advisory: Vec<AdvisoryState> = [AdvisoryState {}],
     priv deadlock_lines: Vec<str> = [],
     priv manager: locks.Manager,
@@ -489,10 +493,12 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
         }
         observe_allocations(mut e, i, true)?
         let witness = serial_witness(mut e, i, [])
+        let committed_async = detach_committed_async(mut e, i)
         e.abort(id)?
         if tracking is .Some(key) && actor is .Some(by) {
             let _ = e.db.record_work(now, by, "\0work:$key", .{ kind: "readonly", name: key.clone(), target: branch }, [])?
         }
+        if move committed_async is .Some((b, db_name, conn, acts)) { e.publish_async(b, db_name, conn, acts) }
         remember_commit(mut e, move witness)
         return .ReadOnly
     }
@@ -517,6 +523,7 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
     observe_allocations(mut e, i, true)?
     let witness = serial_witness(mut e, i, changes)
     if changes.is_empty() {
+        publish_committed_async(mut e, i)
         e.abort(id)?
         remember_commit(mut e, move witness)
         return .ReadOnly
@@ -525,8 +532,10 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
     // No other session can run until this decision and the ledger agree.
     let account = e.active[i].account
     let cost = e.active[i].cost
+    let committed_async = detach_committed_async(mut e, i)
     remove_transaction(mut e, i)?
     let version = publish_charged(mut e, account, cost, branch, move changes, now, actor, tracking)?
+    if move committed_async is .Some((b, db_name, conn, acts)) { e.publish_async(b, db_name, conn, acts) }
     remember_commit(mut e, move witness, version)
     .Published(version)
 }
@@ -773,11 +782,13 @@ priv fn finalize_batch_tx(mut e: Engine, i: u64, commit_version: Option<u64>,
     let cost = e.active[i].cost
     // Serializable transactions never enter flush_prepared_chunk.
     let witness = serial_witness(mut e, i, [])
+    let committed_async = detach_committed_async(mut e, i)
     if (try remove_transaction(mut e, i)) is .Err(berr) {
         if account is .Some(slot) { refund(mut e.accounts[slot].usage, cost) }
         if move shared is .Some(sc) { refund_shared_counter(mut e, sc) }
         return .Err(.Branch(berr))
     }
+    if move committed_async is .Some((b, db_name, conn, acts)) { e.publish_async(b, db_name, conn, acts) }
     settle_shared_counter(mut e, counter_idx, move shared)
     if commit_version is .Some(v) {
         if account is .Some(slot) && (cost.rows != 0 || cost.write_bytes != 0) {
@@ -910,7 +921,7 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
             move merged
         }
         let coalesced_ranges = changes.is_empty() && (has_durable_ranges(e.active[i]) || entry.shared.is_some())
-        if changes.is_empty() && !coalesced_ranges {
+        if changes.is_empty() && !coalesced_ranges && e.active[i].actions.is_empty() {
             outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             continue
         }
@@ -952,7 +963,15 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
         for entry in move active_entries {
             if move entry.shared is .Some(sc) { refund_shared_counter(mut e, sc) }
             if entry.id != 0 {
-                outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
+                let committed_async: Option<(u64, str, u64, Vec<AsyncAction>)> = if (try index(e, entry.id)) is .Ok(i) {
+                    detach_committed_async(mut e, i)
+                } else { .None }
+                if abort_batch_tx(mut e, entry.id)? is .Some(err) {
+                    outcomes[entry.pos] = .Err(err)
+                } else {
+                    if move committed_async is .Some((b, db_name, conn, acts)) { e.publish_async(b, db_name, conn, acts) }
+                    outcomes[entry.pos] = .Ok(.ReadOnly)
+                }
             }
         }
         return

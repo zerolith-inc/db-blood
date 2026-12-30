@@ -264,6 +264,16 @@ RULES = [
      "TRUE", "LockExclusion"),
     ("TupleLockChain", "w2Blocked' = ConflictsWithWrite(mode, reqLock)",
      "w2Blocked' = FALSE", "TraversedLockProtectsSuccessor"),
+    ("AsyncNotify", "inbox' = IF listening THEN pending ELSE <<>>",
+     "inbox' = IF listening \\/ staged THEN pending ELSE <<>>", "Visibility"),
+    ("AsyncNotify", "inbox' = IF listening' THEN inbox ELSE <<>>",
+     "inbox' = inbox", "Visibility"),
+    ("AsyncNotify", "pending' = SubSeq(pending,1,saved-1)",
+     "pending' = pending", "SavepointRollback"),
+    ("AsyncNotify", "Deliver == /\\ ~busy /\\ listening /\\ inbox # <<>>",
+     "Deliver == /\\ listening /\\ inbox # <<>>", "IdleDelivery"),
+    ("AsyncNotify", "IF p \\in At(pending) THEN pending ELSE Append(pending,p)",
+     "Append(pending,p)", "Unique"),
 ]
 
 
@@ -335,7 +345,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) < 215 or len({r[0] for r in RULES}) < 39:
+    if len(RULES) < 220 or len({r[0] for r in RULES}) < 40:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

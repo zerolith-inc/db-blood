@@ -518,8 +518,13 @@ priv fn time_call(data: CatalogData, columns: [CatalogColumn], call: std.json.Va
     let nodes = catalog_arguments(call,name,2)?
     let key = catalog_expr(data,columns,nodes.at(0)?)?
     let input = catalog_expr(data,columns,nodes.at(1)?)?
+    if name == "to_char" {
+        if key.field.oid != 1082 && key.field.oid != 1114 && key.field.oid != 1184 { fail NotFound {} }
+        return .{ field: .{ name: name.clone(), oid: 25 }, op: .Call("time:to_char"),
+            args: [move key, catalog_coerce(move input, 25)?] }
+    }
     let id = input.field.oid
-    if id != 1114 && id != 1184 && !(id == 1083 && name != "timezone") { fail NotFound {} }
+    if id != 1114 && id != 1184 && !((id == 1082 || id == 1083) && name != "timezone") { fail NotFound {} }
     let oid = if name == "extract" { 1700u64 } else if name == "date_part" { 701u64 } else if id == 1114 { 1184u64 } else { 1114u64 }
     .{ field: .{ name: name.clone(), oid }, op: .Call("time:$name"), args: [move key, move input] }
 }
@@ -531,6 +536,56 @@ priv fn temporal_compare(a: i64, b: i64, op: str) -> str fails { NotFound } {
     })
 }
 
+// Calendar pictures use session-local wall time for timestamptz.
+priv fn local_calendar(mut zones: Map<str,time.TimeZone>, raw: str, oid: u64, zone: str) -> i64 fails { Diagnostic } {
+    let stamp = stamp_value(raw, oid, zone, 0)?
+    if oid == 1184 { stamp + cached_offset(mut zones, zone, stamp, false)? } else { stamp }
+}
+
+priv fn calendar_picture(stamp: i64, mask: str) -> str fails { Diagnostic, NotFound } {
+    let date = civil_date(stamp)?
+    let time = stamp - civil_day(stamp) * DAY_US
+    let months = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    let month = months[date.month.to_u64()-1]
+    let upper = std.text.ascii_upper_str(mask)
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    let quoted = false
+    while i < mask.len() {
+        if mask.byte(i) == '"' { quoted = !quoted; i += 1; continue }
+        let token = if quoted { "" } else {
+            for part in ["MONTH","HH24","YYYY","MON","YY","MM","DD","MI","SS"] {
+                if upper[i..].starts_with(part) { break part.clone() }
+            } else { "" }
+        }
+        if token.is_empty() {
+            let end = next_character(mask, i)
+            bytes.push_str(mask[i..end])
+            i = end
+            continue
+        }
+        let value = match token {
+            "MONTH" | "MON" => {
+                let text = if token == "MON" { month[..3].clone() } else { "$month${"         "[month.len()..]}" }
+                if mask.byte(i) != upper.byte(i) { std.text.ascii_lower_str(text) }
+                else if mask.byte(i+1) == upper.byte(i+1) { std.text.ascii_upper_str(text) }
+                else { text }
+            },
+            "YYYY" => "$date"[..4].clone(),
+            "YY" => "$date"[2..4].clone(),
+            "MM" => two_digits(date.month.to_i64()),
+            "DD" => two_digits(date.day.to_i64()),
+            "HH24" => two_digits(time/HOUR_US),
+            "MI" => two_digits(time/MINUTE_US%60),
+            "SS" => two_digits(time/1000000%60),
+            _ => fail NotFound {},
+        }
+        bytes.push_str(value)
+        i += token.len()
+    }
+    std.text.from_utf8(bytes) ?? fail NotFound {}
+}
+
 priv fn temporal_operation(mut zones: Map<str,time.TimeZone>, data: CatalogData, op: str, expr: Scalar, inputs: [Option<str>]) -> str fails { Diagnostic, NotFound } {
     let a = inputs[0].clone() ?? fail NotFound {}
     let b = inputs[1].clone() ?? fail NotFound {}
@@ -538,12 +593,21 @@ priv fn temporal_operation(mut zones: Map<str,time.TimeZone>, data: CatalogData,
     let y = expr.args[1].field.oid
     let oid = expr.field.oid
     let zone = data.time_zone
+    if op == "to_char" { return calendar_picture(local_calendar(mut zones,a,x,zone)?, b)? }
     if op == "extract" || op == "date_part" {
         if y == 1083 {
             let value = time_part(std.text.ascii_lower_str(a), stamp_value(b,y,zone,0)?)?
             return if op == "date_part" { float_value(value,701,0)? } else { value }
         }
-        if a != "epoch" { fail NotFound {} }
+        if a != "epoch" {
+            let date = civil_date(local_calendar(mut zones,b,y,zone)?)?
+            return match std.text.ascii_lower_str(a) {
+                "year" | "years" => "${date.year}",
+                "month" | "months" => "${date.month.to_u64()}",
+                "day" | "days" => "${date.day.to_u64()}",
+                _ => fail NotFound {},
+            }
+        }
         if b == "infinity" { return "Infinity" }
         if b == "-infinity" { return "-Infinity" }
         let stamp = stamp_value(b,y,zone,0)?
@@ -823,6 +887,7 @@ priv fn formatted_interval(span: Span, style: str) -> str {
 // Apply presentation only to text fields on the current page. A suspended
 // portal retains canonical values for later pages and binary transmission.
 priv fn format_page(s: Session, move result: Output, formats: [u16]) -> Output fails { Diagnostic } {
+    result = format_float_page(s, move result, formats)?
     let style = date_style(s)
     let interval = s.interval_style()
     if style.starts_with("ISO") && interval == "postgres" { return result }

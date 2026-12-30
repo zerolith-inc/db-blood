@@ -1,9 +1,93 @@
 namespace executor
 
+// The lexer reports through the offending character, clipping the start
+// on a UTF-8 boundary just as PostgreSQL's report_json_context does.
+priv fn json_escape_error(raw: str, position: i32, end: u64, detail: str, zero: bool = false) -> Diagnostic {
+    let line = 1u64
+    let start = 0u64
+    for i in 0..end {
+        if raw.byte(i) == '\n' { line += 1; start = i + 1 }
+    }
+    let at = start
+    while end - at >= 50 { at = next_character(raw, at) }
+    if at - start <= 3 { at = start }
+    let prefix = if at > start { "..." } else { "" }
+    let suffix = if end < raw.len() && raw.byte(end) != '\n' && raw.byte(end) != '\r' { "..." } else { "" }
+    let excerpt = raw[at..end].clone()
+    .{ code: if zero { "22P05" } else { "22P02" }, position, detail: detail.clone(),
+        message: if zero { "unsupported Unicode escape sequence" } else { "invalid input syntax for type json" },
+        context: "JSON data, line $line: $prefix$excerpt$suffix" }
+}
+
+// Raw json checks the shape of each escape. Converting to jsonb or
+// extracting a member also requires every escape to decode to SQL text.
+// Check before std.json replaces an unpaired surrogate with U+FFFD.
+priv fn json_escapes(raw: str, position: i32, decode: bool) fails { Diagnostic } {
+    let token = 0u64
+    let low = "Unicode low surrogate must follow a high surrogate."
+    let high = false
+    let quoted = false
+    let at = 0u64
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if c != '\\' || !quoted {
+            if high { fail json_escape_error(raw, position, next_character(raw, at), low) }
+            if quoted && c < 32 {
+                let hex = std.enc.hex_str([c])
+                fail json_escape_error(raw, position, at, "Character with value 0x$hex must be escaped.")
+            }
+            if c == '"' {
+                if !quoted { token = at }
+                quoted = !quoted
+            }
+            at += 1
+            continue
+        }
+        at += 1
+        if at == raw.len() { break }
+        if raw.byte(at) != 'u' {
+            let end = next_character(raw, at)
+            if high { fail json_escape_error(raw, position, end, low) }
+            if !"\"\\/bfnrt".contains(raw[at..end]) {
+                let escape = raw[at-1..end].clone()
+                fail json_escape_error(raw, position, end, "Escape sequence \"$escape\" is invalid.")
+            }
+            at = end
+            continue
+        }
+        at += 1
+        let unit = 0u64
+        for _ in 0..4 {
+            if at == raw.len() { break }
+            let digit = std.enc.hex_nibble(raw.byte(at)) ?? fail json_escape_error(raw, position, next_character(raw, at),
+                "\"\\u\" must be followed by four hexadecimal digits.")
+            unit = unit * 16 + digit.to_u64()
+            at += 1
+        }
+        if at == raw.len() { break }
+        if !decode { continue }
+        if unit >= 0xd800 && unit < 0xdc00 {
+            if high { fail json_escape_error(raw, position, at, "Unicode high surrogate must not follow a high surrogate.") }
+            high = true
+        } else {
+            if high != (unit >= 0xdc00 && unit < 0xe000) { fail json_escape_error(raw, position, at, low) }
+            high = false
+            if unit == 0 { fail json_escape_error(raw, position, at, "\\u0000 cannot be converted to text.", true) }
+        }
+    }
+    if quoted {
+        let text = raw[token..].clone()
+        fail json_escape_error(raw, position, raw.len(), "Token \"$text\" is invalid.")
+    }
+}
+
 // Keep the spelling of JSON numbers until numeric conversion. json.Value
 // preserves duplicate keys and resolves lookups from the last member.
-priv fn json_input(raw: str, position: i32 = 0) -> std.json.Value fails { Diagnostic } {
+priv fn json_input(raw: str, position: i32 = 0, decode: bool = true) -> std.json.Value fails { Diagnostic } {
+    let escaped = raw.contains("\\")
+    if escaped { json_escapes(raw, position, decode)? }
     let .Ok(value) = try std.json.Value.parse(raw) else {
+        if !escaped { json_escapes(raw, position, decode)? }
         let text = raw.trim()
         let detail = ""
         if text.is_empty() || text == "{" || text == "[" {
@@ -291,4 +375,82 @@ priv fn json_function(data: CatalogData, columns: [CatalogColumn], call: std.jso
         } else { args.push(catalog_coerce(move arg, if i == 3 { 16u64 } else { 3802u64 })?) }
     }
     .{ field: .{ name: name.clone(), oid: if count == 1 { 25 } else { 3802 } }, op: .Call("json:$name"), args }
+}
+
+priv fn json_raw_input(raw: str, position: i32 = 0) -> str fails { Diagnostic } {
+    let _ = json_input(raw, position, false)?
+    raw.clone()
+}
+
+priv fn json_raw_operator(move lhs: Scalar, move rhs: Scalar, name: str) -> Scalar fails { NotFound } {
+    let kind = rhs.field.oid
+    let oid = match name {
+        "->>" | "#>>" => 25u64,
+        "->" | "#>" => 114u64,
+        _ => fail NotFound {},
+    }
+    if name == "#>" || name == "#>>" {
+        if kind != 1009 && kind != 705 { fail NotFound {} }
+    } else if kind != 705 && kind != 25 && kind != 23 { fail NotFound {} }
+    .{ field: .{ name: "?column?", oid }, op: .Call("json_raw:$name"), args: [move lhs, move rhs] }
+}
+
+// Locate a child by its ordinal in the validated JSON tree. Delimiters
+// inside strings and nested containers belong to the child itself.
+priv fn json_member_slice(raw: str, ordinal: u64) -> str fails { NotFound } {
+    let depth = 0u64
+    let index = 0u64
+    let quoted = false
+    let start = 1u64
+    let i = start
+    while i < raw.len() {
+        let c = raw.byte(i)
+        i += 1
+        if quoted && c == '\\' { i += 1; continue }
+        if c == '"' { quoted = !quoted; continue }
+        if quoted { continue }
+        if c == '[' || c == '{' { depth += 1; continue }
+        if depth != 0 {
+            if c == ']' || c == '}' { depth -= 1 }
+            continue
+        }
+        if c == ':' { start = i }
+        if c == ',' || c == ']' || c == '}' {
+            if index == ordinal { return raw[start..i-1].trim() }
+            index += 1
+            start = i
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn json_raw_operation(op: str, args: [Scalar], inputs: [Option<str>]) -> Option<str> fails { NotFound, Diagnostic } {
+    let raw = inputs[0].clone() ?? return .None
+    let key = inputs[1].clone() ?? return .None
+    let kind = args[1].field.oid
+    let path: Vec<str> = if op == "#>" || op == "#>>" {
+        let names = json_path(key, kind, false)? ?? return .None
+        kind = 0
+        names
+    } else { [key.clone()] }
+    let node = json_input(raw)?
+    raw = raw.trim()
+    for part in path {
+        let index = if node is .Object { keys, .. } && kind != 23 {
+            let found: Option<u64> = .None
+            for i in 0..keys.len() { if keys.get(i) == part { found = .Some(i) } }
+            found ?? return .None
+        } else if node is .List { items } && (kind == 0 || kind == 23) {
+            let pos = json_index(part, items.len()) ?? return .None
+            if pos < 0 || pos.to_u64() >= items.len() { return .None }
+            pos.to_u64()
+        } else { return .None }
+        raw = json_member_slice(raw, index)?
+        node = json_read(node, part, kind) ?? return .None
+    }
+    if op == "->>" || op == "#>>" {
+        if node is .Null { return .None }
+        if node is .Str { value } { return .Some(value.clone()) }
+    }
+    .Some(move raw)
 }

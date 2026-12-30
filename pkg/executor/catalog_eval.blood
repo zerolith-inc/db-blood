@@ -130,7 +130,11 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Bitwise(_) | .Math(_) => {
             let .Some(a) = eval_target(mut changes, data, columns, row, args[0])? else { return .None }
             if expr.op is .Bitwise(op) {
-                if expr.field.oid == 829 {
+                if bit_type(expr.field.oid) {
+                    let b = if op == "~" { "" } else { eval_target(mut changes, data, columns, row, args[1])? ?? return .None }
+                    return .Some(bit_operation(a,b,op)?)
+                }
+                if expr.field.oid == 829 || expr.field.oid == 774 {
                     if op == "~" { return .Some(mac_bits(a, a, op)?) }
                     let .Some(b) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
                     return .Some(mac_bits(a, b, op)?)
@@ -143,6 +147,9 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             }
             let .Some(b) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
             if expr.op is .Math(op) {
+                if args[0].field.oid == 790 || args[1].field.oid == 790 {
+                    return .Some(money_math(a,b,args[0].field.oid,args[1].field.oid,op)?)
+                }
                 if expr.field.oid == 1700 { return .Some(decimal_math(a,b,op)?) }
                 if expr.field.oid == 700 || expr.field.oid == 701 { return .Some(float_math(a,b,op,expr.field.oid)?) }
             }
@@ -162,6 +169,10 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             let offset = eval_target(mut changes, data, columns, row, args[1])?
             let .Some(raw) = value else { return .None }
             let index = std.num.parse_u64(offset ?? return .None) ?? return .None
+            if args[0].field.oid == 600 {
+                if index > 1 { return .None }
+                return .Some(raw[1..raw.len()-1].clone().split(",")[index].clone())
+            }
             let origin = if key_origin(args[0].field.oid) == "1" { 1u64 } else { 0u64 }
             let parts = raw.split(" ")
             if index < origin || index - origin >= parts.len() { return .None }
@@ -188,10 +199,23 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 if expr.field.modifier == -1 { return .Some(text) }
                 let array = array_parts(text)?
                 for i in 0..array.cells.len() {
-                    if array.cells[i] != "n" { array.cells[i] = "v${cast_modifier(element, array.cells[i][1..].clone(), expr.field.modifier, data.time_zone)?}" }
+                    if array.cells[i] == "n" { continue }
+                    let cell = array.cells[i][1..].clone()
+                    let resized = if bit_type(element) { bit_resize(cell,element,expr.field.modifier) }
+                        else { cast_modifier(element,cell,expr.field.modifier,data.time_zone)? }
+                    array.cells[i] = "v$resized"
                 }
                 return .Some(array_pack(move array))
             }
+            if bit_type(oid) {
+                if catalog_integer(source) && oid == 1560 {
+                    let integer = std.num.parse_i64(raw) ?? fail NotFound {}
+                    return .Some(integer_bits(integer,expr.field.modifier)?)
+                }
+                let bits = catalog_value(source,value,oid,0)? ?? return .None
+                return .Some(bit_resize(bits,oid,expr.field.modifier))
+            }
+            if oid == 1700 && source == 790 { return .Some(money_text(money_cents(raw)?,false)) }
             if oid == 1700 {
                 if source == 700 || source == 701 { return .Some(float_decimal_cast(raw, source, expr.field.modifier, expr.position)?) }
                 return .Some(decimal_cast(raw, expr.field.modifier, expr.position)?)
@@ -241,6 +265,14 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 return value
             }
             if oid == 25 && source == 16 { return .Some(if raw == "t" { "true" } else { "false" }) }
+            if float_display_type(source) && (oid == 25 || oid == 1043) {
+                let extra = if data.configuration.get_view("extra_float_digits") is .Some(raw_extra) {
+                    std.num.parse_i64(raw_extra) ?? 1
+                } else { data.extra_float_digits }
+                let displayed = float_display(raw,source,extra)?
+                let from = catalog.element_type(source)
+                return .Some(if from == 0 { displayed } else { array_output(displayed,from)? })
+            }
             if temporal_type(source) && (oid == 25 || oid == 1043) {
                 return .Some(formatted_time(raw,source,data.time_zone,data.date_style,data.interval_style)?)
             }
@@ -269,7 +301,7 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 return catalog_test(.Some("${char_byte(a)}"), .Some("${char_byte(b)}"), name, true)?
             }
             if oid == 600 && left is .Some(a) && right is .Some(b) && name == "<>" {
-                return .Some(pg_bool(a != b))
+                return .Some(geo_operation(name,600,600,a,b)?)
             }
             if oid == 602 {
                 let .Some(a) = left else { return .None }
@@ -479,11 +511,30 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 return .Some(current_time_value(data,name,expr.field.oid)?)
             }
             if name == "current_setting" || name == "set_config" { return config_call(data, mut changes.settings, name, inputs)? }
+            if name == "pg_notify" || name == "pg_notification_queue_usage" { return eval_notify_function(mut changes, data, name, inputs)? }
             if name.starts_with("time:") { return .Some(temporal_operation(mut changes.zones,data,name[5..],expr,inputs)?) }
             if name.starts_with("json:") { return json_operation(name[5..],args,inputs)? }
+            if name.starts_with("json_raw:") { return json_raw_operation(name[9..], args, inputs)? }
             let .Some(id) = inputs[0] else { return .None }
+            if name.starts_with("geo:") || name == "line" {
+                let op = if name == "line" { name.clone() } else { name[4..].clone() }
+                return .Some(geo_operation(op,args[0].field.oid,args[1].field.oid,id,inputs[1].clone() ?? fail NotFound {})?)
+            }
+            if bit_type(args[0].field.oid) { return .Some(bit_function(name,id,inputs)?) }
             let output = match name {
+                "cash_words" => money_words(money_cents(id)?),
+                "cashlarger" | "cashsmaller" => {
+                    let other = inputs[1].clone() ?? fail NotFound {}
+                    if (money_cents(id)? > money_cents(other)?) == (name == "cashlarger") { id.clone() } else { other }
+                },
+                "macaddr8_set7bit" => mac_bits(id, "02:00:00:00:00:00:00:00", "|")?,
+                "trunc" if expr.field.oid == 774 => "${id[..8]}:00:00:00:00:00",
                 "trunc" if expr.field.oid == 829 => "${id[..8]}:00:00:00",
+                "center" => "${id[1..].clone().split("),")[0]})",
+                "radius" | "diameter" | "area" => {
+                    let radius = geo_coords(id)?[2]
+                    float_output(if name == "area" { circle_area(radius) } else if name == "diameter" { 2.0*radius } else { radius },701)?
+                },
                 "point" => "($id,${inputs[1].clone() ?? fail NotFound {}})",
                 "lseg" => "[$id,${inputs[1].clone() ?? fail NotFound {}}]",
                 "isopen" => pg_bool(id.starts_with("[")),
@@ -622,6 +673,8 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                         let n = std.num.parse_i64(modifier) ?? fail NotFound {}
                         if id == "1043" && n >= 4 { return .Some("character varying(${n - 4})$suffix") }
                         if id == "1042" && n >= 4 { return .Some("character(${n - 4})$suffix") }
+                        if id == "1560" && n >= 1 { return .Some("bit($n)$suffix") }
+                        if id == "1562" && n >= 1 { return .Some("bit varying($n)$suffix") }
                         if id == "1184" { return .Some("timestamp($n) with time zone$suffix") }
                         if id == "1114" { return .Some("timestamp($n) without time zone$suffix") }
                         if id == "1083" { return .Some("time($n) without time zone$suffix") }
@@ -646,7 +699,7 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                     let unique = if index.unique { "UNIQUE " } else { "" }
                     let opclass = if index.pattern.is_empty() { "" } else { " ${index.pattern}" }
                     let nulls = if index.nulls_equal { " NULLS NOT DISTINCT" } else { "" }
-                    let method = if index.hash { "hash" } else { "btree" }
+                    let method = if index.gist { "gist" } else if index.hash { "hash" } else { "btree" }
                     "CREATE ${unique}INDEX ${index.name} ON $schema${index.owner} USING $method (${index.field}$opclass)${index.include}$nulls${index.predicate}"
                 },
                 _ => fail NotFound {},

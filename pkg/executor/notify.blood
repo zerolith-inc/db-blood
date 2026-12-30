@@ -1,0 +1,95 @@
+namespace executor
+
+priv fn bind_notify_function(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Scalar fails { NotFound, Diagnostic } {
+    if name == "pg_notification_queue_usage" {
+        parser.value_fields(call, ["funcname","funcformat","location"])?
+        return .{ field: .{ name: name.clone(), oid: 701 }, op: .Call(name.clone()), position: parser.value_location(call) }
+    }
+    let nodes = catalog_arguments(call, name, 2)?
+    let ch = catalog_coerce(catalog_expr(data, columns, nodes.at(0)?)?, 25, data.time_zone)?
+    let msg = catalog_coerce(catalog_expr(data, columns, nodes.at(1)?)?, 25, data.time_zone)?
+    .{ field: .{ name: name.clone(), oid: 2278 }, op: .Call(name.clone()), position: parser.value_location(call), args: [notify_text(move ch), notify_text(move msg)] }
+}
+
+// pg_notify is non-strict. NULL channel is invalid, and NULL payload
+// denotes the empty string. Normalize before strict function dispatch.
+priv fn notify_text(move arg: Scalar) -> Scalar {
+    .{ field: .{ name: "", oid: 25 }, op: .Choose("coalesce"), args: [move arg, scalar("",25,.Some(""))] }
+}
+
+priv fn validate_notify_arguments(channel: str, payload: str) fails { Diagnostic } {
+    if channel.is_empty() {
+        fail Diagnostic { code: "22023", message: "channel name cannot be empty" }
+    }
+    if channel.len() >= 64 {
+        fail Diagnostic { code: "22023", message: "channel name too long" }
+    }
+    if payload.len() >= 8000 {
+        fail Diagnostic { code: "22023", message: "payload string too long" }
+    }
+}
+
+priv fn eval_notify_function(mut changes: ScalarEffects, data: CatalogData, name: str, inputs: [Option<str>])
+    -> Option<str> fails { Diagnostic } {
+    if name == "pg_notification_queue_usage" {
+        return .Some(data.notify_queue_usage.clone())
+    }
+    let channel = inputs[0].clone() ?? ""
+    let payload = inputs[1].clone() ?? ""
+    validate_notify_arguments(channel, payload)?
+    if data.describing { return .Some("") }
+    changes.settings.push(.{ notify: true, name: channel, value: .Some(payload), local: true })
+    .Some("")
+}
+
+priv fn populate_runtime_catalogs(mut data: CatalogData, mut e: transactions.Engine, s: Session, need: CatalogNeeds)
+    fails { transactions.Error } {
+    if e.has_listeners() {
+        let capacity = transactions.NOTIFY_QUEUE_LIMIT
+        let bytes = std.num.min(capacity, e.queue_bytes(s.tx, s.database)?)
+        if bytes != 0 { data.notify_queue_usage = float_output(bytes.to_f64() / capacity.to_f64(),701) ?? fail transactions.Error.Invalid }
+    }
+    if !need.locks { return }
+    let database = match data.database {
+        "postgres" => "5", "template0" => "4", "template1" => "1", _ => "4294967295",
+    }
+    for (pid,tag,granted) in e.advisory_rows(s.tx)? {
+        let classid = (tag.key >> 32).to_u32()
+        let objid = tag.key.to_u32()
+        let mode = if tag.shared { "ShareLock" } else { "ExclusiveLock" }
+        data.lock_rows.push([.Some("advisory"), .Some(database.clone()), .None, .None, .None, .None, .None,
+            .Some("$classid"), .Some("$objid"), .Some(if tag.two_keys { "2" } else { "1" }),
+            .None, .Some("$pid"), .Some(mode), .Some(pg_bool(granted)), .Some("f"), .None])
+    }
+}
+
+priv fn stage_notify(mut e: transactions.Engine, tx: u64, channel: str, payload: str)
+    fails { transactions.Error, Diagnostic } {
+    validate_notify_arguments(channel, payload)?
+    try { e.stage_async(tx, .Send(channel.clone(), payload.clone()))? } catch {
+        transactions.Error.BudgetExceeded => fail Diagnostic { code: "54000", message: "too many notifications in the NOTIFY queue" },
+        _ => ?,
+    }
+}
+
+priv fn apply_change(mut s: Session, mut e: transactions.Engine, change: SettingChange) fails { transactions.Error, Diagnostic } {
+    if change.notify {
+        if s.credential.is_some() && (s.rights & branches.WRITE) == 0 { fail Diagnostic { code: "42501" } }
+        stage_notify(mut e, s.tx, change.name.clone(), change.value.clone() ?? "")?
+    } else { write_setting(mut s, change.name, change.value, change.local) }
+}
+
+pub fn Session.take_notifications(s: Session, mut e: transactions.Engine, now: u64 = 0) -> Vec<Notification> {
+    let notes: Vec<Notification> = []
+    if s.owner != .Some(e.instance_id()) || s.state != .Idle || s.tx != 0 || s.connection == 0 || s.pending.is_some() || s.has_deferred_commit() { return notes }
+    let .Live(branch) = s.target else { return notes }
+    if !e.listener_active(now, branch, s.credential) {
+        e.unlisten_all(s.connection)
+        return notes
+    }
+    for n in move e.take_notices(s.connection) {
+        notes.push(.{ pid: n.pid, channel: move n.channel, payload: move n.payload })
+    }
+    notes
+}
