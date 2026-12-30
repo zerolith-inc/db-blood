@@ -258,7 +258,7 @@
                   (pkgs.callPackage ./nix/apalache.nix { })
                   (pkgs.callPackage ./nix/elle.nix { })
                   (pkgs.callPackage ./nix/sqlancer.nix { })
-                  git curl openssl rclone cacert patchelf shellcheck shfmt actionlint
+                  git curl openssl rclone cacert patchelf shellcheck actionlint
                 ];
                 BLOOD_CC = "${common.bloodCC}/bin/clang";
                 shellHook = common.bloodPkgShellHook;
@@ -295,7 +295,7 @@
             default = pkgs.mkShell {
               packages = with pkgs; [
                 common.ael common.blood common.bloodCC postgresql_18
-                common.pgQuery common.pgPglz llhttp curl openssl git jq shfmt
+                common.pgQuery common.pgPglz llhttp curl openssl git jq
                 (python3.withPackages (p: [ common.harness p.psycopg ]))
               ];
               BLOOD_CC = "${common.bloodCC}/bin/clang";
