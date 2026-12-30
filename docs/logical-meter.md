@@ -63,6 +63,32 @@ For a table with a text primary key, bigint and text, inserting `('a', -1, NULL)
 
 `Session.pending_cost` reports the current transaction's DML and, for sessions bound to a budget, catalog changes. Parse, Describe and Bind add nothing. Execute stages the cost until successful implicit Sync or explicit commit. A failed implicit cycle discards it. `Session.committed_cost` reports publications observed by that session, saturating each counter at the unsigned 64-bit maximum.
 
+### Point UPDATE work per affected row
+
+[Issue #201](https://github.com/zerolith-inc/db/issues/201#issuecomment-8235218253) compares `f0082055` with the isolated meter change in `82b83aa2` on Blood 0.0.28, a shared i5-12400 (CPUs 0–11) and local NVMe/ext4. Each native release run used one Simple Query executor session and a fresh durable local store. Each table had one row `(k int PRIMARY KEY, v int, payload text)` with `k=1`, `v=0` and seed-35 alphanumeric text. After one warmup `UPDATE t SET v=v+1 WHERE k=1`, measure 64 updates inside a transaction followed by rollback, then 32 autocommits. Check every command tag, the final value and the full payload after each window. The logical charge remains 51 bytes plus the payload per UPDATE.
+
+Medians below use seven alternating pairs after one warmup pair. Values run from base to candidate. Allocation counts use Blood heap counters. Copied bytes cover out-of-line `memcpy` and `memmove` calls and exclude inlined copies. Allocation counts and rollback copy totals were identical across repeats of each build. The largest within-build spread for autocommit copies was under five bytes per row.
+
+| Payload | Window | Allocations | Allocated bytes | Copied bytes |
+|---|---|---:|---:|---:|
+| Empty | Rollback | 283.55 → 277.55 | 146,176 → 145,568 | 31,928 → 31,809 |
+| Empty | Autocommit | 379.91 → 373.91 | 155,340 → 154,732 | 53,987 → 53,868 |
+| 4 KiB | Rollback | 291.55 → 283.55 | 195,369 → 186,502 | 81,334 → 72,972 |
+| 4 KiB | Autocommit | 388.53 → 380.53 | 238,302 → 229,435 | 123,633 → 115,271 |
+| 64 KiB | Rollback | 292.55 → 284.55 | 932,713 → 800,966 | 818,692 → 687,450 |
+| 64 KiB | Autocommit | 391.28 → 383.28 | 1,334,437 → 1,202,690 | 1,102,793 → 971,551 |
+
+A separate dev trace counted **four composite key encodes, two heap key encodes and three lock reads per row** on both revisions at all widths in both windows. Timing and WAL growth require uninstrumented builds.
+
+Run the checked-in work bounds with `nix develop -c blood test --engine native pkg/executor/logical_size_tests.blood`. Restoring `logical_record(...).len()` at the UPDATE call site raised the wide run to 55,485,000 allocated bytes, exceeding the narrow-adjusted 53,381,640-byte bound. Separate regressions reject copying a changed composite key and reversing the component order.
+
+To reproduce the table, use the scratch instrumentation and alternating run script linked above. Run these commands in separate instrumented release and key-trace archives inside `nix develop`.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --release -k 'profile point updates' --show-output
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --dev -k 'profile point updates' --show-output
+```
+
 ## Catalog and sequence encoding v2
 
 A session bound by `Session.for_work` reserves the complete logical table or index definition before staging it. Catalog and sequence changes use bytes and zero rows. An index definition counts once even if creating or dropping it rewrites many postings. A generated primary key index also has its own definition. Private heap locators add no separate charge.
