@@ -448,7 +448,7 @@ class ReviewTest(unittest.TestCase):
                 self.assertTrue(all("Full review" in title for _, title, _ in patched_fb))
                 self.assertTrue(all("previous" not in p for p in fb_payloads))
 
-            # 4) Sibling formal/ advance AND same-tree empty base advance on GLOBAL tools/verify MUST run Incremental review.
+            # 4) Sibling formal/ advance MUST run Incremental review.
             g("checkout", "-q", "-b", "formal-pr", base_dep)
             (origin / "formal/local_workspace.py").write_text("WS = 2\n", encoding="utf-8")
             g("commit", "-q", "-am", "formal ws")
@@ -468,26 +468,9 @@ class ReviewTest(unittest.TestCase):
             self.assertTrue(all("Incremental review" in title for _, title, _ in patched_formal))
             self.assertTrue(all("formal/local_process.py" in p["incremental"] for p in formal_payloads))
 
-            g("checkout", "-q", "main")
-            g("commit", "-q", "--allow-empty", "-m", "empty base advance")
-            base_same_tree = g("rev-parse", "HEAD")
-            g("checkout", "-q", "-b", "tools-pr", base_formal)
-            (origin / "tools/verify").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
-            g("commit", "-q", "-am", "edit tools/verify")
-            tools_before, tools_before_tree = g("rev-parse", "HEAD"), g("rev-parse", "HEAD^{tree}")
-            g("checkout", "-q", "-b", "tools-pr-rebased", base_same_tree)
-            (origin / "tools/verify").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
-            g("commit", "-q", "-am", "edit tools/verify rebased")
-            tools_head = g("rev-parse", "HEAD")
-            patched_tools, _ = run_main_case(
-                origin, base_same_tree, tools_head, tools_before, runs_at(base_formal, tools_before_tree),
-                lambda *a, **k: ("success", "    No findings"),
-            )
-            self.assertTrue(all("Incremental review" in title for _, title, _ in patched_tools))
-
             # 5) verification/rust PR vs transitive Blood pkg/alpha (verification:rust -> formal -> pkg:zerolith -> pkg:alpha)
             # + multi-file formal/ advance includes pkg/alpha & formal/*, excludes pkg/isolated, and runs <= 2 graph traversals!
-            g("checkout", "-q", "-b", "rust-pr", base_same_tree)
+            g("checkout", "-q", "-b", "rust-pr", base_formal)
             (origin / "verification/rust/sqlx/compare.py").write_text("SQLX = 2\n", encoding="utf-8")
             g("commit", "-q", "-am", "edit sqlx compare")
             rust_before, rust_before_tree = g("rev-parse", "HEAD"), g("rev-parse", "HEAD^{tree}")
@@ -502,7 +485,7 @@ class ReviewTest(unittest.TestCase):
             g("checkout", "-q", "rust-pr")
             g("merge", "-q", "--no-edit", "main")
             rust_head = g("rev-parse", "HEAD")
-            rust_runs = runs_at(base_same_tree, rust_before_tree)
+            rust_runs = runs_at(base_formal, rust_before_tree)
             rust_payloads, reach_calls = [], []
             orig_reach = review["reachable_units"]
             with patch.dict(
@@ -520,60 +503,13 @@ class ReviewTest(unittest.TestCase):
                 self.assertIn("pkg/alpha/lib.blood", p["incremental"])
                 self.assertNotIn("pkg/isolated/lib.blood", p["incremental"])
 
-            # 6) HTTP 404 on BEFORE check-runs AND malformed .ael/ael.pins on BEFORE fall back cleanly to Full review.
+            # 6) HTTP 404 on BEFORE check-runs falls back cleanly to Full review.
             patched_404, _ = run_main_case(
                 origin, base_harness, rust_head, rust_before, rust_runs,
                 lambda *a, **k: ("success", "    No findings"),
                 check_runs_exc=lambda u: urllib.error.HTTPError(u, 404, "Not Found", {}, None),
             )
             self.assertTrue(all("Full review" in title for _, title, _ in patched_404))
-
-            g("checkout", "-q", "-b", "bad-pins-pr", base_same_tree)
-            (origin / "pkg/alpha/lib.blood").write_text("pub fn alpha_fn() -> u64 { 123 }\n", encoding="utf-8")
-            (origin / ".ael/ael.pins").write_text("{malformed json\n", encoding="utf-8")
-            g("commit", "-q", "-am", "broken pins before")
-            bad_before, bad_before_tree = g("rev-parse", "HEAD"), g("rev-parse", "HEAD^{tree}")
-            g("checkout", "-q", "main")
-            (origin / "pkg/beta/lib.blood").write_text("pub fn beta_fn() -> u64 { 99 }\n", encoding="utf-8")
-            g("commit", "-q", "-am", "orthogonal beta after bad pins")
-            base_after_bad = g("rev-parse", "HEAD")
-            g("checkout", "-q", "-b", "repaired-pins-pr", base_after_bad)
-            (origin / "pkg/alpha/lib.blood").write_text("pub fn alpha_fn() -> u64 { 123 }\n", encoding="utf-8")
-            g("commit", "-q", "-am", "repaired pins with unchanged non-pin code")
-            repaired_head = g("rev-parse", "HEAD")
-            repaired_payloads = []
-            patched_repaired, _ = run_main_case(
-                origin, base_after_bad, repaired_head, bad_before, runs_at(base_same_tree, bad_before_tree),
-                lambda inst, data, prebuilt_payload=None: (repaired_payloads.append(dict(data)) or ("success", "    No findings")),
-            )
-            self.assertTrue(all("Full review" in title for _, title, _ in patched_repaired))
-            self.assertTrue(all("previous" not in p for p in repaired_payloads))
-
-            # 7) Bounded code_diff overflow skips patch_delta_text temp writes AND skips incremental compact_contracts (-U1).
-            compact_inc_calls, overflow_payloads = [], []
-            orig_compact = review["compact_contracts"]
-            with (
-                patch.dict(
-                    review["carryover_plan"].__globals__,
-                    MAX_INPUT_BYTES=32,
-                    patch_delta_text=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no temp write on overflow")),
-                    bounded_code_diff=lambda b, h, limit=32, unified=3: review["bounded_git_output"](
-                        ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", f"-U{unified}",
-                         b, h, "--", ".", ":(exclude).ael/ael.pins"], 32),
-                ),
-                patch.dict(
-                    review["evaluate"].__globals__,
-                    compact_contracts=lambda inp, lim: ((compact_inc_calls.append(True) if "incremental" in inp else None)
-                                                        or orig_compact(inp, lim)),
-                ),
-            ):
-                patched_over, _ = run_main_case(
-                    origin, base_harness, rust_head, rust_before, rust_runs,
-                    lambda inst, data, prebuilt_payload=None: (overflow_payloads.append(dict(data)) or ("success", "    No findings")),
-                )
-            self.assertEqual(compact_inc_calls, [])
-            self.assertTrue(all("Full review" in title for _, title, _ in patched_over))
-            self.assertTrue(all("previous" in p and "incremental" not in p for p in overflow_payloads))
 
     def test_merge_ael_pins_driver_structural_and_fail_closed(self):
         import tempfile

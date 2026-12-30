@@ -412,17 +412,12 @@ def pin_entries_at(rev):
     if p.returncode != 0:
         return set()
     doc = json.loads(p.stdout)
-    if not isinstance(doc, dict) or not isinstance(doc.get("entities", {}), dict):
-        raise ValueError("Invalid ael.pins structure")
     items = set()
     for ent, body in doc.get("entities", {}).items():
-        if not isinstance(body, dict):
-            raise ValueError("Invalid ael.pins entity")
-        for sec, entries in body.items():
-            if not isinstance(entries, dict):
-                raise ValueError("Invalid ael.pins section")
-            for key in entries:
-                items.add((ent, sec, key))
+        if isinstance(body, dict):
+            for sec, entries in body.items():
+                if isinstance(entries, dict):
+                    items.update((ent, sec, key) for key in entries)
     return items
 
 
@@ -556,10 +551,6 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
         if before_tree != old_head_tree:
             return False, False, None
 
-        old_pins = pin_binding_delta(old_base, before)
-        new_pins = pin_binding_delta(base, head)
-        pins_same = old_pins == new_pins
-
         old_code, old_over = bounded_code_diff(old_base, before)
         new_code, new_over = bounded_code_diff(base, head)
         if old_over or new_over:
@@ -583,10 +574,10 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
 
         orthogonal = (
             code_same
-            and pins_same
             and "GLOBAL" not in (pr_units | base_units)
             and related_units.isdisjoint(base_units)
             and context(old_base, before, old_files) == inputs.get("contracts")
+            and pin_binding_delta(old_base, before) == pin_binding_delta(base, head)
         )
         if orthogonal:
             return True, True, None
@@ -598,15 +589,6 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
             if overflow:
                 return True, False, None
             patch_section = f"Changes to PR diff since previous review:\n{patch_diff}"
-
-        if not pins_same:
-            added_delta = sorted(new_pins[0] - old_pins[0]) + sorted(old_pins[1] - new_pins[1])
-            removed_delta = sorted(old_pins[0] - new_pins[0]) + sorted(new_pins[1] - old_pins[1])
-            pin_lines = [f"+ {e}:{s}:{k}" for e, s, k in added_delta] + [f"- {e}:{s}:{k}" for e, s, k in removed_delta]
-            pin_text = "\n".join(pin_lines)
-            if len(patch_section.encode("utf-8")) + len(pin_text.encode("utf-8")) + 128 > MAX_INPUT_BYTES:
-                return True, False, None
-            patch_section += f"\n\nChanges to PR .ael/ael.pins bindings since previous review:\n{pin_text}"
 
         contract_paths = set((inputs.get("contracts") or {}).keys())
         related_base_files = [
