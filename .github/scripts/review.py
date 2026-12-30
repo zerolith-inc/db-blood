@@ -10,10 +10,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from openai_codex import CodexConfig, ExternalMessage, Thread
-from openai_codex.client import CodexClient
-from openai_codex.generated.v2_all import ContextCompactionThreadItem, ReasoningEffort
-
 REPO = "zerolith-inc/db"
 API = f"https://api.github.com/repos/{REPO}"
 GATEWAY = "https://zerolith-ai-gateway.fly.dev/v1"
@@ -47,9 +43,9 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["finding
               "type": "object", "additionalProperties": False,
               "properties": FIELDS, "required": list(FIELDS)}}}}
 REVIEW_MODELS = (
-    ("gpt-6.3-astra", ReasoningEffort.high),
-    ("codex-auto-review", ReasoningEffort.high),
-    ("gpt-6.2-sol", ReasoningEffort.high),
+    ("gpt-6.3-astra", "high"),
+    ("codex-auto-review", "high"),
+    ("gpt-6.2-sol", "high"),
 )
 
 
@@ -218,6 +214,11 @@ def is_safety_block(exc):
 
 def run_codex_thread(model, effort, developer_instructions, message_name, payload, schema, head,
                      base=None, *, tools=TOOLS, max_lookups=MAX_LOOKUPS, allow_head=True, timeout="10m"):
+    from openai_codex import CodexConfig, ExternalMessage, Thread
+    from openai_codex.client import CodexClient
+    from openai_codex.generated.v2_all import ContextCompactionThreadItem, ReasoningEffort
+
+    resolved_effort = ReasoningEffort(effort) if isinstance(effort, str) else effort
     with tempfile.TemporaryDirectory() as home:
         # Use the models' 872k context window so 1 MB payloads plus 24 lookups
         # never trigger App Server auto-compaction (~245k under the 272k default).
@@ -250,7 +251,7 @@ multi_agent = false
                                   "inputSchema": tool_schema}
                                  for name, (desc, tool_schema) in tools.items()]})
             result = Thread(client, started.thread.id).run(
-                ExternalMessage(message_name, payload), effort=effort, output_schema=schema)
+                ExternalMessage(message_name, payload), effort=resolved_effort, output_schema=schema)
             if any(isinstance(item.root, ContextCompactionThreadItem) for item in result.items):
                 raise ValueError("Review context compacted; split the change into smaller PRs.")
             if result.status.value != "completed" or not result.final_response:
