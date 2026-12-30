@@ -1,0 +1,255 @@
+namespace executor
+
+@tag("native")
+test "wave5 joined writes and one-row locking Execute visit a source snapshot once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let tuples: Vec<str> = []
+        for i in 1..33 { tuples.push("($i,0)") }
+        let values = std.text.join(tuples, ",")
+        let _ = s.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY,v int); CREATE TABLE u(id int,v int); INSERT INTO t VALUES $values; INSERT INTO u VALUES $values")?
+        assert s.query_live(mut e, "UPDATE t SET v=u.id FROM u WHERE t.id=u.id")?.results == [.Command("UPDATE 32")]
+        for lock in ["UPDATE", "SHARE SKIP LOCKED"] {
+            let _ = s.query_live(mut e, "BEGIN")?
+            let _ = s.parse_live(mut e, "SELECT v FROM t ORDER BY id FOR $lock")?
+            let _ = s.resolve_live(mut e, .Some(0))?
+            e.trace_scans()
+            for i in 1..33 {
+                let page = s.execute_live(mut e, 1)?
+                assert page.suspended && page.results[0] is .Rows { rows, .. } && rows == [[.Some("$i")]]
+            }
+            assert e.take_scans().len() == 1
+            assert s.sync_live(mut e)? == .InTrans
+            let _ = s.query_live(mut e, "COMMIT")?
+        }
+        assert s.query_live(mut e, "DELETE FROM t USING u WHERE t.id=u.id")?.results == [.Command("DELETE 32")]
+    }
+}
+
+@tag("native")
+test "wave5 simple indexed writes and extended conjuncts avoid the heap and recheck version" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, ver int, k int); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1,0,3),(2,0,4)")?
+        let heap = catalog.heap_group("t")?
+        let input = BindInputs { count: 2, values: [.{ format: 0, bytes: .Some(['1']) }, .{ format: 0, bytes: .Some(['0']) }] }
+        let _ = s.parse_live(mut e, r"UPDATE t SET ver=1 WHERE id=$1 AND ver=$2", [], "w")?
+        for count in [1u64, 0] {
+            let _ = s.resolve_live(mut e, .Some(0), input, "w")?
+            e.trace_scans()
+            assert s.execute_live(mut e)?.results == [.Command("UPDATE $count")]
+            for span in e.take_scans() { assert span.lower != heap.lower }
+            let _ = s.sync_live(mut e)?
+        }
+        let group = catalog.index_group("t","ix",.Int4,.Int4(4))?
+        for sql in ["UPDATE t SET ver=2 WHERE k=4", "DELETE FROM t WHERE ver=0 AND k=4", "DELETE FROM t WHERE k=4"] {
+            e.trace_scans()
+            assert s.query_live(mut e, sql)?.results[0] is .Command(_)
+            let hits = 0u64
+            for span in e.take_scans() {
+                assert span.lower != heap.lower
+                if span.lower == group.lower && span.upper == group.upper { hits += 1 }
+            }
+            assert hits == 1
+        }
+        assert s.query_live(mut e, "SELECT * FROM t")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1"),.Some("1"),.Some("3")]]
+    }
+}
+
+@tag("native")
+test "wave5 deferred unique checks merge across statements and restore with savepoints" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE TABLE t(id int PRIMARY KEY, k int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int); INSERT INTO t VALUES(1,1,0),(2,2,0)")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        let _ = s.query(mut e, 2, "BEGIN; UPDATE t SET v=5")?
+        assert s.settings.refs.pending.is_empty()
+        for i in 3..20 {
+            assert s.query(mut e, 2, "UPDATE t SET k=$i WHERE id=1")?.results == [.Command("UPDATE 1")]
+            assert s.settings.refs.pending.len() == 1
+        }
+        let _ = s.query(mut e, 3, "SAVEPOINT sp; UPDATE t SET k=2 WHERE id=1; ROLLBACK TO sp")?
+        assert s.settings.refs.queued.len() == 17
+        assert s.query(mut e, 4, "SET CONSTRAINTS ALL IMMEDIATE")?.results == [.Command("SET CONSTRAINTS")]
+        assert s.settings.refs.pending.is_empty() && s.settings.refs.queued.is_empty()
+        let _ = s.query(mut e, 5, "SET CONSTRAINTS ALL DEFERRED; UPDATE t SET k=2 WHERE id=1")?
+        assert failures(s.query(mut e, 6, "COMMIT")?) == ["23505"]
+    }
+}
+
+@tag("native")
+test "wave5 merge probes distinct composite keys and keeps duplicate matches" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        for key in ["PRIMARY KEY", "UNIQUE"] {
+            let _ = s.query(mut e, 3, "CREATE TABLE t(a int,b int,v int,$key(a,b)); INSERT INTO t VALUES(1,2,0),(1,3,0)")?
+            let heap = catalog.heap_group("t")?
+            e.trace_scans()
+            let sql = "MERGE INTO t USING (VALUES (2,1),(4,1)) s(b,a) ON t.b=s.b AND t.a=s.a WHEN MATCHED THEN UPDATE SET v=1 WHEN NOT MATCHED THEN INSERT VALUES(s.a,s.b,2)"
+            assert s.query(mut e, 3, sql)?.results == [.Command("MERGE 2")]
+            for span in e.take_scans() { assert span.lower != heap.lower }
+            let duplicate = "MERGE INTO t USING (VALUES (2,1),(2,1)) s(b,a) ON t.b=s.b AND t.a=s.a WHEN MATCHED THEN UPDATE SET v=3"
+            assert failures(s.query(mut e, 3, duplicate)?) == ["21000"]
+            assert s.query(mut e, 3, "SELECT v FROM t WHERE a=1 AND b=2")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]]
+            let _ = s.query(mut e, 3, "DROP TABLE t")?
+        }
+    }
+}
+
+@tag("native")
+test "wave5 cast annotations use parameter and location and binary COPY keeps native integers" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t(k int,v int)")?
+        let sql = r"INSERT INTO t VALUES ($1::int4,$2::int4),($3::int4,$4::int4),($2::int4,$1::int4)"
+        let _ = s.parse_live(mut e, sql)?
+        let input = BindInputs { count: 4, values: [
+            .{ format: 0, bytes: .Some(['1']) }, .{ format: 0, bytes: .Some(['2']) },
+            .{ format: 0, bytes: .Some(['3']) }, .{ format: 0, bytes: .Some(['4']) },
+        ] }
+        let _ = s.resolve_live(mut e, .Some(0), input)?
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 3")]
+        let _ = s.sync_live(mut e)?
+        let stream = CopyStream { format: .{ kind: .Binary }, names: ["i","b"], types: [23,20], typed_integers: true }
+        let bytes = copy_signature()
+        bytes.push_u64_be(0)
+        bytes.push_u16_be(2)
+        bytes.push_u32_be(4)
+        bytes.push_u32_be(7)
+        bytes.push_u32_be(8)
+        bytes.push_u64_be(std.u64.MAX)
+        feed_copy(mut stream, bytes, true, 0)
+        assert stream.error.is_none()
+        assert stream.rows == [[.Integer(7),.Integer(-1)]]
+    }
+}
+
+@tag("native")
+test "wave5 indexed composite foreign keys group a shared prefix and cascade only exact matches" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let ddl = "CREATE TABLE p(tenant int,id int,PRIMARY KEY(id,tenant)); CREATE TABLE c(t int,k int,FOREIGN KEY(t,k) REFERENCES p(tenant,id) ON UPDATE CASCADE ON DELETE CASCADE); CREATE INDEX ct ON c(t)"
+        assert s.query(mut e, 1, ddl)?.results == [.Command("CREATE TABLE"),.Command("CREATE TABLE"),.Command("CREATE INDEX")]
+        let _ = s.query(mut e, 2, "INSERT INTO p VALUES (1,1),(1,2),(1,3),(2,1)")?
+        e.trace_scans()
+        assert s.query(mut e, 3, "INSERT INTO c VALUES (1,1),(1,2),(1,3),(1,1),(2,1)")?.results == [.Command("INSERT 0 5")]
+        let reads = 0u64
+        for span in e.take_scans() { if span.lower == catalog.definitions("p")?.lower { reads += 1 } }
+        assert reads == 1
+        assert s.query(mut e, 4, "UPDATE p SET id=id+10 WHERE tenant=1")?.results == [.Command("UPDATE 3")]
+        assert s.query(mut e, 5, "DELETE FROM p WHERE tenant=1")?.results == [.Command("DELETE 3")]
+        assert only_row(mut e, mut s, "SELECT * FROM c")? == [.Some("2"),.Some("1")]
+    }
+}
+
+@tag("native")
+test "wave5 NO SCROLL reads bounded pages at the declaration snapshot and retains FETCH zero" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let peer = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k int); INSERT INTO t VALUES(1),(2),(3),(4); DELETE FROM t WHERE k=2")?
+        e.trace_scans()
+        assert s.query(mut e, 2, "BEGIN; DECLARE c NO SCROLL CURSOR FOR SELECT k FROM t")?.results ==
+            [.Command("BEGIN"), .Command("DECLARE CURSOR")]
+        let heap = catalog.heap_group("t")?
+        for span in e.take_scans() { assert span.lower != heap.lower }
+        assert s.cursors.get_view("c") is .Some(cursor) && cursor.scan.is_some() && cursor.rows.is_empty()
+        assert peer.query(mut e, 3, "UPDATE t SET k=9")?.results == [.Command("UPDATE 3")]
+        assert s.query(mut e, 4, "FETCH NEXT FROM c")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]]
+        assert s.query(mut e, 5, "FETCH 0 FROM c")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]]
+        assert s.query(mut e, 6, "SAVEPOINT a; MOVE 1 FROM c; ROLLBACK TO a")?.results[1] == .Command("MOVE 1")
+        assert s.query(mut e, 7, "FETCH ALL FROM c")?.results[0] is .Rows { rows, .. } && rows == [[.Some("4")]]
+        assert s.query(mut e, 8, "CLOSE c; COMMIT")?.results == [.Command("CLOSE CURSOR"),.Command("COMMIT")]
+    }
+}
+
+@tag("native")
+test "wave5 a suspended locking portal retries a blocked page without losing later candidates" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY,v int); INSERT INTO t VALUES(1,1),(2,2),(3,3)")?
+        let _ = a.query_live(mut e, "BEGIN")?
+        let _ = a.parse_live(mut e, "SELECT v FROM t ORDER BY id FOR UPDATE")?
+        let _ = a.resolve_live(mut e, .Some(0))?
+        assert a.execute_live(mut e, 1)?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]]
+        assert b.query_live(mut e, "BEGIN; UPDATE t SET v=5 WHERE id=2")?.results[1] == .Command("UPDATE 1")
+        assert a.execute_live(mut e, 1)?.waiting
+        let _ = b.query_live(mut e, "COMMIT")?
+        assert a.resume_live(mut e)?.results[0] is .Rows { rows, .. } && rows == [[.Some("5")]]
+        assert a.execute_live(mut e, 1)?.results[0] is .Rows { rows, .. } && rows == [[.Some("3")]]
+        let _ = a.sync_live(mut e)?
+        let _ = a.query_live(mut e, "ROLLBACK")?
+    }
+}
+
+@tag("native")
+test "wave5 native INSERT SELECT preserves self-insert snapshot, NULL and width conversions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k int,v bigint); INSERT INTO t VALUES(1,2),(3,NULL)")?
+        assert s.query(mut e, 2, "INSERT INTO t(v,k) SELECT k,v FROM t")?.results == [.Command("INSERT 0 2")]
+        assert s.query(mut e, 3, "SELECT * FROM t ORDER BY k")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("1"),.Some("2")],[.Some("2"),.Some("1")],[.Some("3"),.None],[.None,.Some("3")]]
+        let _ = s.query(mut e, 4, "INSERT INTO t VALUES (4,2147483648)")?
+        assert failures(s.query(mut e, 5, "INSERT INTO t(k) SELECT v FROM t")?) == ["22003"]
+        assert only_row(mut e, mut s, "SELECT count(*) FROM t")? == [.Some("5")]
+    }
+}
+
+@tag("native")
+test "wave5 composite deferred postings honor NULL and transient duplicate keys" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(a int,b int,UNIQUE(a,b) DEFERRABLE INITIALLY DEFERRED)")?
+        assert s.query(mut e, 2, "INSERT INTO t VALUES(1,1),(1,2),(1,NULL),(1,NULL)")?.results == [.Command("INSERT 0 4")]
+        assert s.query(mut e, 3, "BEGIN; UPDATE t SET b=3-b WHERE a=1; COMMIT")?.results ==
+            [.Command("BEGIN"),.Command("UPDATE 4"),.Command("COMMIT")]
+        let _ = s.query(mut e, 4, "BEGIN; INSERT INTO t VALUES(1,1)")?
+        assert failures(s.query(mut e, 5, "SET CONSTRAINTS ALL IMMEDIATE")?) == ["23505"]
+        let _ = s.query(mut e, 6, "ROLLBACK")?
+    }
+}
+
+test "wave5 direct logical byte counts match v2 frames for moved composite keys and bytea" {
+    let table = catalog.Table { name: "t", indexes: [], primary_tail: [1], columns: [
+        .{ name: "k", kind: .Int4, primary: true }, .{ name: "b", kind: .Bytea, required: true }, .{ name: "v", kind: .TextC },
+    ] }
+    let id = Identity { branch: 7, oid: 16384 }
+    let old: Vec<keys.Value> = [.Int4(4),.Bytea([0,255]),.Null]
+    let changed: Vec<keys.Value> = [.Int4(4),.Bytea([0,1,2]),.Text("猫")]
+    assert logical_size(table,.Insert,[],old)? == logical_record(id,table,1,.Insert,[],old)?.len()
+    assert logical_size(table,.Update,old,changed)? == logical_record(id,table,1,.Update,old,changed)?.len()
+    assert logical_size(table,.Update,old,old)? == logical_record(id,table,1,.Update,old,old)?.len()
+    assert logical_size(table,.Delete,changed,[])? == logical_record(id,table,1,.Delete,changed,[])?.len()
+}

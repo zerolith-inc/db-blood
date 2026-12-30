@@ -1,8 +1,15 @@
 namespace executor
 
-// The declaration materializes its statement snapshot. Positions are one-based,
-// with zero before the first row and len + 1 after the last row.
+// A forward-only heap cursor keeps the declaration reader and only the
+// current output row between requests (FETCH 0 may return it again).
+priv struct CursorScan {
+    table: catalog.Table, slots: Vec<u64>, needed: Vec<bool>, next: u64 = 1, high: u64,
+}
+
+// Positions are one-based, with zero before the first row and len + 1
+// after the last row. Base counts rows already discarded by NO SCROLL.
 priv struct SqlCursor {
+    scan: Option<CursorScan> = .None, base: u64 = 0,
     fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, position: i64 = 0,
     depth: u64, hold: bool, binary: bool, scroll: bool, committed: bool = false,
     error: Option<Diagnostic>, failed: bool = false,
@@ -31,11 +38,79 @@ priv fn cursor_savepoint(mut s: Session, depth: u64, rollback: bool) {
     }
 }
 
-priv fn cursor_fetch(mut s: Session, name: str, direction: str, count: i64, moving: bool, phase: Phase)
-    -> Output fails { Diagnostic } {
+// The wire portal namespace cannot contain NUL.
+priv fn cursor_reader(name: str) -> str { "\0$name" }
+
+// The committed row counter bounds the scan only without private inserts.
+// Keep the ordinary materializer for views, RLS, nontrivial expressions,
+// sorting, and queries that could exceed the catalog evaluator's row cap.
+priv fn forward_cursor(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
+    mut params: Parameters, binary: bool) -> Option<SqlCursor>
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if e.logical_cost(s.tx)?.rows != 0 { return .None }
+    let .Some(projection) = direct_projection(mut e, s, query, sources, mut params.decoded)? else { return .None }
+    let DirectProjection { table, fields, slots, needed } = move projection
+    if e.private_definition(s.tx, catalog.table_key(table.name)?)? { return .None }
+    let oid = object_id(mut e, s.tx, table.name)?
+    let .Some(counter) = e.get(s.tx, catalog.counter(oid))? else { return .None }
+    if counter.len() != 8 { fail catalog.Error.Corrupt }
+    let high = std.bytes.load_u64_be(counter, 0)
+    if high > 100000 { return .None }
+    .Some(.{ fields, rows: [], depth: s.saved_settings.len(), hold: false, binary, scroll: false, error: .None,
+        scan: .Some(.{ table, slots, needed, high }) })
+}
+
+priv fn fill_cursor(mut e: transactions.Engine, tx: u64, mut scan: CursorScan, mut rows: Vec<Vec<Option<str>>>, fields: Vec<Field>, demand: u64)
+    needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let page = Fetch { until: e.deadline(), sources: std.mem.replace(mut scan.slots, []) }
+    let width = std.num.min(demand, 1024u64)
+    let remaining = demand
+    while remaining > 0 && scan.next <= scan.high {
+        check_time(e.deadline())?
+        let end = std.num.min(scan.next + width, scan.high + 1)
+        let entries = e.scan(tx, catalog.heap(scan.table.name, scan.next)?, .Some(catalog.heap(scan.table.name, end)?))?
+        for entry in entries {
+            let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+            let cells = catalog.decode_projected(scan.table, bytes, scan.needed)?
+            page.data.push(.{ id: 0, values: move cells })
+            remaining -= 1
+            if remaining == 0 {
+                scan.next = catalog.locator(entry.key)? + 1
+                break
+            }
+        }
+        if remaining == 0 { break }
+        scan.next = end
+        width = if entries.is_empty() { std.num.min(width * 2, 1024u64) } else { std.num.min(remaining, 1024u64) }
+    }
+    let .Rows { rows: fetched, .. } = take_rows(mut page, fields)? else { fail catalog.Error.Corrupt }
+    scan.slots = move page.sources
+    for row in move fetched { rows.push(move row) }
+}
+
+priv fn cursor_fetch(mut s: Session, mut e: transactions.Engine, now: u64, name: str, direction: str, count: i64, moving: bool, phase: Phase)
+    -> Output needs { std.sys.Fs, commit.Events, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let .Some(cursor) = s.cursors.remove(name) else { fail Diagnostic { code: "34000" } }
+    defer { s.cursors.insert(name.clone(), move cursor) }
+    if !analyzing(phase) && !cursor.failed && std.mem.replace(mut cursor.scan, .None) is .Some(scan) {
+        let demand = if direction == "FETCH_ABSOLUTE" { if count > cursor.position { count - cursor.position } else { 0i64 } }
+            else if direction == "FETCH_BACKWARD" { if count == std.i64.MIN { std.i64.MAX } else { -count } }
+            else { count }
+        if demand > 0 && scan.next <= scan.high {
+            cursor.failed = true
+            e.start_portal_at(s.tx, now, cursor_reader(name))?
+            fill_cursor(mut e, s.tx, mut scan, mut cursor.rows, cursor.fields, demand.to_u64())?
+            e.hold_portal(s.tx, cursor_reader(name))?
+            cursor.failed = false
+        }
+        cursor.scan = .Some(move scan)
+    }
     let result = cursor_rows(mut cursor, direction, count, moving, phase)
-    s.cursors.insert(name.clone(), move cursor)
+    if cursor.scan.is_some() && cursor.rows.len() > 1 {
+        let last = cursor.rows.pop() ?? fail catalog.Error.Corrupt
+        cursor.base += cursor.rows.len()
+        cursor.rows = [move last]
+    }
     result
 }
 
@@ -46,7 +121,7 @@ priv fn cursor_rows(mut cursor: SqlCursor, direction: str, count: i64, moving: b
         return .Rows { tag: "", rows: [], fields, path: .Heap }
     }
     if cursor.failed { return .Failure(.{ code: "55000" }) }
-    let end = cursor.rows.len().to_i64() + 1
+    let end = (cursor.base + cursor.rows.len()).to_i64() + 1
     let start = cursor.position
     let absolute = direction == "FETCH_ABSOLUTE"
     let relative = direction == "FETCH_RELATIVE"
@@ -72,7 +147,7 @@ priv fn cursor_rows(mut cursor: SqlCursor, direction: str, count: i64, moving: b
             break
         }
         cursor.position = next
-        if !moving { rows.push(cursor.rows[next.to_u64()-1].clone()) }
+        if !moving { rows.push(cursor.rows[next.to_u64()-cursor.base-1].clone()) }
         fetched += 1
         remaining -= 1
     }
