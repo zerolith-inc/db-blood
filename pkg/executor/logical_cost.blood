@@ -16,66 +16,103 @@ priv fn logical_type(kind: keys.Kind) -> u8 fails { catalog.Error } {
     match kind { .Int4 => 'i', .Bigint => 'b', .TextC => 't', .Boolean => 'o', .Varchar(_) => 'v', .Bytea => 'a', _ => fail catalog.Error.Corrupt }
 }
 
-priv fn frame_value(mut out: Vec<u8>, value: keys.Value) fails { catalog.Error } {
+// A single v2 traversal serves the SQL meter and the exact byte vectors.
+// Production callers only count. Even a changed key borrows its cells.
+priv struct LogicalFrame { capture: bool = false, bytes: Vec<u8> = [], size: u64 = 0 }
+
+priv fn LogicalFrame.byte(mut out: LogicalFrame, n: u8) {
+    out.size += 1
+    if out.capture { out.bytes.push(n) }
+}
+
+priv fn LogicalFrame.word(mut out: LogicalFrame, n: u32) {
+    out.size += 4
+    if out.capture { out.bytes.push_u32_be(n) }
+}
+
+priv fn LogicalFrame.wide(mut out: LogicalFrame, n: u64) {
+    out.size += 8
+    if out.capture { out.bytes.push_u64_be(n) }
+}
+
+priv fn LogicalFrame.variable(mut out: LogicalFrame, bytes: [u8]) fails { catalog.Error } {
+    if bytes.len > std.u32.MAX.to_u64() { fail catalog.Error.Invalid }
+    out.word(bytes.len.to_u32())
+    out.size += bytes.len
+    if out.capture { out.bytes.push_bytes(bytes) }
+}
+
+priv fn LogicalFrame.value(mut out: LogicalFrame, value: keys.Value) fails { catalog.Error } {
     match value {
-        .Int4(n) => {
-            out.push_u32_be(4)
-            out.push_u32_be(n.to_u32())
-        },
-        .Bigint(n) => {
-            out.push_u32_be(8)
-            out.push_u64_be(n.to_u64())
-        },
-        .Bytea(bytes) => {
-            if bytes.len() > std.u32.MAX.to_u64() { fail catalog.Error.Invalid }
-            out.push_u32_be(bytes.len().to_u32())
-            out.push_bytes(bytes)
-        },
-        .Text(text) => {
-            if text.len() > std.u32.MAX.to_u64() { fail catalog.Error.Invalid }
-            out.push_u32_be(text.len().to_u32())
-            out.push_str(text)
-        },
+        .Int4(n) => { out.word(4); out.word(n.to_u32()) },
+        .Bigint(n) => { out.word(8); out.wide(n.to_u64()) },
+        .Bytea(bytes) => out.variable(bytes)?,
+        .Text(text) => out.variable(text)?,
         _ => fail catalog.Error.Corrupt,
     }
 }
 
-// Logical meter v2. The table identity and length-framed key survive
-// physical rewrites. The heap locator is used only for tables without a PK.
-priv fn logical_record(object: Identity, table: catalog.Table, locator: u64, op: Mutation,
-    before: Vec<keys.Value>, after: Vec<keys.Value>) -> Vec<u8> fails { catalog.Error } {
-    let out: Vec<u8> = [2, match op { .Insert => 'I', .Update => 'U', .Delete => 'D' }]
-    out.push_u64_be(object.branch)
-    out.push_u32_be(object.oid)
+priv fn LogicalFrame.key(mut out: LogicalFrame, values: [keys.Value], first: u64, tail: [u64]) fails { catalog.Error } {
+    out.value(values[first])?
+    for pos in tail { out.value(values[pos])? }
+}
+
+priv fn key_changed(before: [keys.Value], after: [keys.Value], first: u64, tail: [u64]) -> bool {
+    if before[first] != after[first] { return true }
+    for pos in tail { if before[pos] != after[pos] { return true } }
+    false
+}
+
+// The table identity and length-framed key survive physical rewrites.
+// The heap locator is used only for tables without a PK.
+priv fn logical_frame(object: Identity, table: catalog.Table, locator: u64, op: Mutation,
+    before: [keys.Value], after: [keys.Value], capture: bool) -> LogicalFrame fails { catalog.Error } {
+    let out = LogicalFrame { capture }
+    out.byte(2)
+    out.byte(match op { .Insert => 'I', .Update => 'U', .Delete => 'D' })
+    out.wide(object.branch)
+    out.word(object.oid)
     let primary: Option<u64> = .None
     for i in 0..table.columns.len() {
         if table.columns[i].primary { primary = .Some(i); break }
     }
     if primary is .Some(i) {
-        let source = if op is .Insert { after } else { before }
-        for part in key_values(source, i, table.primary_tail) { frame_value(mut out, part)? }
+        if op is .Insert { out.key(after, i, table.primary_tail)? }
+        else { out.key(before, i, table.primary_tail)? }
     } else {
-        out.push_u32_be(8)
-        out.push_u64_be(locator)
+        out.word(8)
+        out.wide(locator)
     }
-    if op is .Delete { return out }
+    if op is .Delete { return move out }
     if op is .Update {
-        if primary is .Some(i) && key_values(before, i, table.primary_tail) != key_values(after, i, table.primary_tail) {
-            out.push(1)
-            for part in key_values(after, i, table.primary_tail) { frame_value(mut out, part)? }
-        } else { out.push(0) }
+        if primary is .Some(i) && key_changed(before, after, i, table.primary_tail) {
+            out.byte(1)
+            out.key(after, i, table.primary_tail)?
+        } else { out.byte(0) }
     }
     // SQL limits tables to 1600 columns.
-    out.push_u16_be(table.columns.len().to_u16())
+    out.size += 2
+    if capture { out.bytes.push_u16_be(table.columns.len().to_u16()) }
     for i in 0..table.columns.len() {
-        out.push(logical_type(table.columns[i].kind)?)
-        if after[i] is .Null { out.push(0) }
+        out.byte(logical_type(table.columns[i].kind)?)
+        if after[i] is .Null { out.byte(0) }
         else {
-            out.push(1)
-            frame_value(mut out, after[i])?
+            out.byte(1)
+            out.value(after[i])?
         }
     }
-    out
+    move out
+}
+
+priv fn logical_size(object: Identity, table: catalog.Table, locator: u64, op: Mutation,
+    before: [keys.Value], after: [keys.Value]) -> u64 fails { catalog.Error } {
+    logical_frame(object, table, locator, op, before, after, false)?.size
+}
+
+priv fn logical_record(object: Identity, table: catalog.Table, locator: u64, op: Mutation,
+    before: [keys.Value], after: [keys.Value]) -> Vec<u8> fails { catalog.Error } {
+    let out = logical_frame(object, table, locator, op, before, after, true)?
+    move out.bytes
 }
 
 // A catalog object is one logical definition even when its namespace,

@@ -1,0 +1,112 @@
+namespace executor
+
+@tag("native")
+test "complexity: logical UPDATE counts the full tuple without allocating a measurement record" {
+    let table = catalog.Table { name: "t", columns: [
+        .{ name: "k", kind: .Int4, primary: true }, .{ name: "v", kind: .Int4 }, .{ name: "payload", kind: .TextC },
+    ], indexes: [] }
+    let object = Identity { branch: 0, oid: 16384 }
+    for width in [0u64,4096,65536] {
+        let old: Vec<keys.Value> = [.Int4(1), .Int4(0), .Text(std.text.repeat("x",width))]
+        let next: Vec<keys.Value> = [.Int4(1), .Int4(1), old[2].clone()]
+        let allocs = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        let size = logical_size(object, table, 1, .Update, old, next)?
+        let used = std.perf.heap_allocs() - allocs
+        let copied = std.perf.buffer_copies() - copies
+        assert size == 51 + width && size == logical_record(object, table, 1, .Update, old, next)?.len()
+        assert used == 0 && copied == 0
+    }
+}
+
+test "logical size includes both composite keys when only the bytea tail changes" {
+    let table = catalog.Table { name: "t", columns: [
+        .{ name: "k", kind: .Int4, primary: true }, .{ name: "b", kind: .Bytea }, .{ name: "v", kind: .TextC },
+    ], primary_tail: [1], indexes: [] }
+    let object = Identity { branch: 1, oid: 16384 }
+    let old: Vec<keys.Value> = [.Int4(-1), .Bytea([0,255]), .Null]
+    let next: Vec<keys.Value> = [.Int4(-1), .Bytea([]), .Text("雪")]
+    // 14 header + 14 old key + 1 flag + 12 new key + 2 count + 25 tuple.
+    assert logical_size(object, table, 1, .Update, old, next)? == 68
+    // Frozen independently with struct.pack(">BcQI", 2, b"U", 1, 16384),
+    // signed int4, u32 byte lengths and raw UTF-8. Key order matters.
+    assert logical_record(object, table, 1, .Update, old, next)? == std.text.from_hex(
+        "025500000000000000010000400000000004ffffffff0000000200ff0100000004ffffffff000000000003690100000004ffffffff610100000000740100000003e99baa")?
+}
+
+@tag("native")
+test "complexity: logical UPDATE borrows changed composite key tails" {
+    let table = catalog.Table { name: "t", columns: [
+        .{ name: "k", kind: .Int4, primary: true }, .{ name: "b", kind: .Bytea },
+    ], primary_tail: [1], indexes: [] }
+    let object = Identity { branch: 1, oid: 16384 }
+    let old: Vec<keys.Value> = [.Int4(1), .Bytea(Vec.filled(512, 0u8))]
+    let next: Vec<keys.Value> = [.Int4(1), .Bytea(Vec.filled(1024, 255u8))]
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let size = logical_size(object, table, 1, .Update, old, next)?
+    // Header, old key, flag, new key, count, int4 field and bytea field.
+    assert size == 14 + 524 + 1 + 1036 + 2 + 10 + 1030
+    assert std.perf.heap_allocs() == allocs && std.perf.buffer_copies() == copies
+}
+
+@tag("native")
+test "work budget charges unchanged payload bytes across UPDATE RETURNING and rollback" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("meter")?
+        let e = open_engine("meter", .Create)?
+        defer transactions.Engine.close(move e)
+        let setup = Session.new(0)
+        assert setup.query(mut e, 1, "CREATE TABLE t(k int PRIMARY KEY,v int,payload text)")?.results == [.Command("CREATE TABLE")]
+        for width in [0u64,4096,65536] {
+            let text = std.text.repeat("x",width)
+            assert setup.query(mut e, width + 2, "INSERT INTO t VALUES($width,0,'$text')")?.results == [.Command("INSERT 0 1")]
+            let sql = "UPDATE t SET v=v+1 WHERE k=$width RETURNING v,payload"
+            let work = e.set_work_budget("p$width", .{ write_bytes: .Some(50 + width) })?
+            let s = Session.for_work(0, work)
+            assert s.query(mut e, width + 3, sql)?.results == [.Failure(.{ code: "53400" })]
+            let _ = e.set_work_budget("p$width", .{ write_bytes: .Some(51 + width) })?
+            assert s.query(mut e, width + 4, "BEGIN; SAVEPOINT sp")?.state == .InTrans
+            let .Rows { rows, .. } = s.query(mut e, width + 5, sql)?.results[0] else { fail NotFound {} }
+            assert rows == [[.Some("1"),.Some(text.clone())]] && s.pending_cost(e)? == cost(1,51 + width)
+            assert s.query(mut e, width + 6, "ROLLBACK TO sp; COMMIT")?.state == .Idle
+            assert e.work_usage(work)?.reserved == cost(0,0) && s.committed_cost() == cost(0,0)
+            let .Rows { rows: final_rows, .. } = s.query(mut e, width + 7, sql)?.results[0] else { fail NotFound {} }
+            assert final_rows == rows && e.work_usage(work)?.spent == cost(1,51 + width)
+        }
+    }
+}
+
+@tag("native")
+test "complexity: point UPDATE heap growth excludes an extra logical tuple per row" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("meter")?
+        let e = open_engine("meter", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let narrow = 0u64
+        let updates = 64u64
+        for width in [0u64,65536] {
+            let text = std.text.repeat("x",width)
+            let setup = s.query(mut e, 1, "CREATE TABLE t$width(k int PRIMARY KEY,v int,payload text); INSERT INTO t$width VALUES(1,0,'$text')")?
+            assert setup.results == [.Command("CREATE TABLE"),.Command("INSERT 0 1")]
+            let sql = "UPDATE t$width SET v=v+1 WHERE k=1"
+            assert s.query(mut e, 1, sql)?.results == [.Command("UPDATE 1")]
+            assert s.query(mut e, 1, "BEGIN")?.state == .InTrans
+            let start = std.perf.heap_bytes()
+            for _ in 0..updates { assert s.query(mut e, 1, sql)?.results == [.Command("UPDATE 1")] }
+            let bytes = std.perf.heap_bytes() - start
+            assert s.pending_cost(e)? == cost(updates, updates * (51 + width))
+            assert s.query(mut e, 1, "ROLLBACK")?.state == .Idle
+            let .Rows { rows, .. } = s.query(mut e, 1, "SELECT v,payload FROM t$width WHERE k=1")?.results[0] else { fail NotFound {} }
+            assert rows == [[.Some("1"),.Some(text.clone())]]
+            if width == 0 { narrow = bytes }
+            else {
+                // Subtract parser and fixed row costs. The observed executor
+                // allocates ten payload lengths per row. Allow half a payload
+                // for metadata variation but reject one more full tuple.
+                assert bytes <= narrow + updates * (10 * width + width / 2)
+            }
+        }
+    }
+}
