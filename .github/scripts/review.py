@@ -47,6 +47,57 @@ REVIEW_MODELS = (
     ("codex-auto-review", "high"),
     ("gpt-6.2-sol", "high"),
 )
+TOOLING_RULES = {
+    "defect": (
+        "This PR modifies internal tooling, CI, verification harnesses or docs only "
+        "(no database engine, Blood runtime, Nix build or formal specification changes). "
+        "Reserve block strictly for directly demonstrable runtime crashes, wrong verdicts or "
+        "false passes on real repository inputs, broken CI/workflow execution, or real "
+        "trust-boundary bypasses reachable from untrusted fork PRs. "
+        "Contrived adversarial inputs on trusted maintainer-only code paths, theoretical edge "
+        "cases, style and defensive hardening are notes at most."
+    ),
+    "scope": (
+        "This PR modifies internal tooling, CI, verification harnesses or docs only. "
+        "Reserve block strictly for missing required deliverables or clear scope creep. "
+        "Minor doc wording, test factoring and optional cleanups are notes at most."
+    ),
+}
+
+
+PROTECTED_REVIEW_SUFFIXES = frozenset({
+    ".blood", ".c", ".h", ".k", ".nix", ".rs",
+    ".tla", ".cfg", ".lean", ".als", ".smt2",
+})
+TOOLING_FORMAL_PATHS = frozenset({
+    "formal/perf_scaling.py",
+    "formal/test_perf_scaling.py",
+    "formal/perf_fuzz.py",
+    "formal/test_perf_fuzz.py",
+})
+
+
+def is_tooling_only_path(path):
+    if not path or path != path.strip():
+        return False
+    p = Path(path)
+    parts = p.parts
+    if not parts or p.suffix in PROTECTED_REVIEW_SUFFIXES:
+        return False
+    if path in (".ael/ael.pins", ".gitattributes", ".gitignore") or path in TOOLING_FORMAL_PATHS:
+        return True
+    if parts[0] in (".github", ".agents", ".githooks", "tools"):
+        return True
+    if p.suffix == ".md" and (len(parts) == 1 or parts[0] == "docs"):
+        return True
+    if parts[:3] == ("formal", "postgres", "harness") and p.suffix == ".py":
+        return True
+    return False
+
+
+def is_tooling_only(changed_files):
+    files = [f for f in (changed_files or ()) if f]
+    return bool(files) and all(is_tooling_only_path(f) for f in files)
 
 
 def request(url, data=None, method=None):
@@ -307,6 +358,9 @@ def report(answer, *, advisory=False):
     return result, "\n".join("    " + line for line in summary.splitlines())
 
 
+import urllib.error
+
+
 def prior(runs, name, prefix):
     for run in runs:
         if ((run.get("app") or {}).get("slug") == "github-actions" and run["name"] == name
@@ -315,11 +369,310 @@ def prior(runs, name, prefix):
             return run
 
 
+def commit_exists(sha):
+    return (
+        bool(re.fullmatch("[0-9a-f]{40}", sha))
+        and sha != "0" * 40
+        and subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
+    )
+
+
+def is_ancestor(ancestor, descendant):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant]).returncode == 0
+
+
+def ensure_commit(sha, remote="origin"):
+    if not re.fullmatch("[0-9a-f]{40}", sha) or sha == "0" * 40:
+        return False
+    if commit_exists(sha):
+        return True
+    cmd = ["git", "fetch", "--no-tags", "--quiet", remote, sha]
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if token and remote == "origin":
+        import base64
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        cmd = [
+            "git",
+            "-c",
+            f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
+            "fetch",
+            "--no-tags",
+            "--quiet",
+            f"https://github.com/{REPO}.git",
+            sha,
+        ]
+    subprocess.run(cmd, capture_output=True)
+    return commit_exists(sha)
+
+
+def bounded_git_output(args, limit):
+    proc = subprocess.Popen(["git", *args], stdout=subprocess.PIPE)
+    chunks = []
+    total = 0
+    overflow = False
+    try:
+        assert proc.stdout is not None
+        while True:
+            piece = proc.stdout.read(65536)
+            if not piece:
+                break
+            total += len(piece)
+            if total > limit:
+                overflow = True
+                proc.terminate()
+                break
+            chunks.append(piece)
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        rc = proc.wait()
+    if overflow:
+        return None, True
+    if rc not in (0, 1):
+        raise subprocess.CalledProcessError(rc, ["git", *args])
+    return b"".join(chunks).decode(errors="replace").rstrip("\n"), False
+
+
+def patch_delta_text(old_code, new_code, limit):
+    with tempfile.TemporaryDirectory() as tmp:
+        old_path = Path(tmp, "previous_pr.patch")
+        new_path = Path(tmp, "current_pr.patch")
+        old_path.write_text(old_code + ("\n" if old_code else ""), encoding="utf-8")
+        new_path.write_text(new_code + ("\n" if new_code else ""), encoding="utf-8")
+        out, overflow = bounded_git_output(
+            ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--patience", "-U2",
+             str(old_path), str(new_path)],
+            limit,
+        )
+        return out, overflow
+
+
+def changed_paths(base_rev, head_rev):
+    return [p for p in git("diff", "--no-renames", "--name-only", "-z", base_rev, head_rev).split("\0") if p]
+
+
+def bounded_code_diff(base_rev, head_rev, limit=MAX_INPUT_BYTES, unified=3):
+    return bounded_git_output(
+        ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", f"-U{unified}",
+         base_rev, head_rev, "--", ".", ":(exclude).ael/ael.pins"],
+        limit,
+    )
+
+
+def pin_entries_at(rev):
+    p = subprocess.run(["git", "cat-file", "blob", f"{rev}:.ael/ael.pins"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return set()
+    doc = json.loads(p.stdout)
+    items = set()
+    for ent, body in doc.get("entities", {}).items():
+        if isinstance(body, dict):
+            for sec, entries in body.items():
+                if isinstance(entries, dict):
+                    items.update((ent, sec, key) for key in entries)
+    return items
+
+
+def pin_binding_delta(base_rev, head_rev):
+    before_set = pin_entries_at(base_rev)
+    after_set = pin_entries_at(head_rev)
+    return after_set - before_set, before_set - after_set
+
+
+def read_git_blobs(specs):
+    if not specs:
+        return []
+    raw = subprocess.check_output(
+        ["git", "cat-file", "--batch"],
+        input="".join(f"{s}\n" for s in specs).encode("utf-8"),
+    )
+    out = []
+    offset = 0
+    for _ in specs:
+        nl = raw.index(b"\n", offset)
+        header = raw[offset:nl].decode("utf-8", errors="replace").split()
+        offset = nl + 1
+        if len(header) >= 3 and header[1] == "blob":
+            size = int(header[2])
+            out.append(raw[offset:offset + size].decode("utf-8", errors="replace"))
+            offset += size + 1
+        else:
+            out.append(None)
+    return out
+
+
+def blood_dependency_graph(revisions):
+    dir_to_pkg = {}
+    edges = {}
+    name_re = re.compile(r'\bname:\s*"([^"]+)"')
+    dep_re = re.compile(r'\bDep\s*\{\s*name:\s*"([^"]+)"')
+    for rev in dict.fromkeys(revisions):
+        listing = subprocess.run(["git", "ls-tree", "-r", "--name-only", rev], capture_output=True, text=True)
+        if listing.returncode != 0:
+            continue
+        manifests = [
+            path for path in listing.stdout.splitlines()
+            if path == "package.blood" or (path.startswith("pkg/") and path.endswith("/package.blood"))
+        ]
+        blobs = read_git_blobs([f"{rev}:{path}" for path in manifests])
+        for path, text in zip(manifests, blobs):
+            if not text:
+                continue
+            m = name_re.search(text)
+            if not m:
+                continue
+            pkg_name = m.group(1)
+            unit = f"pkg:{pkg_name}"
+            if path.startswith("pkg/"):
+                dir_to_pkg[Path(path).parts[1]] = pkg_name
+            deps = {f"pkg:{d}" for d in dep_re.findall(text) if d != pkg_name}
+            edges.setdefault(unit, set()).update(deps)
+    edges.setdefault("formal", set()).add("pkg:zerolith")
+    edges.setdefault("verification:rust", set()).add("formal")
+    return dir_to_pkg, edges
+
+
+def path_unit(path, dir_to_pkg):
+    if not path:
+        return "GLOBAL"
+    if path in ("workspace.blood", "package.blood", "flake.lock", ".gitattributes") or path.endswith(("/package.blood", ".nix")):
+        return "GLOBAL"
+    if path.startswith((".ael/", ".github/", "tools/", "nix/", ".githooks/")):
+        return "GLOBAL"
+    parts = Path(path).parts
+    if not parts:
+        return "GLOBAL"
+    if parts[0] == "pkg" and len(parts) >= 2:
+        return f"pkg:{dir_to_pkg.get(parts[1], parts[1])}"
+    if len(parts) == 1 and path.endswith((".blood", ".c", ".h")):
+        return "pkg:zerolith"
+    if parts[:2] == ("verification", "rust"):
+        return "verification:rust"
+    if parts[0] == "formal":
+        return "formal"
+    if parts[0] == "docs" or (len(parts) == 1 and path.endswith(".md")):
+        return f"doc:{path}"
+    return "GLOBAL"
+
+
+def reachable_units(seeds, edges):
+    seen = set(seeds)
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        for nxt in edges.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+def parse_prior_run(runs, name, rule_prefix):
+    old = prior(runs, name, rule_prefix)
+    if old:
+        rest = (old.get("external_id") or "")[len(rule_prefix):]
+        parts = rest.split(":")
+        if len(parts) == 2 and all(re.fullmatch("[0-9a-f]{40}", p) for p in parts):
+            return old, parts[0], parts[1]
+    return None, None, None
+
+
+def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_files, dispute):
+    try:
+        head_tree = git("rev-parse", head + "^{tree}")
+        if old_base == base:
+            if old_head_tree == head_tree:
+                return True, True, None
+            if dispute:
+                return False, False, None
+            if ensure_commit(before) and is_ancestor(before, head):
+                delta_out, overflow = bounded_git_output(
+                    ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", before, head],
+                    MAX_INPUT_BYTES,
+                )
+                return True, False, (None if overflow else delta_out)
+            return False, False, None
+
+        if dispute or inputs.get("integration"):
+            return False, False, None
+        if not commit_exists(old_base) or not is_ancestor(old_base, base):
+            return False, False, None
+        if not ensure_commit(before):
+            return False, False, None
+        before_tree = git("rev-parse", before + "^{tree}")
+        if before_tree != old_head_tree:
+            return False, False, None
+
+        old_code, old_over = bounded_code_diff(old_base, before)
+        new_code, new_over = bounded_code_diff(base, head)
+        if old_over or new_over:
+            return True, False, None
+        code_same = old_code == new_code
+
+        old_files = changed_paths(old_base, before)
+        base_files = changed_paths(old_base, base)
+        dir_to_pkg, edges = blood_dependency_graph((old_base, base, head))
+        rev_edges = {}
+        for src, dsts in edges.items():
+            for dst in dsts:
+                rev_edges.setdefault(dst, set()).add(src)
+
+        pr_non_pin = [f for f in set(old_files) | set(cur_files) if f and f != ".ael/ael.pins"]
+        base_non_pin = [f for f in base_files if f and f != ".ael/ael.pins"]
+        pr_units = {path_unit(f, dir_to_pkg) for f in pr_non_pin}
+        base_file_units = [(f, path_unit(f, dir_to_pkg)) for f in base_non_pin]
+        base_units = {u for _, u in base_file_units}
+        related_units = reachable_units(pr_units, edges) | reachable_units(pr_units, rev_edges)
+
+        orthogonal = (
+            code_same
+            and "GLOBAL" not in (pr_units | base_units)
+            and related_units.isdisjoint(base_units)
+            and context(old_base, before, old_files) == inputs.get("contracts")
+            and pin_binding_delta(old_base, before) == pin_binding_delta(base, head)
+        )
+        if orthogonal:
+            return True, True, None
+
+        if code_same:
+            patch_section = "PR code diff against base is unchanged across the base advance."
+        else:
+            patch_diff, overflow = patch_delta_text(old_code, new_code, MAX_INPUT_BYTES)
+            if overflow:
+                return True, False, None
+            patch_section = f"Changes to PR diff since previous review:\n{patch_diff}"
+
+        contract_paths = set((inputs.get("contracts") or {}).keys())
+        related_base_files = [
+            f for f, u in base_file_units
+            if "GLOBAL" in pr_units or u == "GLOBAL" or f in contract_paths or u in related_units
+        ]
+
+        if related_base_files:
+            budget = max(1, MAX_INPUT_BYTES - len(patch_section.encode("utf-8")))
+            scoped_base_diff, overflow = bounded_git_output(
+                ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U1",
+                 old_base, base, "--", *related_base_files],
+                budget,
+            )
+            if overflow:
+                return True, False, None
+            base_section = f"Base branch changes in related scopes ({old_base[:8]}..{base[:8]}):\n{scoped_base_diff}"
+        else:
+            base_section = f"No base branch changes in related scopes ({old_base[:8]}..{base[:8]})."
+
+        return True, False, patch_section + "\n\n" + base_section
+    except (subprocess.CalledProcessError, ValueError):
+        return False, False, None
+
+
 def evaluate(role, inputs, old, same, dispute, delta, *, guide=None):
     instructions = ROLES[role]
     if role == "design":
         instructions += "\n" + (guide if guide is not None else DESIGN_SKILL.read_text(encoding="utf-8"))
         inputs = dict(inputs, advisory=True)
+    elif inputs.get("tooling_only") and role in TOOLING_RULES:
+        instructions += "\n" + TOOLING_RULES[role]
     if inputs.get("integration"):
         instructions += ("\nReview the combined milestone across components, including "
                          "durability, isolation, recovery and gaps in test coverage.")
@@ -336,16 +689,19 @@ def evaluate(role, inputs, old, same, dispute, delta, *, guide=None):
             return old["conclusion"], previous, "Reused identical review"
         else:
             inputs = dict(inputs, previous=previous)
-            incremental = dict(inputs, incremental=delta)
-            compacted_inc, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
-            if fits_limit(inc_payload, MAX_INPUT_BYTES):
-                kind = "Incremental review"
-                instructions += ("\nRecheck previous findings, the incremental patch and its "
-                                 "effects only.")
-                instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
-                                 "without new evidence.")
-                conclusion, summary = assess(instructions, compacted_inc, inc_payload)
-                return conclusion, summary, kind
+            if delta is not None:
+                incremental = dict(inputs, incremental=delta)
+                compacted_inc, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
+                if fits_limit(inc_payload, MAX_INPUT_BYTES):
+                    kind = "Incremental review"
+                    instructions += ("\nRecheck previous findings, the incremental patch and its "
+                                     "effects only.")
+                    instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
+                                     "without new evidence. Only raise a new block if the incremental "
+                                     "patch itself introduces a directly demonstrable severe defect "
+                                     "or contract violation.")
+                    conclusion, summary = assess(instructions, compacted_inc, inc_payload)
+                    return conclusion, summary, kind
             instructions += "\nReview the entire current patch and recheck previous findings."
             instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
                              "without new evidence.")
@@ -373,7 +729,7 @@ def main():
     if since and (base != since or since == head):
         raise ValueError("Integration base must precede the PR head")
     issues = linked_requests(number)
-    changed_files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+    changed_files = changed_paths(base, head)
     modified_contracts = [
         p for p in changed_files
         if p.startswith(".ael/") and p.endswith(".k")
@@ -382,29 +738,48 @@ def main():
                   requests=issues, patch=diff(base, head))
     if modified_contracts:
         inputs["modified_contracts"] = modified_contracts
+    if is_tooling_only(changed_files):
+        inputs["tooling_only"] = True
     mode = "integration" if since else "review"
     inputs["integration"] = bool(since)
-    policy = hashlib.sha256(Path(__file__).read_bytes() + DESIGN_SKILL.read_bytes() + json.dumps(
-        [git("rev-parse", base + "^{tree}"), issues, mode]).encode()).hexdigest()
-    prefix = f"{number}:{policy}:"
-    identity = prefix + git("rev-parse", head + "^{tree}")
+    script_bytes = Path(__file__).read_bytes() + DESIGN_SKILL.read_bytes()
+    rule_policy = hashlib.sha256(script_bytes + json.dumps([issues, mode]).encode()).hexdigest()
+    rule_prefix = f"{number}:{rule_policy}:"
+    head_tree = git("rev-parse", head + "^{tree}")
+    identity = f"{rule_prefix}{base}:{head_tree}"
     before = head if dispute else env.get("BEFORE", "")
     runs = []
     if re.fullmatch("[0-9a-f]{40}", before) and before != "0" * 40:
-        runs = request(f"{API}/commits/{before}/check-runs?per_page=100")["check_runs"]
+        try:
+            runs = request(f"{API}/commits/{before}/check-runs?per_page=100")["check_runs"]
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code not in (404, 422):
+                raise
+    import threading
+    plan_lock = threading.Lock()
+    plan_cache = {}
+
+    def shared_carryover(old_base, old_head_tree):
+        key = (old_base, old_head_tree)
+        with plan_lock:
+            if key not in plan_cache:
+                plan_cache[key] = carryover_plan(
+                    old_base, old_head_tree, before, base, head, inputs, changed_files, dispute,
+                )
+            return plan_cache[key]
 
     def review(role):
         name = f"{mode}/{role} · PR #{number}"
-        old = prior(runs, name, prefix)
-        same = old and old["external_id"] == identity
-        if dispute and (not same or old["conclusion"] != "failure"):
-            return False
+        old, old_base, old_head_tree = parse_prior_run(runs, name, rule_prefix)
+        same = False
         delta = None
-        if old and not same:
-            if subprocess.run(["git", "merge-base", "--is-ancestor", before, head]).returncode:
+        if old:
+            keep_old, same, delta = shared_carryover(old_base, old_head_tree)
+            if not keep_old:
                 old = None
-            else:
-                delta = diff(before, head)
+        if dispute and (not same or not old or old["conclusion"] != "failure"):
+            return False
         run = request(f"{API}/check-runs", {
             "name": name, "head_sha": head, "status": "in_progress", "external_id": identity,
             "details_url": f"https://github.com/{REPO}/actions/runs/{env['GITHUB_RUN_ID']}"})

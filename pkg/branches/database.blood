@@ -31,10 +31,17 @@ pub linear struct Database {
     priv block_cache: storage.BlockCache,
     priv cold_headers: Map<(u64, u64), ColdRun> = Map.new(),
     priv diff_visits: std.sync.Atomic<i64> = std.sync.Atomic.new(-1i64),
+    priv read_base: Option<(u64, u64, u64, std.sync.Shared<ReadBase>)> = .None,
+    priv read_covered: u64 = 0,
+    priv read_chunks: Vec<ReadChunkSlot> = Vec.new_linear(),
+    priv read_cache: Option<(u64, u64, ReadImage)> = .None,
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
-    let Database { journal, .. } = move db
+    let Database { journal, read_base, read_chunks, read_cache, .. } = move db
+    release_optional_read_cache(move read_cache)
+    release_read_chunks(move read_chunks)
+    release_optional_read_base(move read_base)
     Journal.close(move journal)
 }
 
@@ -101,6 +108,7 @@ priv fn untimed(db: Database) fails { Error } {
 }
 
 priv fn fresh(mut db: Database) needs { std.sys.Fs, commit.Events } fails { Error } {
+    if db.journal is .InFlight(_) { fail .Unavailable }
     ready(db)?
     if db.journal is .Remote(leader, peer, _) {
         try { let _ = leader.admit_remote(peer)? } catch {
@@ -153,6 +161,7 @@ priv fn prepare(c: Catalog, now: u64, command: Command, actor: Option<Actor>) ->
 }
 
 priv fn start_publication(mut db: Database, now: u64) needs { std.sys.Fs, commit.Events } fails { Error } {
+    if db.journal is .InFlight(_) { fail .Unavailable }
     db.observe(now)?
     if now < db.observed { fail Error.Invalid }
 }
@@ -398,7 +407,51 @@ pub fn Database.write_batch(mut db: Database, now: u64, mut writes: Vec<BatchWri
     } else {
         db.journal.append_batch(frames)?
     }
+    publish_batch_writes(mut db, now, mut writes)?
+}
+
+@derive(Copy)
+pub struct PreparedPublication { priv base: u64, priv now: u64 }
+
+pub fn Database.prepare_local(mut db: Database, now: u64, mut writes: Vec<BatchWrite>)
+    -> (PreparedPublication, commit.Journal, Vec<Vec<u8>>)
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if writes.is_empty() || !(db.journal is .Local(_)) { fail .Invalid }
+    let frames = prepare_batch_frames(mut db, now, mut writes)?
+    if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) { fail .Capacity }
+    let publication = PreparedPublication { base: db.catalog.version, now }
+    let log = detach_local(mut db.journal)?
+    (publication, move log, move frames)
+}
+
+priv fn detach_local(mut journal: Journal) -> commit.Journal fails { Error } {
+    match move journal {
+        .Local(log) => {
+            journal = .InFlight(log.read_runs())
+            move log
+        },
+        other => { journal = move other; fail .Invalid },
+    }
+}
+
+pub fn Database.finish_local(mut db: Database, publication: PreparedPublication,
+    mut writes: Vec<BatchWrite>, move log: commit.Journal, result: Result<(), commit.Error>) -> Vec<u64>
+    needs { std.sys.Fs } fails { Error } {
+    let previous = std.mem.replace(mut db.journal, .Local(move log))
+    let valid = previous is .InFlight(_) && db.ready && publication.base == db.catalog.version
+    Journal.close(move previous)
+    db.ready = false
+    if !valid { fail .Unavailable }
+    match result {
+        .Ok(()) => publish_batch_writes(mut db, publication.now, mut writes) ?? fail Error.Unavailable,
+        .Err(.Invalid) => { db.ready = true; fail .Invalid },
+        .Err(_) => fail .Unavailable,
+    }
+}
+
+priv fn publish_batch_writes(mut db: Database, now: u64, mut writes: Vec<BatchWrite>) -> Vec<u64> fails { Error } {
     let versions: Vec<u64> = Vec.with_capacity(writes.len())
+    clear_read_cache(mut db.read_cache)
     for idx in 0..writes.len() {
         let ordered = std.mem.replace(mut writes[idx].changes, [])
         let edit = batch_write_edit(writes[idx], move ordered)
@@ -443,6 +496,9 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
             for pair in live_runs { if pair == k { break true } } else { false }
         }
         db.deadlines = deadlines(next, now)
+        clear_read_cache(mut db.read_cache)
+        clear_read_chunks(mut db.read_chunks, mut db.read_covered)
+        clear_read_base(mut db.read_base)
         db.catalog = move next
         observe_time(mut db, now)
     } else {
@@ -455,6 +511,7 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
 
 priv fn append_edit(mut db: Database, now: u64, edit: Edit)
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    if db.journal is .InFlight(_) { fail Error.Unavailable }
     let version = db.catalog.version + 1
     validate(db.catalog, version, now, edit)?
     let data = encode_edit(version, now, edit)?
@@ -471,6 +528,7 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
     if !admit_append(db.journal, data.len(), reserved) { fail Error.Capacity }
     db.ready = false
     db.journal.append(data)?
+    clear_read_cache(mut db.read_cache)
     publish_validated(mut db.catalog, version, now, edit)?
     track_edit(mut db.deadlines, db.catalog, now, edit)
     observe_time(mut db, now)
@@ -842,37 +900,50 @@ priv struct ColdWindow {
     rows: Vec<storage.BlockRow> = [],
 }
 
+// Shared by foreground cold scans and immutable worker read verification so
+// block selection, cache population, key comparison and external CRC checks
+// have a single implementation.
+priv fn read_cold_indexed_row(database: types.DatabaseId, header: (u64, u64), node: Node, row_idx: u64,
+    indexed_run: ColdIndexedRun, mut cache: storage.BlockCache, mut window: ColdWindow,
+    clone_inline: bool, fetch: |u64, u64| -> Vec<u8> fails E)
+    -> Option<Vec<u8>> fails { Error, E } {
+    let key = node.changes[row_idx].key
+    if window.header != .Some(header) || row_idx < window.first || row_idx >= window.first + window.rows.len() {
+        let b = indexed_run.index.block_for(key) ?? fail Error.Corrupt
+        let block = indexed_run.index.blocks[b]
+        let cache_key = storage.BlockCacheKey {
+            database: database.bytes.to_vec(), origin: header.0, run_id: node.id,
+            offset: block.offset, length: block.length,
+        }
+        window.rows = cache.load_block(cache_key, block, indexed_run.index.value_bytes, commit.MAX_ENTRY_SIZE) { off, len =>
+            fetch(indexed_run.data_base + off, len)?
+        }? ?? fail Error.Corrupt
+        window.header = .Some(header)
+        window.first = block.row
+    }
+    if row_idx < window.first || row_idx >= window.first + window.rows.len() { fail Error.Corrupt }
+    let row = window.rows[row_idx - window.first]
+    if row.key != key { fail Error.Corrupt }
+    match row.value {
+        .Deleted => .None,
+        .Inline(v) => if clone_inline { .Some(v.clone()) } else { .None },
+        .External { offset, length, crc } => .Some(
+            fetch_verified_external(indexed_run.payload_base, offset, length, crc) { off, len =>
+                fetch(off, len)?
+            }?
+        ),
+    }
+}
+
 priv fn cold_value(db: Database, mut cache: storage.BlockCache, mut window: ColdWindow, hit: Revision)
     -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     let node = db.catalog.nodes[hit.node]
     let .Some(header) = window.header else { return row_value(node, hit.row) }
     let .Some(run) = db.cold_headers.get_view(header) else { fail Error.Corrupt }
     let .Indexed(indexed_run) = run else { return row_value(node, hit.row) }
-    let key = node.changes[hit.row].key
-    if hit.row < window.first || hit.row >= window.first + window.rows.len() {
-        let b = indexed_run.index.block_for(key) ?? fail Error.Corrupt
-        let block = indexed_run.index.blocks[b]
-        let cache_key = storage.BlockCacheKey {
-            database: db.database.bytes.to_vec(), origin: header.0, run_id: node.id,
-            offset: block.offset, length: block.length,
-        }
-        window.rows = cache.load_block(cache_key, block, indexed_run.index.value_bytes, commit.MAX_ENTRY_SIZE) { off, len =>
-            fetch_local_run_range(db, node.id, indexed_run.data_base + off, len)?
-        }? ?? fail Error.Corrupt
-        window.first = block.row
-    }
-    if hit.row < window.first || hit.row >= window.first + window.rows.len() { fail Error.Corrupt }
-    let row = window.rows[hit.row - window.first]
-    if row.key != key { fail Error.Corrupt }
-    match row.value {
-        .Deleted => .None,
-        .Inline(v) => .Some(v.clone()),
-        .External { offset, length, crc } => .Some(
-            fetch_verified_external(indexed_run.payload_base, offset, length, crc) { off, len =>
-                fetch_local_run_range(db, node.id, off, len)?
-            }?
-        ),
-    }
+    read_cold_indexed_row(db.database, header, node, hit.row, indexed_run, mut cache, mut window, true) { off, len =>
+        fetch_local_run_range(db, node.id, off, len)?
+    }?
 }
 
 pub fn Database.scan_cold_bounded(mut db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,

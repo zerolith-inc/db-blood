@@ -29,7 +29,7 @@ Follow the [AEL pre-implementation workflow](../.ael/phase1.k) for each feature.
 | [Three-valued logic](../formal/Predicates.lean) | Prove double negation, De Morgan's laws, the distinction between filters and constraints, and negation and quantification over finite lists of arbitrary length. | Inputs are truth values from completed comparisons. Evaluation order and exceptions need separate checks. |
 | [Truth values in SQL](../formal/postgres/predicates.py) | Compare Lean's nine pairs with a real server. Check 363 combinations of three left operands and every array of length 0–4 over 0, 1, and NULL. Check three more cases where the array itself is NULL. | Comparisons cover integer equality and inequality. |
 | [Types and assignment](../formal/postgres/resolution.py) | Check values, types, type modifiers, errors, and error positions in 4,860 cases. Read assigned values back as well. | Covers selected samples for each type. Exhaustive value sets and custom operators are outside scope. |
-| [Simple Query](../formal/postgres/queries.py) | Check 761 messages covering basics (194), sessions (263), expression and query boundaries (92), migrations (106), and catalogs and permissions (106). | A message can contain several statements. Message counts do not measure SQL syntax coverage. |
+| [Simple Query](../formal/postgres/queries.py) | Check 767 messages covering basics (200), sessions (263), expression and query boundaries (92), migrations (106), and catalogs and permissions (106). | A message can contain several statements. Message counts do not measure SQL syntax coverage. |
 | [Concurrency](transaction-schedules.md) | The suite adds 47 schedules to the existing 27. Observe blockers, execution order, SQLSTATE, and committed rows. Cases cover lock release and name resolution when the indexed table changes while DROP INDEX waits, XID order among multiple holders, and lock reacquisition after RELEASE. | Reproduces specified conflicts. Serializability over arbitrary histories needs separate verification. |
 | [Extended query protocol](pgwire-portals.md) | Run five libpq cases and 20 frame-level cases. TLA+ checks error recovery and portals separately. | Raw protocol tests use version 3.0 locally. Network disconnects and the full range of clients remain unverified. |
 | [Indexes and visibility](../formal/postgres/plans.py) | Check expected rows and column metadata for two queries, each using two access paths at seven points in time. | Uses the same PostgreSQL table throughout. Product indexes after branching, compaction, and restart need separate checks. |
@@ -194,7 +194,7 @@ do uncommitted changes.
 | Customer isolation, portable SQL, agent work and masking | 4 |
 | TLS with `verify-full` and SCRAM | 1 |
 | [COPY, connection reset and key order](../formal/transfer_process.py) on PostgreSQL and Blood across SIGKILL | 1 |
-| SQL report with 761 messages and 12 row policy cases | 1 |
+| SQL report with 767 messages and 12 row policy cases | 1 |
 | psql, SQLAlchemy, Django, Active Record, Drizzle, Prisma, pgJDBC, SQLx and DBeaver on `main` and a work branch | 18 |
 
 The run does not establish the following.

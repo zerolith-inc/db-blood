@@ -27,17 +27,19 @@ def test_stages_cover_all_required_observations():
 
 def test_engine_runs_outside_matrix_but_stays_in_collection():
     workflow = jobs("verify.yml")
+    assert "needs.plan.outputs.has_matrix_checks == 'true'" in workflow["checks"]["if"]
     matrix = workflow["checks"]["strategy"]["matrix"]
     assert matrix == {"group": "${{ fromJSON(needs.plan.outputs.groups) }}",
                       "exclude": [{"group": "engine-blood"}]}
     collect = next(s for s in workflow["verify"]["steps"] if s.get("id") == "collect")
     assert collect["env"]["GROUPS_CSV"] == "${{ join(fromJSON(needs.plan.outputs.groups), ',') }}"
-    for change in ("pkg/sql.blood", "docs/readme.md", "verification/rust/main.rs", "flake.nix"):
+    for change in ("pkg/sql.blood", "docs/readme.md", ".github/scripts/review.py", "verification/rust/main.rs", "flake.nix"):
         result = plan("pull_request", [change])
         outputs = PLAN["outputs"](result)
         groups = outputs["groups"]
         assert groups == result["groups"]
         assert outputs["has_checks"] == ("engine-blood" in groups)
+        assert outputs["has_matrix_checks"] == any(g != "engine-blood" for g in groups)
         assert list(outputs["stages"]) == groups
         assert [stage for g in groups for stage in outputs["stages"][g]] == list(PLAN["stages"](groups))
 
@@ -62,12 +64,56 @@ def test_non_pr_always_full():
 
 
 def test_docs_only():
-    res = plan("pull_request", ["README.md", "CHANGELOG.md", "docs/development.md", "AGENTS.md"])
+    res = plan("pull_request", [
+        "README.md",
+        "CHANGELOG.md",
+        "docs/development.md",
+        "AGENTS.md",
+        ".agents/skills/db-design/SKILL.md",
+        ".agents/skills/db-review/SKILL.md",
+    ])
     assert res["full"] is False
     assert res["mode"] == "docs-only"
     assert res["groups"] == []
     assert res["has_checks"] is False
     assert res["run_rust"] is False
+
+
+def test_preflight_only_tooling_skips_matrix_and_rust():
+    for paths in (
+        [".github/scripts/review.py", ".ael/ael.pins"],
+        [".github/scripts/triage.py", ".github/scripts/test_triage.py"],
+        [".github/workflows/review.yml", "tools/eval-review", ".github/scripts/review_corpus.json"],
+        [".agents/skills/blood/SKILL.md"],
+        ["formal/perf_scaling.py", "formal/test_perf_scaling.py", "tools/perf-check", "tools/perf-profile"],
+        ["formal/perf_fuzz.py", "formal/test_perf_fuzz.py"],
+    ):
+        res = plan("pull_request", paths)
+        assert res["full"] is False, paths
+        assert res["mode"] == "incremental", paths
+        assert res["groups"] == ["engine-blood"], paths
+        assert res["has_checks"] is True, paths
+        assert res["run_rust"] is False, paths
+        out = PLAN["outputs"](res)
+        assert out["has_matrix_checks"] is False, paths
+
+
+def test_pins_do_not_escalate_blood_or_rust_prs():
+    blood = plan("pull_request", ["pkg/executor/sql.blood", ".ael/ael.pins"])
+    assert blood["full"] is False
+    assert blood["groups"] == [
+        "engine-blood",
+        "engine-postgres",
+        "stress-guard",
+        "stress-asan",
+        "stress-tsan",
+        "stress-ubsan",
+    ]
+    assert blood["run_rust"] is False
+    rust = plan("pull_request", ["verification/rust/crates/verification/src/lib.rs", ".ael/ael.pins"])
+    assert rust["full"] is False
+    assert rust["groups"] == []
+    assert rust["run_rust"] is True
 
 
 def test_docs_patch_forces_full():

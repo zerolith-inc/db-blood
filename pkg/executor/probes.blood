@@ -14,38 +14,45 @@ priv fn point_candidate(mut e: transactions.Engine, tx: u64, key: Vec<u8>)
     .{ entries: [.{ key: heap, value: .Some(bytes) }] }
 }
 
+// A single IN list is linear in the query text. For independent lists,
+// point_lookup_ready caps the product before the first tuple is visited.
 priv fn point_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, owner: str,
-    slots: [u64], terms: [BoundTerm]) -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
-    if slots.is_empty() { return .None }
+    slots: [u64], terms: [BoundTerm]) -> Option<Candidates>
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    if !point_lookup_ready(slots, terms) { return .None }
     let kinds: Vec<keys.Kind> = []
     let values: Vec<keys.Value> = []
-    let choices: Vec<keys.Value> = []
-    let variable = 0u64
+    let choices: Vec<u64> = []
+    let multiple = false
     for slot in slots {
-        let term = for term in terms {
-            if term.slot == slot && term.op == "=" { break term.clone() }
-        } else { return .None }
-        if term.values.is_empty() { return .Some(.{}) }
-        if term.values.len() > 1 {
-            if !choices.is_empty() { return .None }
-            variable = values.len()
-            choices = term.values.clone()
-        }
-        values.push(term.values[0].clone())
+        let i = equality_term(terms, slot) ?? fail catalog.Error.Corrupt
+        if terms[i].values.is_empty() { return .Some(.{}) }
+        if terms[i].values.len() > 1 { multiple = true }
+        choices.push(i)
+        values.push(terms[i].values[0].clone())
         kinds.push(table.columns[slot].kind)
     }
-    if choices.is_empty() { return .Some(point_candidate(mut e, tx, catalog.composite(owner, kinds, values)?)?) }
+    if !multiple { return .Some(point_candidate(mut e, tx, catalog.composite(owner, kinds, values)?)?) }
     let result = Candidates {}
+    let cursors = Vec.filled(slots.len(), 0u64)
     let seen: Set<Vec<u8>> = Set.new()
-    for choice in move choices {
-        values[variable] = move choice
+    loop {
         let key = catalog.composite(owner, kinds, values)?
-        if !seen.insert(key.clone()) { continue }
-        let .Some(heap) = e.get(tx, key)? else { continue }
-        let .Some(bytes) = e.get(tx, heap)? else { fail catalog.Error.Corrupt }
-        result.entries.push(.{ key: heap, value: .Some(bytes) })
+        if seen.insert(key.clone()) && e.get(tx, key)? is .Some(heap) {
+            let .Some(bytes) = e.get(tx, heap)? else { fail catalog.Error.Corrupt }
+            result.entries.push(.{ key: heap, value: .Some(bytes) })
+        }
+        let i = slots.len()
+        while i > 0 {
+            i -= 1
+            let items = terms[choices[i]].values
+            cursors[i] = (cursors[i] + 1) % items.len()
+            values[i] = items[cursors[i]].clone()
+            if cursors[i] != 0 { break }
+        }
+        if i == 0 && cursors[0] == 0 { break }
     }
-    // Preserve heap order for duplicate IN terms and for DML lock order.
+    // Keep the heap order used by DML locks, independent of IN list order.
     if result.entries.len() > 1 { result.entries.sort_by { a,b => a.key.cmp(b.key) } }
     .Some(move result)
 }
@@ -85,7 +92,7 @@ priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
     }
     if index is .Some(name) {
         for term in terms {
-            if term.slot != slot || term.op != "=" { continue }
+            if term.slot != slot || term.op != "=" || term.rhs_oid != 0 { continue }
             let seen: Set<Vec<u8>> = Set.new()
             for value in term.values {
                 let group = catalog.index_group(table.name, name, kind, value)?
@@ -100,7 +107,7 @@ priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
     let upper = if index is .Some(name) { catalog.index_group(table.name, name, kind, .Null)?.lower }
         else { catalog.primary(table.name, kind, .Null)? }
     for term in terms {
-        if term.slot != slot { continue }
+        if term.slot != slot || term.rhs_oid != 0 { continue }
         if term.values.is_empty() { return result }
         let value = term.values[0]
         let above = term.op == ">" || term.op == ">="
@@ -121,22 +128,6 @@ priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
             else { e.scan_bounded(tx, lower, .Some(upper), limit, reverse)? }
     }
     result
-}
-
-priv fn has_point_terms(slots: [u64], terms: [BoundTerm]) -> bool {
-    if slots.is_empty() { return false }
-    let multi = false
-    for slot in slots {
-        let term = for term in terms {
-            if term.slot == slot && term.op == "=" && term.rhs_oid == 0 { break term.clone() }
-        } else { return false }
-        if term.values.is_empty() { return true }
-        if term.values.len() > 1 {
-            if multi { return false }
-            multi = true
-        }
-    }
-    true
 }
 
 priv fn has_primary_prefix(primary: [u64], terms: [BoundTerm]) -> bool {
@@ -236,7 +227,7 @@ priv fn selected_index(mut e: transactions.Engine, tx: u64, table: catalog.Table
     -> Option<str> fails { catalog.Error, transactions.Error, branches.Error } {
     if (for term in terms { if term.folded_null { break true } } else { false }) { return .None }
     let primary = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
-    if has_point_terms(primary, terms) { return .None }
+    if point_lookup_ready(primary, terms) { return .None }
     if primary.len() == 1 && (for term in terms { if term.slot == primary[0] && term.rhs_oid == 0 { break true } } else { false }) { return .None }
     if primary.len() > 1 && has_primary_prefix(primary, terms) { return .None }
     if selected_secondary_index(mut e, tx, table, terms, mut cache)? is .Some((idx, _)) { return .Some(idx.name) }
@@ -300,6 +291,9 @@ priv fn classify_probe_cell(field: catalog.Field, src_oid: u64, raw: str) -> Pro
 // representation. A cast on the column can change equality or ordering.
 priv fn probe_value(field: catalog.Field, arg: Scalar) -> keys.Value fails { NotFound, Diagnostic } {
     if arg.op is .Convert && catalog_integer(arg.field.oid) && catalog_integer(arg.args[0].field.oid) {
+        // Never bypass a narrowing cast: its overflow belongs to the
+        // residual even when the unconverted value has no matching key.
+        if catalog_common(arg.field.oid, arg.args[0].field.oid) != .Some(arg.field.oid) { fail NotFound {} }
         return probe_value(field, arg.args[0])?
     }
     if !(arg.op is .Literal || arg.op is .Parameter(_)) { fail NotFound {} }
@@ -310,70 +304,29 @@ priv fn probe_value(field: catalog.Field, arg: Scalar) -> keys.Value fails { Not
     }
 }
 
-priv fn probe_term(table: catalog.Table, expr: Scalar) -> BoundTerm fails { NotFound, Diagnostic } {
-    if expr.op is .Call(name) && name.starts_with("geo:") && expr.args.len() == 2 {
-        let raw_op = name[4..].clone()
-        let (slot, op_str, arg) = if expr.args[0].op is .Input(s) {
-            (s, move raw_op, expr.args[1].clone())
-        } else if expr.args[1].op is .Input(s) {
-            (s, gist_commute(raw_op) ?? fail NotFound {}, expr.args[0].clone())
-        } else { fail NotFound {} }
-        if !(arg.op is .Literal || arg.op is .Parameter(_)) { fail NotFound {} }
-        let lhs_oid = field_oid(table.columns[slot])
-        let rhs_oid = arg.field.oid
-        if !gist_indexable_op(lhs_oid, rhs_oid, op_str) { fail NotFound {} }
-        let .Some(raw) = arg.value else {
-            return .{ slot, op: move op_str, values: [], rhs_oid, folded_null: true }
-        }
-        return .{ slot, op: move op_str, values: [.Text(raw.clone())], rhs_oid }
-    }
-    if expr.op is .Compare(op) {
-        if op != "=" && op != "<" && op != ">" && op != "<=" && op != ">=" { fail NotFound {} }
-        let .Input(slot) = expr.args[0].op else { fail NotFound {} }
-        let cell = probe_value(table.columns[slot], expr.args[1])?
-        let folded_null = cell is .Null
-        return .{ slot, op: op.clone(), values: if folded_null { [] } else { [cell] }, folded_null }
-    }
-    let .In(false, _) = expr.op else { fail NotFound {} }
-    let .Input(slot) = expr.args[0].op else { fail NotFound {} }
-    let values: Vec<keys.Value> = []
-    for i in 1..expr.args.len() {
-        let comparison = expr.args[i]
-        if !(comparison.op is .Compare(_)) || !(comparison.args[0].op is .Subject) { fail NotFound {} }
-        let cell = probe_value(table.columns[slot], comparison.args[1])?
-        if !(cell is .Null) { values.push(move cell) }
-    }
-    .{ slot, op: "=", values }
-}
-
-// Only descend through AND. The complete predicate is still resolved and
-// checked by catalog_project, even when a probe produces no candidates.
+// An AND may contribute a subset of its terms, but an OR must contribute
+// every arm. The complete WHERE clause remains the catalog residual.
 priv fn probe_terms(data: CatalogData, table: catalog.Table, columns: [CatalogColumn], node: std.json.Value,
     qualified: bool, mut terms: Vec<BoundTerm>) fails { NotFound } {
-    if (try node.get("BoolExpr")) is .Ok(group) {
-        if attribute(group, "boolop")? != "AND_EXPR" { return }
+    if (try node.get("BoolExpr")) is .Ok(group) && attribute(group, "boolop")? == "AND_EXPR" {
         let args = group.get("args")?
         for i in 0..args.len() { probe_terms(data, table, columns, args.at(i)?, qualified, mut terms)? }
         return
     }
-    if !qualified && (try node.get("SubLink")) is .Ok(link) {
-        let probe: Option<BoundTerm> = try semijoin_term(data, table, columns, link)
-        if probe is .Some(term) { terms.push(move term) }
+    if (try node.get("A_Expr")) is .Ok(op) && attribute(op, "kind")? == "AEXPR_BETWEEN" {
+        let pair: Option<(BoundTerm, BoundTerm)> = try probe_between(data, table, columns, node, qualified)
+        if pair is .Some((lower, upper)) {
+            terms.push(move lower)
+            terms.push(move upper)
+        }
         return
     }
-    let .Ok(op) = try node.get("A_Expr") else { return }
-    let lhs = op.get("lexpr")?
-    let rhs = op.get("rexpr")?
-    let (col, other) = if (try lhs.get("ColumnRef")) is .Ok(c) { (c, rhs) }
-        else if (try rhs.get("ColumnRef")) is .Ok(c) { (c, lhs) }
-        else { return }
-    if qualified && col.get("fields")?.len() != 2 { return }
-    if (try other.get("A_Const")) is .Err(_) && (try other.get("List")) is .Err(_) &&
-        (try other.get("ParamRef")) is .Err(_) && (try other.get("TypeCast")) is .Err(_) { return }
-    let bound: Option<Scalar> = try catalog_expr(data, columns, node)
-    if bound is .Some(expr) {
-        let candidate: Option<BoundTerm> = try probe_term(table, expr)
-        if candidate is .Some(term) { terms.push(move term) }
+    let candidate: Option<BoundTerm> = if !qualified && (try node.get("SubLink")) is .Ok(link) {
+        try semijoin_term(data, table, columns, link)
+    } else { try probe_disjunction(data, table, columns, node, qualified) }
+    if candidate is .Some(term) {
+        if term.values.len() > 1 && term.rhs_oid == 0 { term.values = distinct_keys(term.values) }
+        terms.push(move term)
     }
 }
 
@@ -408,82 +361,66 @@ priv fn query_terms(data: CatalogData, query: std.json.Value, table: catalog.Tab
     []
 }
 
-// A single bounded comparison is exact. Without a predicate, require
-// a single base relation and never treat an unrecognized WHERE as empty.
-priv fn ordered_prefix(query: std.json.Value, table: catalog.Table, terms: [BoundTerm])
-    -> (u64,bool) fails { NotFound, Diagnostic } {
-    if !table.view.is_empty() || query.get_view("limitCount").is_none() { fail NotFound {} }
-    parser.value_fields(query, ["op","targetList","fromClause","whereClause","sortClause","limitOption","limitCount","limitOffset"])?
-    if attribute(query,"limitOption")? == "LIMIT_OPTION_WITH_TIES" || attribute(query,"op")? != "SETOP_NONE" { fail NotFound {} }
+priv struct OrderedProbe {
+    slot: u64, index: Option<str> = .None, limit: u64, reverse: bool, split_nulls: bool = false,
+    endpoint: bool = false, ranges: Vec<BoundTerm> = [], filter: RowFilter = .All,
+}
+
+priv fn ordered_key(data: CatalogData, query: std.json.Value, table: catalog.Table, columns: [CatalogColumn])
+    -> OrderedProbe fails { NotFound, Diagnostic } {
+    if !table.view.is_empty() || attribute(query,"op")? != "SETOP_NONE" { fail NotFound {} }
+    parser.value_fields(query, ["op","targetList","fromClause","whereClause","sortClause","limitOption","limitCount","limitOffset","havingClause"])?
+    if attribute(query,"limitOption")? == "LIMIT_OPTION_WITH_TIES" { fail NotFound {} }
     let from = query.get("fromClause")?
     if from.len() != 1 { fail NotFound {} }
     let var = from.at(0)?.get("RangeVar")?
     if (try { var.get("alias")?.get("colnames")? }) is .Ok(_) { fail NotFound {} }
-    if terms.is_empty() {
-        if query.get_view("whereClause").is_some() { fail NotFound {} }
-    } else {
-        if terms.len != 1 || terms[0].op == "=" || terms[0].rhs_oid != 0 || terms[0].folded_null { fail NotFound {} }
-        let _ = query.get("whereClause")?.get("A_Expr")?
-    }
-    let targets = query.get("targetList")?
-    for i in 0..targets.len() {
-        let target = targets.at(i)?.get("ResTarget")?
-        let _ = target.get("val")?.get("ColumnRef")?
-    }
-    let sort = query.get("sortClause")?
-    if sort.len() != 1 { fail NotFound {} }
-    let term = sort.at(0)?.get("SortBy")?
-    let dir = attribute(term,"sortby_dir")?
-    if dir != "SORTBY_ASC" && dir != "SORTBY_DEFAULT" && dir != "SORTBY_DESC" { fail NotFound {} }
-    let (count, offset) = query_page_bounds(query)?
+    let aliases: Set<str> = Set.new()
+    let descriptor = if columns.is_empty() { heap_descriptor(table, 0, parser.value_location(var)) } else { CatalogRows { columns: columns.to_vec() } }
+    let input = named_source(move descriptor, var, mut aliases)?
+    if query.get_view("sortClause").is_none() { return endpoint_probe(data, query, input, table)? }
+    if query.get_view("havingClause").is_some() { fail NotFound {} }
+    let (count, offset) = query_page_bounds(data, query)?
     let limit = count ?? fail NotFound {}
-    if limit == 0 { fail NotFound {} }
-    (std.num.min(limit + offset, 100001), dir == "SORTBY_DESC")
-}
-
-priv struct OrderedProbe {
-    slot: u64, index: Option<str> = .None, limit: u64, reverse: bool, split_nulls: bool = false,
-}
-
-priv fn ordered_key(query: std.json.Value, table: catalog.Table, terms: [BoundTerm])
-    -> OrderedProbe fails { NotFound, Diagnostic } {
-    let (limit, reverse) = ordered_prefix(query, table, terms)?
-    let term = query.get("sortClause")?.at(0)?.get("SortBy")?
+    let sort = query.get("sortClause")?
+    if limit == 0 || sort.len() != 1 { fail NotFound {} }
+    let term = sort.at(0)?.get("SortBy")?
     let fields = term.get("node")?.get("ColumnRef")?.get("fields")?
     if fields.len() == 0 { fail NotFound {} }
     let name = attribute(fields.at(fields.len()-1)?.get("String")?, "sval")?
-    let slot = column(table, name, 0)?
-    if fields.len() == 1 {
-        let targets = query.get("targetList")?
-        for i in 0..targets.len() {
-            let target = targets.at(i)?.get("ResTarget")?
-            if (try attribute(target, "name")) is .Ok(alias) && alias == name {
-                let ref_fields = target.get("val")?.get("ColumnRef")?.get("fields")?
-                if ref_fields.len() == 0 ||
-                    attribute(ref_fields.at(ref_fields.len() - 1)?.get("String")?, "sval")? != name {
-                    fail NotFound {}
-                }
-            }
-        }
+    // Use the same alias and ambiguity rules as the final projection.
+    let bound = catalog_project(data, move input, query, true)?
+    let .Input(slot) = bound.bindings[bound.sort[0].slot].op else { fail NotFound {} }
+    let field = table.columns[slot]
+    if field.name != name { fail NotFound {} }
+    for i in 0..bound.columns.len() {
+        if !local_projection(bound.bindings[i]) { fail NotFound {} }
     }
-    if !terms.is_empty() && terms[0].slot != slot { fail NotFound {} }
-    let col = table.columns[slot]
-    let nullable = !col.primary && !(col.required && col.validated)
+    let reverse = bound.sort[0].column.desc
     let nulls = attribute(term,"sortby_nulls")?
-    let split_nulls = terms.is_empty() && nullable &&
-        (if reverse { nulls == "SORTBY_NULLS_LAST" } else { nulls == "SORTBY_NULLS_FIRST" })
-    .{ slot, limit, reverse, split_nulls }
+    let nullable = !field.primary && !(field.required && field.validated)
+    let split_nulls = nullable && (if reverse { nulls == "SORTBY_NULLS_LAST" } else { nulls == "SORTBY_NULLS_FIRST" })
+    let filter = page_filter(table, bound.bindings[bound.bindings.len()-1])?
+    let ranges: Vec<BoundTerm> = []
+    if !(filter is .All) {
+        if split_nulls || (!field.validated && reverse) { fail NotFound {} }
+        add_select_terms(filter, mut ranges)
+    }
+    .{ slot, limit: std.num.min(limit + offset, 100001), reverse, split_nulls, filter, ranges }
 }
 
 priv fn ordered_probe(mut e: transactions.Engine, tx: u64, query: std.json.Value, table: catalog.Table,
-    terms: [BoundTerm], mut cache: SchemaCache) -> Option<OrderedProbe> fails { catalog.Error, transactions.Error, branches.Error } {
-    let page: Option<OrderedProbe> = try ordered_key(query, table, terms)
+    columns: [CatalogColumn], mut cache: SchemaCache, data: CatalogData = .{}, access_enabled: bool = false) -> Option<OrderedProbe>
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let page: Option<OrderedProbe> = try ordered_key(data, query, table, columns)
     let .Some(plan) = page else { return .None }
-    // Range predicates already choose their index in scan_candidates.
-    if terms.is_empty() && (table.primary_deferrable || !table.columns[plan.slot].primary) {
+    if access_enabled && (plan.endpoint || plan.split_nulls || (!table.columns[plan.slot].validated && plan.reverse)) {
+        return .None
+    }
+    if table.primary_deferrable || !table.columns[plan.slot].primary {
         let .Index(name) = read_path(mut e, tx, table, table.columns[plan.slot].name, false, mut cache)? else { return .None }
         plan.index = .Some(move name)
-    }
+    } else if plan.endpoint && !table.primary_tail.is_empty() && !plan.ranges.is_empty() { return .None }
     .Some(move plan)
 }
 

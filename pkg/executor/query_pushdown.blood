@@ -1,0 +1,381 @@
+namespace executor
+
+// Resolve page arguments after WHERE and declared casts have supplied any
+// narrower types. A bare parameter in either clause defaults to int8.
+priv fn page_parameters(query: std.json.Value, mut params: Parameters, mut data: CatalogData)
+    fails { NotFound, Diagnostic } {
+    for key in ["limitOffset", "limitCount"] {
+        let .Some(node) = query.get_view(key) else { continue }
+        if node.get_view("TypeCast").is_some() {
+            comparison_parameters(node, [], mut params)?
+            let arg = node.get("TypeCast")?.get("arg")?
+            catalog_parameters(arg, mut params, mut data)?
+        } else if node.get_view("ParamRef") is .Some(param) {
+            let n = param.get("number")?.as_u64() ?? fail NotFound {}
+            if !data.parameters.contains(n) { catalog_parameter(node, mut params, mut data, 20, 0)? }
+        }
+    }
+}
+
+// A bare unknown output seen before the page clause is ambiguous once
+// the same parameter acquires an integer type. Explicit Parse OIDs win.
+priv fn page_references(query: std.json.Value, params: Parameters) fails { NotFound, Diagnostic } {
+    let .Some(targets) = query.get_view("targetList") else { return }
+    for key in ["limitOffset", "limitCount"] {
+        let .Ok(node) = try query.get(key) else { continue }
+        let arg = if (try node.get("TypeCast")) is .Ok(cast) { cast.get("arg")? } else { node }
+        let .Ok(param) = try arg.get("ParamRef") else { continue }
+        let n = param.get("number")?.as_u64() ?? fail NotFound {}
+        if n == 0 || (n <= params.types.len() && params.types[n-1] != 0) { continue }
+        for i in 0..targets.len() {
+            let value = targets.at(i)?.get("ResTarget")?.get("val")?
+            if value.get_view("ParamRef") is .Some(raw) && raw.get("number")?.as_u64() == .Some(n) {
+                fail Diagnostic { code: "42P08", position: parser.value_location(raw) }
+            }
+        }
+    }
+}
+
+priv fn constant_foldable(value: Scalar, has_subject: bool = false) -> bool {
+    if value.op is .Subject { return has_subject }
+    if value.op is .Input(_) { return false }
+    if !local_projection(value) { return false }
+    for child in value.args {
+        if !constant_foldable(child, has_subject) { return false }
+    }
+    true
+}
+
+// Even a zero-row plan folds immutable constant expressions in targets and quals.
+// Prune branches skipped by constant CASE, COALESCE, AND, or OR conditions.
+priv fn check_constant_math(data: CatalogData, value: Scalar, subject: Option<Option<str>> = .None)
+    fails { NotFound, Diagnostic } {
+    if constant_foldable(value, subject.is_some()) {
+        let _ = match subject {
+            .Some(sub) => catalog_eval(data, [], [], value, sub)?,
+            .None => catalog_eval(data, [], [], value)?,
+        }
+        return
+    }
+    match value.op {
+        .Case(simple) => {
+            let sub: Option<Option<str>> = if simple {
+                check_constant_math(data, value.args[0])?
+                if constant_foldable(value.args[0]) { .Some(catalog_eval(data, [], [], value.args[0])?) }
+                else { .None }
+            } else { .None }
+            let i = if simple { 1u64 } else { 0u64 }
+            while i + 1 < value.args.len() {
+                let cond = value.args[i]
+                let arm = value.args[i + 1]
+                if constant_foldable(cond, sub.is_some()) {
+                    let truth = match sub {
+                        .Some(s) => catalog_eval(data, [], [], cond, s)?,
+                        .None => catalog_eval(data, [], [], cond)?,
+                    }
+                    if truth == .Some("t") {
+                        check_constant_math(data, arm)?
+                        return
+                    }
+                } else {
+                    check_constant_math(data, cond, sub)?
+                    check_constant_math(data, arm)?
+                }
+                i += 2
+            }
+            check_constant_math(data, value.args[i])?
+            return
+        },
+        .Choose(name) => {
+            for arg in value.args {
+                if name == "coalesce" && constant_foldable(arg) {
+                    if catalog_eval(data, [], [], arg)?.is_some() { return }
+                } else {
+                    check_constant_math(data, arg)?
+                }
+            }
+            return
+        },
+        .And | .Or => {
+            for arg in value.args {
+                if constant_foldable(arg) {
+                    let truth = catalog_eval(data, [], [], arg)?
+                    if (value.op is .And && truth == .Some("f")) ||
+                        (value.op is .Or && truth == .Some("t")) { return }
+                } else {
+                    check_constant_math(data, arg)?
+                }
+            }
+            return
+        },
+        .Math(_) | .Bitwise(_) | .Convert | .Collate | .Concat | .NullIf | .Compare(_) | .Distinct(_) |
+        .RowOrder(_) | .BooleanTest(_) | .IsNull(_) | .Not | .In(_, _) | .Quantified(_, _) | .ArrayOp(_) |
+        .Subscript | .KeySet(_) | .KeyPart(_) | .Call(_) | .Aggregate(_, _) => {},
+        _ => return,
+    }
+    for arg in value.args { check_constant_math(data, arg, subject)? }
+}
+
+// Speculative decisions never replace analysis. The ordinary catalog
+// projection still binds every expression against the original descriptor.
+priv fn empty_heap(data: CatalogData, query: std.json.Value, source: HeapSource) -> bool fails { NotFound, Diagnostic } {
+    let from = query.get("fromClause")?
+    if from.len() != 1 || query.get_view("withClause").is_some() ||
+        parser.value_location(from.at(0)?.get("RangeVar")?) != source.position { return false }
+    if query_page_bounds(data, query)?.0 == .Some(0) { return true }
+    let .Some(node) = query.get_view("whereClause") else { return false }
+    if !reusable_expr(node, false)? { return false }
+    let predicate = catalog_truth(catalog_expr(data, [], node)?)?
+    catalog_eval(data, [], [], predicate)? != .Some("t")
+}
+
+// A bounded read may stop only after all row-rejecting conditions have
+// passed. Translate total comparisons to the same filter as read_select.
+// A narrowing cast, function or subquery requires the ordinary evaluator.
+priv fn page_filter(table: catalog.Table, predicate: Scalar) -> RowFilter fails { NotFound, Diagnostic } {
+    if predicate.op is .And {
+        if predicate.args.is_empty() { return .All }
+        let filters: Vec<RowFilter> = []
+        for term in predicate.args { filters.push(page_filter(table, term)?) }
+        return .And(move filters)
+    }
+    if predicate.op is .IsNull(negated) && predicate.args[0].op is .Input(slot) {
+        return .NullTest(slot, !negated)
+    }
+    let .Compare(name) = predicate.op else { fail NotFound {} }
+    let (slot, arg, _, op) = oriented_comparison(predicate, name)?
+    if slot >= table.columns.len() || !(arg.op is .Literal || arg.op is .Parameter(_)) { fail NotFound {} }
+    let field = table.columns[slot]
+    let cell = probe_value(field, arg)?
+    if cell is .Null || (field_oid(field) == 21 && cell is .Int4(n) && n.to_i16().to_i32() != n) { fail NotFound {} }
+    .Column(slot, field_oid(field), move cell, op)
+}
+
+priv fn local_projection(value: Scalar) -> bool {
+    match value.op {
+        .Input(_) | .Literal | .Parameter(_) | .Subject => return true,
+        .Call(name) => { if !reusable_call_name(if name.starts_with("text:") { name[5..] } else { name }) { return false } },
+        .Math(_) | .Choose(_) | .Case(_) | .Compare(_) | .Distinct(_) | .BooleanTest(_) | .IsNull(_) |
+        .Not | .And | .Or | .Convert | .Collate | .Concat | .NullIf | .Bitwise(_) | .In(_,_) => {},
+        _ => return false,
+    }
+    for child in value.args { if !local_projection(child) { return false } }
+    true
+}
+
+// HAVING may test the selected extremum, but count(*) or a second
+// aggregate would need the rest of the group.
+priv fn endpoint_having(value: Scalar, selected: Scalar) -> bool {
+    if value.op is .Aggregate(_,_) { return catalog_same(value, selected) }
+    match value.op {
+        .Literal | .Parameter(_) => return true,
+        .Compare(_) | .IsNull(_) | .BooleanTest(_) | .Not | .And | .Or => {},
+        _ => return false,
+    }
+    for child in value.args { if !endpoint_having(child, selected) { return false } }
+    true
+}
+
+priv fn endpoint_probe(data: CatalogData, query: std.json.Value, input: CatalogRows, table: catalog.Table)
+    -> OrderedProbe fails { NotFound, Diagnostic } {
+    let targets = query.get("targetList")?
+    if targets.len() != 1 || query.get_view("sortClause").is_some() { fail NotFound {} }
+    let expr = targets.at(0)?.get("ResTarget")?.get("val")?
+    let call = expr.get("FuncCall")?
+    let name = catalog_name(call.get("funcname")?)?
+    if name != "min" && name != "max" { fail NotFound {} }
+    parser.value_fields(call, ["funcname","args","funcformat","location"])?
+    let selected = catalog_target(data, input.columns, expr, query)?
+    let .Input(slot) = selected.args[0].op else { fail NotFound {} }
+    if query.get_view("havingClause") is .Some(having) &&
+        !endpoint_having(catalog_expr(data, input.columns, having)?, selected) { fail NotFound {} }
+    let ranges: Vec<BoundTerm> = []
+    if query.get_view("whereClause") is .Some(node) {
+        let predicate = catalog_truth(catalog_expr(data, input.columns, node)?)?
+        endpoint_ranges(table, predicate, slot, mut ranges)?
+    }
+    .{ slot, limit: 1, reverse: name == "max", endpoint: true, ranges }
+}
+
+priv fn endpoint_ranges(table: catalog.Table, predicate: Scalar, slot: u64, mut ranges: Vec<BoundTerm>)
+    fails { NotFound, Diagnostic } {
+    if predicate.op is .And {
+        for term in predicate.args { endpoint_ranges(table, term, slot, mut ranges)? }
+        return
+    }
+    let .Column(pos, _, cell, op) = page_filter(table, predicate)? else { fail NotFound {} }
+    if pos != slot || op is .Equal { fail NotFound {} }
+    ranges.push(.{ slot, op: bound_operator(op) ?? fail NotFound {}, values: [move cell] })
+}
+
+priv fn page_path(mut e: transactions.Engine, tx: u64, table: catalog.Table, page: OrderedProbe,
+    mut cache: SchemaCache) -> Path fails { transactions.Error, branches.Error, catalog.Error } {
+    let default_path: Path = if page.index is .Some(name) { .Index(name.clone()) } else { .Heap }
+    if page.ranges.is_empty() { return move default_path }
+    let primary = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
+    if point_lookup_ready(primary, page.ranges) { return .Heap }
+    let candidate = select_path(mut e, tx, table, page.ranges, .Column(page.slot), mut cache)?
+    if candidate is .Index(idx_name) {
+        if page.index is .Some(name) && name == idx_name { return .Index(move idx_name) }
+        for idx in read_indexes(mut e, tx, table, mut cache)? {
+            if idx.name != idx_name { continue }
+            if point_lookup_ready(unique_slots(idx), page.ranges) { return .Index(move idx_name) }
+            if page.limit <= 64 && equality_term(page.ranges, idx.column) is .Some(i) &&
+                page.ranges[i].values.len() == 1 {
+                return .Index(move idx_name)
+            }
+            break
+        }
+    }
+    move default_path
+}
+
+priv fn page_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, page: OrderedProbe,
+    access: RowAccess, projection: Option<[bool]>, mut cache: SchemaCache) -> Vec<Record>
+    needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if !(page.filter is .All) || access.enabled {
+        let path = page_path(mut e, tx, table, page, mut cache)?
+        return read_select(mut e, tx, table, page.filter, page.ranges, path, .Column(page.slot), access,
+            page.limit, false, page.reverse, false, projection)?.0
+    }
+    let input = if page.endpoint && page.ranges.is_empty() && page.index is .Some(name) {
+        // The upper bound excludes the entire NULL posting group in both directions.
+        let kind = table.columns[page.slot].kind
+        let lower = catalog.postings(table.name, name, kind)?.lower
+        let upper = catalog.index_group(table.name, name, kind, .Null)?.lower
+        Candidates { kind: .Posting, entries: e.scan_bounded(tx, lower, .Some(upper), 1, page.reverse)? }
+    } else {
+        bounded_entries(mut e, tx, table, page.slot, page.index, page.ranges, page.limit, page.reverse, page.split_nulls)?
+    }
+    read_records(mut e, tx, table, .All, .Heap, .{}, "select", .Some(move input), page.limit, false, false, projection)?
+}
+
+// This only changes the order in which heaps are opened for reading.
+// The original join, predicates and output order are retained. Restrict
+// the partner to a single-column primary key, whose mapping is already
+// covered by the bound relation lock.
+priv struct JoinLookup {
+    first: u64, second: u64, source_slot: u64, target_slot: u64,
+    fixed: Option<BoundTerm> = .None,
+}
+
+priv fn join_lookup(data: CatalogData, query: std.json.Value, sources: [HeapSource], heaps: [OpenHeap])
+    -> JoinLookup fails { NotFound, Diagnostic } {
+    let from = query.get("fromClause")?
+    if from.len() != 1 || query.get_view("withClause").is_some() { fail NotFound {} }
+    let join = from.at(0)?.get("JoinExpr")?
+    parser.value_fields(join, ["jointype","larg","rarg","quals"])?
+    if attribute(join, "jointype")? != "JOIN_INNER" { fail NotFound {} }
+    let columns: Vec<CatalogColumn> = []
+    let aliases: Set<str> = Set.new()
+    let indices: Vec<u64> = []
+    let split = 0u64
+    for side in ["larg", "rarg"] {
+        let var = join.get(side)?.get("RangeVar")?
+        let loc = parser.value_location(var)
+        let i = for pos in 0..sources.len { if sources[pos].position == loc { break pos } } else { fail NotFound {} }
+        if sources[i].temporary || heaps[i].access.enabled || !heaps[i].table.view.is_empty() { fail NotFound {} }
+        let descriptor = data.heaps.get_view(loc) ?? fail NotFound {}
+        let input = named_source(.{ columns: descriptor.columns.clone() }, var, mut aliases)?
+        indices.push(i)
+        for col in move input.columns { columns.push(move col) }
+        if side == "larg" { split = columns.len() }
+    }
+    let predicate = catalog_expr(data, columns, join.get("quals")?)?
+    let clause = query.get("whereClause")?
+    let filter = catalog_expr(data, columns, clause)?
+    if !catalog_ready(predicate, columns.len()) || !catalog_ready(filter, columns.len()) { fail NotFound {} }
+    let pairs: Vec<(u64,u64)> = []
+    join_equalities(predicate, split, columns.len(), mut pairs)
+    for side in 0..2 {
+        let first = indices[side]
+        let second = indices[1-side]
+        let origin = heaps[first].table
+        let target = heaps[second].table
+        if target.primary_deferrable || !target.primary_tail.is_empty() { continue }
+        let descriptor = data.heaps.get_view(sources[first].position) ?? fail NotFound {}
+        let terms = query_terms(data, query, origin, sources[first].position, descriptor.columns)?
+        if terms.is_empty() { continue }
+        for (left,right) in pairs {
+            let (a,b) = if side == 0 { (left,right) } else { (right,left) }
+            let field = target.columns[b]
+            if !field.primary || !catalog_integer(field_oid(field)) || !catalog_integer(field_oid(origin.columns[a])) { continue }
+            let plan = JoinLookup { first, second, source_slot: a, target_slot: b }
+            for term in terms {
+                if term.slot != a || term.op != "=" || term.values.len() != 1 { continue }
+                plan.fixed = .Some(join_term(field, b, term.values[0]))
+                break
+            }
+            return plan
+        }
+    }
+    fail NotFound {}
+}
+
+// A wide integer outside the partner's domain cannot match. Do not
+// coerce it as an assignment, which could raise a spurious 22003.
+priv fn join_integer(field: catalog.Field, n: i64) -> Option<keys.Value> {
+    if field.kind is .Bigint { return .Some(.Bigint(n)) }
+    if n.to_i32().to_i64() != n || (field_oid(field) == 21 && n.to_i16().to_i64() != n) { return .None }
+    .Some(.Int4(n.to_i32()))
+}
+
+priv fn partner_keys(plan: JoinLookup, input: CatalogRows, table: catalog.Table) -> Option<BoundTerm> {
+    if plan.fixed.is_some() { return plan.fixed.clone() }
+    if input.rows.len() > 64 { return .None }
+    let values: Vec<keys.Value> = []
+    for row in input.rows {
+        let .Some(text) = row[plan.source_slot] else { continue }
+        let n = std.num.parse_i64(text) ?? return .None
+        let .Some(cell) = join_integer(table.columns[plan.target_slot], n) else { continue }
+        if !values.contains(cell) { values.push(move cell) }
+    }
+    .Some(.{ slot: plan.target_slot, op: "=", values })
+}
+
+priv fn join_term(field: catalog.Field, slot: u64, value: keys.Value) -> BoundTerm {
+    let cell: Option<keys.Value> = match value {
+        .Bigint(n) => join_integer(field, n),
+        .Int4(n) => join_integer(field, n.to_i64()),
+        _ => .None,
+    }
+    .{ slot, op: "=", values: if cell is .Some(key) { [key] } else { [] } }
+}
+
+// Plain column projections have a separate typed join executor. Its WHERE
+// slot is relative to the concatenated tuple. Remap it for the first read,
+// then restore the original left/right positions for the existing join.
+priv fn filtered_join_inputs(mut e: transactions.Engine, tx: u64, tables: [catalog.Table],
+    left_key: u64, right_key: u64, pos: u64, oid: u64, value: keys.Value, mut cache: SchemaCache)
+    -> (Vec<Record>, Vec<Record>) needs { std.sys.Clock }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let width = tables[0].columns.len()
+    let (first, slot, source_key, target_key) = if pos < width { (0u64, pos, left_key, right_key) }
+        else { (1u64, pos-width, right_key, left_key) }
+    let source = tables[first]
+    let target = tables[1-first]
+    let term = join_term(source.columns[slot], slot, value)
+    if term.values.is_empty() { return ([], []) }
+    let scan = RowFilter.Column(slot, oid, value.clone(), .Equal)
+    let input = scan_candidates(mut e, tx, source, [move term], mut cache)?
+    let rows = read_records(mut e, tx, source, scan, .Heap, .{}, "select", move input)?
+    if rows.is_empty() { return ([], []) }
+    let field = target.columns[target_key]
+    let candidates: Option<Candidates> = .None
+    if slot == source_key || rows.len() <= 64 {
+        let keys = if slot == source_key { join_term(field, target_key, value) } else {
+            let bound = BoundTerm { slot: target_key, op: "=", values: [] }
+            for row in rows {
+                let single = join_term(field, target_key, row.values[source_key])
+                if !single.values.is_empty() && !bound.values.contains(single.values[0]) {
+                    bound.values.push(single.values[0].clone())
+                }
+            }
+            bound
+        }
+        if keys.values.is_empty() { return ([], []) }
+        candidates = scan_candidates(mut e, tx, target, [move keys], mut cache)?
+    }
+    let partner = read_records(mut e, tx, target, .All, .Heap, .{}, "select", move candidates)?
+    if first == 0 { (move rows, move partner) } else { (move partner, move rows) }
+}
