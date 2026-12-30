@@ -33,8 +33,9 @@ pub fn Engine.enqueue_commit(mut e: Engine, id: u64, now: u64, actor: Option<bra
     credential: Option<u64> = .None) fails { Error } {
     if id == 0 { fail Error.Invalid }
     let _ = require_state(e, id, false)?
-    if is_queued_commit(e, id) || e.settled_deferred.contains(id) { fail Error.Invalid }
+    if is_queued_commit(e, id) || e.staged_update(id) || e.settled_deferred.contains(id) { fail Error.Invalid }
     if e.staged_in_scope is .Some((staged_id, _)) && staged_id != id { fail Error.Invalid }
+    if e.publication_busy() && (!e.can_stage_update() || e.staged_in_scope.is_some()) { fail Error.Invalid }
     let shared: Option<PendingSharedCounters> = if e.staged_in_scope is .Some((staged_id, _)) && staged_id == id {
         let .Some((_, sc)) = std.mem.replace(mut e.staged_in_scope, .None) else { fail Error.Invalid }
         .Some(move sc)
@@ -52,7 +53,34 @@ pub fn Engine.enqueue_commit(mut e: Engine, id: u64, now: u64, actor: Option<bra
             e.queued_highs.insert(resource, highest)
         }
     }
-    e.deferred_commits.push(.{ id, now, actor: actor.clone(), credential, shared: move shared })
+    let item = QueuedCommit { id, now, actor: actor.clone(), credential, shared: move shared }
+    if e.publication_busy() {
+        e.successor_slots -= 1
+        e.successors.push(move item)
+    } else { e.deferred_commits.push(move item) }
+}
+
+// The ordinary queue can be drained by a read-only commit or a counter
+// barrier. Keep the next group private until the predecessor has settled.
+// Cancellation releases the transaction, but not its slot in this turn.
+pub fn Engine.can_stage_update(e: Engine) -> bool {
+    e.publication_busy() && e.successor_slots != 0
+}
+
+// A waiter has no queued commit yet, but retains locks and transaction
+// state. Charge its admission to the same window as a prepared update.
+pub fn Engine.count_update_waiter(mut e: Engine) {
+    if e.can_stage_update() { e.successor_slots -= 1 }
+}
+
+pub fn Engine.staged_update(e: Engine, id: u64) -> bool {
+    for item in e.successors { if item.id == id { return true } }
+    false
+}
+
+pub fn Engine.promote_updates(mut e: Engine) fails { Error } {
+    if e.publication_busy() || !e.deferred_commits.is_empty() { fail Error.Invalid }
+    e.deferred_commits = std.mem.replace(mut e.successors, [])
 }
 
 pub fn Engine.cancel_queued_commit(mut e: Engine, id: u64) -> bool {
@@ -593,7 +621,7 @@ pub fn Engine.read_only_transaction(e: Engine, id: u64) -> bool {
 
 // Only split an uninterrupted local chunk. Existing barriers (counter flush,
 // expired credentials, serializable checks) still drain in queue order.
-pub fn Engine.prepare_queued(mut e: Engine, now: u64) -> Option<(commit.Journal, Vec<Vec<u8>>)>
+pub fn Engine.prepare_queued(mut e: Engine, now: u64, allow_overlap: bool = true) -> Option<(commit.Journal, Vec<Vec<u8>>)>
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
     if e.publication_busy() { fail commit.Error.Unavailable }
     if e.deferred_commits.is_empty() || e.pending.owner != 0 || e.staged_in_scope.is_some() ||
@@ -618,6 +646,8 @@ pub fn Engine.prepare_queued(mut e: Engine, now: u64) -> Option<(commit.Journal,
     if !writes.is_empty() {
         match try e.db.prepare_local(now, mut writes) {
             .Ok((publication, log, frames)) => {
+                // Yield to ordinary admission after one successor group.
+                e.successor_slots = if allow_overlap { 32 } else { 0 }
                 e.inflight_commit = .Some(.{ publication: move publication, at_now: now,
                     active_entries: move active_entries, outcomes: move outcomes, ids: move ids })
                 return .Some((move log, move frames))
@@ -637,6 +667,7 @@ pub fn Engine.publish_queued(mut e: Engine, move log: commit.Journal, result: Re
     }
     let outcome = try e.db.finish_local(move batch.publication, move log, result)
     if outcome.is_err() {
+        for q in move std.mem.replace(mut e.successors, []) { e.abort(q.id) ?? () }
         discard_uncertain(mut e, move batch.active_entries)
         fail commit.Error.Unknown
     }

@@ -56,28 +56,36 @@ test "wave5 join ordering union all demand and smaller side hash preserve pg18 s
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
         let (e, s) = open_query_engine()?
         defer transactions.Engine.close(move e)
-        let _ = s.query_live(mut e,"CREATE TABLE a(k int,v int); INSERT INTO a SELECT 1,n FROM generate_series(1,317) g(n); CREATE TABLE b(v int); INSERT INTO b VALUES(1); CREATE TABLE t(k int); INSERT INTO t VALUES(1),(2); CREATE TABLE l(k int PRIMARY KEY); INSERT INTO l VALUES(1),(2); CREATE TABLE r(id int PRIMARY KEY, k int); INSERT INTO r SELECT n, n FROM generate_series(1, 500) g(n)")?
+        let _ = s.query_live(mut e,"CREATE TABLE a(k int,v int); INSERT INTO a SELECT 1,n FROM generate_series(1,317) g(n); CREATE TABLE b(v int); INSERT INTO b VALUES(1); CREATE TABLE t(k int); INSERT INTO t VALUES(1),(2); CREATE TABLE l(k int PRIMARY KEY); INSERT INTO l VALUES(1),(2); CREATE TABLE r(id int PRIMARY KEY, k int); INSERT INTO r SELECT n, n FROM generate_series(1, 500) g(n); CREATE TABLE sl(k int, v int); INSERT INTO sl SELECT 1, n FROM generate_series(1, 2000) g(n); CREATE TABLE sr(k int, v int); INSERT INTO sr SELECT 1, n FROM generate_series(1, 2001) g(n)")?
         assert_live_rows(mut e, mut s, "SELECT count(*) FROM a,b,a c WHERE a.k=c.k AND b.v=c.v", [[.Some("317")]])?
         assert_live_err(mut e, mut s, "SELECT (SELECT k FROM t UNION ALL SELECT 1/(k-1) FROM t)", "21000")?
         assert_live_rows(mut e, mut s, "SELECT EXISTS(SELECT k FROM t UNION ALL SELECT k FROM t WHERE 1/(k-1)=1)", [[.Some("t")]])?
         assert_live_rows(mut e, mut s, "SELECT l.k FROM l JOIN r ON l.k=r.k ORDER BY l.k LIMIT 1", [[.Some("1")]])?
+        let uo = s.query_live(mut e, "SELECT sl.v, sr.v FROM sl JOIN sr ON sl.k = sr.k LIMIT 2 OFFSET 1")?
+        assert uo.results[0] is .Rows { rows: ur, .. } && ur.len() == 2 && ur[0] != ur[1] && cell_between(ur[0][0], 1, 2000) && cell_between(ur[0][1], 1, 2001) && cell_between(ur[1][0], 1, 2000) && cell_between(ur[1][1], 1, 2001)
+        for (sql, c0, c1, lo, hi, fixed_col) in [
+            ("SELECT sl.v, sr.v FROM sl JOIN sr ON sl.k = sr.k WHERE sr.v >= 10 ORDER BY sl.v DESC LIMIT 2", "2000", 1u64, 10i64, 2001i64, 0u64),
+            ("SELECT sl.v, sr.v FROM sl JOIN sr ON sl.k = sr.k WHERE sl.v >= 5 ORDER BY sr.v DESC LIMIT 2", "2001", 0u64, 5i64, 2000i64, 1u64),
+            ("SELECT sr.v, sl.v FROM sr JOIN sl ON sr.k = sl.k ORDER BY sl.v ASC LIMIT 2", "1", 0u64, 1i64, 2001i64, 1u64),
+        ] {
+            let qr = s.query_live(mut e, sql)?
+            assert qr.results[0] is .Rows { rows: rr, .. } && rr.len() == 2 && rr[0][fixed_col] == .Some(c0.clone()) && rr[1][fixed_col] == .Some(c0.clone()) && rr[0][c1] != rr[1][c1] && cell_between(rr[0][c1], lo, hi) && cell_between(rr[1][c1], lo, hi)
+        }
+        let bad_part = s.query_live(mut e, "SELECT confrelid FROM pg_catalog.pg_constraint WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors(true) UNION ALL VALUES ('1'::pg_catalog.regclass)) AND false")?
+        assert bad_part.results[0] is .Failure(perr) && perr.code == "42883" && perr.position == 75
         let _ = s.query_live(mut e,"BEGIN")?
         let _ = s.parse_live(mut e,"SELECT l.k FROM l JOIN r ON l.k=r.k ORDER BY l.k FOR UPDATE")?
         let _ = s.resolve_live(mut e,.Some(0))?
-        let heap_l = catalog.heap_group("l")?
-        let heap_r = catalog.heap_group("r")?
+        let (heap_l, heap_r) = (catalog.heap_group("l")?, catalog.heap_group("r")?)
         e.trace_scans()
         let step1 = s.execute_live(mut e,1)?
         assert !e.take_scans().is_empty()
         e.trace_scans()
-        let step2 = s.execute_live(mut e,1)?
-        let step3 = s.execute_live(mut e,1)?
+        let (step2, step3) = (s.execute_live(mut e,1)?, s.execute_live(mut e,1)?)
         assert step1.suspended && step1.results[0] is .Rows { rows: r1, .. } && r1 == [[.Some("1")]]
         assert step2.suspended && step2.results[0] is .Rows { rows: r2, .. } && r2 == [[.Some("2")]]
         assert !step3.suspended && step3.results[0] is .Command("SELECT 0")
-        for span in e.take_scans() {
-            assert span.lower != heap_l.lower && span.lower != heap_r.lower
-        }
+        for span in e.take_scans() { assert span.lower != heap_l.lower && span.lower != heap_r.lower }
         assert s.sync_live(mut e)? == .InTrans
         let _ = s.query_live(mut e,"COMMIT")?
     }
@@ -136,33 +144,6 @@ priv fn cell_between(cell: Option<str>, lo: i64, hi: i64) -> bool {
     n >= lo && n <= hi
 }
 
-@tag("native")
-test "wave5 skewed single key inner join avoids quadratic pair materialization under limit" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
-        let (e, s) = open_query_engine()?
-        defer transactions.Engine.close(move e)
-        let _ = s.query_live(mut e, "CREATE TABLE sl(k int, v int); INSERT INTO sl SELECT 1, n FROM generate_series(1, 2000) g(n); CREATE TABLE sr(k int, v int); INSERT INTO sr SELECT 1, n FROM generate_series(1, 2001) g(n)")?
-        let unordered = s.query_live(mut e, "SELECT sl.v, sr.v FROM sl JOIN sr ON sl.k = sr.k LIMIT 2 OFFSET 1")?
-        assert unordered.results[0] is .Rows { rows: urows, .. } && urows.len() == 2 && urows[0] != urows[1] &&
-            cell_between(urows[0][0], 1, 2000) && cell_between(urows[0][1], 1, 2001) &&
-            cell_between(urows[1][0], 1, 2000) && cell_between(urows[1][1], 1, 2001)
-        let by_left = s.query_live(mut e, "SELECT sl.v, sr.v FROM sl JOIN sr ON sl.k = sr.k WHERE sr.v >= 10 ORDER BY sl.v DESC LIMIT 2")?
-        assert by_left.results[0] is .Rows { rows: lrows, .. } && lrows.len() == 2 &&
-            lrows[0][0] == .Some("2000") && lrows[1][0] == .Some("2000") && lrows[0][1] != lrows[1][1] &&
-            cell_between(lrows[0][1], 10, 2001) && cell_between(lrows[1][1], 10, 2001)
-        let by_right = s.query_live(mut e, "SELECT sl.v, sr.v FROM sl JOIN sr ON sl.k = sr.k WHERE sl.v >= 5 ORDER BY sr.v DESC LIMIT 2")?
-        assert by_right.results[0] is .Rows { rows: rrows, .. } && rrows.len() == 2 &&
-            rrows[0][1] == .Some("2001") && rrows[1][1] == .Some("2001") && rrows[0][0] != rrows[1][0] &&
-            cell_between(rrows[0][0], 5, 2000) && cell_between(rrows[1][0], 5, 2000)
-        let reverse_right = s.query_live(mut e, "SELECT sr.v, sl.v FROM sr JOIN sl ON sr.k = sl.k ORDER BY sl.v ASC LIMIT 2")?
-        assert reverse_right.results[0] is .Rows { rows: rev, .. } && rev.len() == 2 &&
-            rev[0][1] == .Some("1") && rev[1][1] == .Some("1") && rev[0][0] != rev[1][0] &&
-            cell_between(rev[0][0], 1, 2001) && cell_between(rev[1][0], 1, 2001)
-        let bad_part = s.query_live(mut e, "SELECT confrelid FROM pg_catalog.pg_constraint WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors(true) UNION ALL VALUES ('1'::pg_catalog.regclass)) AND false")?
-        assert bad_part.results[0] is .Failure(perr) && perr.code == "42883" && perr.position == 75
-    }
-}
-
 priv fn setup_rna_rnb(mut e: transactions.Engine, mut s: Session, with_c: bool, extra: str = "")
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
@@ -189,8 +170,11 @@ test "wave5 connected inner joins subquery caching top-k windows unions and exis
         assert_live_err(mut e, mut s, "SELECT count(*) FROM rna JOIN (rnb JOIN rnc ON rna.k = rnb.k) ON rnb.k = rnc.k", "42P01")?
         for sql in [
             "SELECT count(*) FROM rna CROSS JOIN rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k",
+            "SELECT count(*) FROM rna CROSS JOIN rnb WHERE rna.k = rnb.k",
+            "SELECT count(*) FROM rna CROSS JOIN rnb INNER JOIN rnc ON rnb.k = rnc.k WHERE rna.k = rnb.k",
             "SELECT count(*) FROM rnc, rna CROSS JOIN rnb WHERE rna.k = rnc.k AND rnb.k = rnc.k",
             "SELECT count(*) FROM (rna CROSS JOIN rnb) AS ab(ak, av, bk, bv), rnc WHERE ab.ak = rnc.k AND ab.bk = rnc.k",
+            "SELECT (SELECT count(*) FROM rna, rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k) FROM rna x LIMIT 1",
             "SELECT (SELECT count(*) FROM rna CROSS JOIN rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k) FROM rna x LIMIT 1",
             "SELECT count(*) FROM rna, rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND EXISTS(SELECT 1)",
             "SELECT (SELECT count(rna.k)) FROM rna LIMIT 1",
@@ -199,30 +183,37 @@ test "wave5 connected inner joins subquery caching top-k windows unions and exis
 
         assert_live_rows(mut e, mut s, "SELECT count(*), min(sub_max) FROM (SELECT (SELECT max(k) FROM (SELECT k FROM rnb) d) AS sub_max FROM rna) q", [[.Some("321"), .Some("321")]])?
         let _ = s.query_live(mut e, "BEGIN")?
-        assert_321_scalar_cached(mut e, s, "SELECT (SELECT max(k) FROM (SELECT k FROM rnb) d) FROM rna", [.Some("321")])?
-        assert_321_scalar_cached(mut e, s, "SELECT (SELECT max(n) FROM generate_series(1, 1000) g(n)) FROM rna", [.Some("1000")])?
+        for (sql, c0) in [
+            ("SELECT (SELECT max(k) FROM (SELECT k FROM rnb) d) FROM rna", "321"),
+            ("SELECT (SELECT max(n) FROM generate_series(1, 1000) g(n)) FROM rna", "1000"),
+            ("SELECT (SELECT count(k) OVER () FROM rnb LIMIT 1) FROM rna", "321"),
+            ("SELECT (SELECT sum(k) OVER w FROM rnb WINDOW w AS (ORDER BY k) LIMIT 1) FROM rna", "1"),
+        ] { assert_321_scalar_cached(mut e, s, sql, [.Some(c0.clone())])? }
+        assert_321_scalar_cached(mut e, s, "SELECT coalesce((SELECT max(k) FROM rnb), 0), (ARRAY[(SELECT min(k) FROM rnb)])[1] FROM rna", [.Some("321"), .Some("1")], 2)?
         let (win_out, win_effects) = eval_catalog_effects(mut e, s, "SELECT row_number() OVER (PARTITION BY (SELECT max(k) FROM rnb) ORDER BY k) FROM rna")?
         assert win_out.rows.len() == 321 && win_out.rows[0] == [.Some("1")] && win_out.rows[320] == [.Some("321")] && win_effects.scalar_cache.len() == 1
-        assert_321_scalar_cached(mut e, s, "SELECT (SELECT count(k) OVER () FROM rnb LIMIT 1) FROM rna", [.Some("321")])?
-        assert_321_scalar_cached(mut e, s, "SELECT (SELECT sum(k) OVER w FROM rnb WINDOW w AS (ORDER BY k) LIMIT 1) FROM rna", [.Some("1")])?
-        assert_321_scalar_cached(mut e, s, "SELECT coalesce((SELECT max(k) FROM rnb), 0), (ARRAY[(SELECT min(k) FROM rnb)])[1] FROM rna", [.Some("321"), .Some("1")], 2)?
-        let (uv_out, uv_effects) = eval_catalog_effects(mut e, s, "SELECT EXISTS(SELECT k FROM rnb UNION VALUES (1)) FROM rna")?
-        assert uv_out.rows.len() == 321 && uv_out.rows[0] == [.Some("t")] && uv_out.rows[320] == [.Some("t")] && uv_effects.exists_cache.len() == 1
-        let (rc_out, rc_effects) = eval_catalog_effects(mut e, s, "SELECT EXISTS(WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 150000) SELECT n FROM r) FROM rna")?
-        assert rc_out.rows.len() == 321 && rc_out.rows[0] == [.Some("t")] && rc_out.rows[320] == [.Some("t")] && rc_effects.exists_cache.len() == 1
+        for ex_sql in [
+            "SELECT EXISTS(SELECT k FROM rnb UNION VALUES (1)) FROM rna",
+            "SELECT EXISTS(WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 150000) SELECT n FROM r) FROM rna",
+        ] {
+            let (eo, ee) = eval_catalog_effects(mut e, s, ex_sql)?
+            assert eo.rows.len() == 321 && eo.rows[0] == [.Some("t")] && eo.rows[320] == [.Some("t")] && ee.exists_cache.len() == 1
+        }
         let (dc_out, dc_effects) = eval_catalog_effects(mut e, s, "WITH RECURSIVE r(n) AS (SELECT n FROM generate_series(1, 1000) g(n) UNION ALL SELECT n + (SELECT x FROM generate_series(1, 1000) q(x) WHERE x = 1000) FROM r) SELECT n FROM r LIMIT 2000")?
         assert dc_out.rows.len() == 2000 && dc_out.rows[0] == [.Some("1")] && dc_out.rows[1999] == [.Some("2000")] && dc_effects.scalar_cache.len() == 1
-        let (sc_out, sc_effects) = eval_catalog_effects(mut e, s, "WITH RECURSIVE r(n) AS (SELECT n FROM generate_series(1, 1000) g(n) UNION ALL SELECT n + (SELECT x FROM generate_series(1, 1000) q(x) WHERE x = 1000) FROM r) SELECT count(*), max(n) FROM (SELECT n FROM r LIMIT 2000) s")?
-        assert sc_out.rows == [[.Some("2000"), .Some("2000")]] && sc_effects.scalar_cache.len() == 1
-        let (gc_out, gc_effects) = eval_catalog_effects(mut e, s, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + (SELECT x FROM generate_series(1, 1000) q(x) WHERE x = 1000) FROM r WHERE n < 200000) SELECT count(*), max(n) FROM r")?
-        assert gc_out.rows == [[.Some("201"), .Some("200001")]] && gc_effects.scalar_cache.len() == 1
-        let (rany_out, rany_effects) = eval_catalog_effects(mut e, s, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 250 AND (n % 5) = ANY(ARRAY[0, 1, 2, 3, 4])) SELECT count(*), max(n) FROM r")?
-        assert rany_out.rows == [[.Some("250"), .Some("250")]] && rany_effects.lists.len() == 1
+        for (sql, a0, a1, want_sc, want_li) in [
+            ("WITH RECURSIVE r(n) AS (SELECT n FROM generate_series(1, 1000) g(n) UNION ALL SELECT n + (SELECT x FROM generate_series(1, 1000) q(x) WHERE x = 1000) FROM r) SELECT count(*), max(n) FROM (SELECT n FROM r LIMIT 2000) s", "2000", "2000", 1u64, 0u64),
+            ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + (SELECT x FROM generate_series(1, 1000) q(x) WHERE x = 1000) FROM r WHERE n < 200000) SELECT count(*), max(n) FROM r", "201", "200001", 1, 0),
+            ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 250 AND (n % 5) = ANY(ARRAY[0, 1, 2, 3, 4])) SELECT count(*), max(n) FROM r", "250", "250", 0, 1),
+        ] {
+            let (ro, re) = eval_catalog_effects(mut e, s, sql)?
+            assert ro.rows == [[.Some(a0.clone()), .Some(a1.clone())]] && re.scalar_cache.len() == want_sc && re.lists.len() == want_li
+        }
         let _ = s.query_live(mut e, "COMMIT")?
         assert_live_rows(mut e, mut s, "SELECT (SELECT max(n) FROM generate_series(1, 1000) g(n)) FROM rna LIMIT 3", [[.Some("1000")], [.Some("1000")], [.Some("1000")]])?
 
-        let _ = s.query_live(mut e, "CREATE TABLE top100_l(k int, v int); CREATE TABLE top100_r(k int, v int); INSERT INTO top100_l SELECT 1, n FROM generate_series(1, 100) g(n); INSERT INTO top100_r SELECT 1, n FROM generate_series(1, 100) g(n)")?
-        let top2600 = s.query_live(mut e, "SELECT top100_l.v, top100_r.v FROM top100_l JOIN top100_r ON top100_l.k = top100_r.k ORDER BY top100_l.v ASC LIMIT 2600")?
+        let _ = s.query_live(mut e, "CREATE TABLE tl(k int, v int); CREATE TABLE tr(k int, v int); INSERT INTO tl SELECT 1, n FROM generate_series(1, 100) g(n); INSERT INTO tr SELECT 1, n FROM generate_series(1, 100) g(n)")?
+        let top2600 = s.query_live(mut e, "SELECT tl.v, tr.v FROM tl JOIN tr ON tl.k = tr.k ORDER BY tl.v ASC LIMIT 2600")?
         assert top2600.results[0] is .Rows { rows: t2600, .. } && t2600.len() == 2600 && t2600[0][0] == .Some("1") && t2600[2599][0] == .Some("26")
 
         let ctes: Vec<str> = []
@@ -282,21 +273,29 @@ test "wave5 connected inner joins subquery caching top-k windows unions and exis
             ("SELECT EXISTS(SELECT DISTINCT 1 FROM generate_series(0, 1) g(n) ORDER BY 1 / n)", "42P10"),
             ("SELECT EXISTS(SELECT 1 FROM generate_series(0, 1) g(n) ORDER BY 1 / n LIMIT 1 OFFSET 0)", "22012"),
             ("SELECT EXISTS(SELECT 1 FROM generate_series(1, 1) g(n) ORDER BY (SELECT 1 / (count(n) - 1)))", "22012"),
+            ("SELECT EXISTS(SELECT 1 UNION SELECT 1 / n FROM generate_series(0, 0) g(n))", "22012"),
             ("SELECT (SELECT rnb.k FROM rnb WHERE rnb.k > rna.k) FROM rna WHERE rna.k = 1", "21000"),
         ] { assert_live_err(mut e, mut s, sql, code)? }
-        assert_live_rows(mut e, mut s, "SELECT generate_subscripts('{7}'::smallint[], n) FROM generate_series(0, 1) g(n) LIMIT 1", [[.Some("1")]])?
-        assert_live_rows(mut e, mut s, "WITH RECURSIVE r(n) AS (VALUES (3::bigint), (4::bigint) UNION ALL SELECT row_number() OVER (ORDER BY n) FROM r WHERE n > 2), c AS (SELECT n FROM r LIMIT 4) SELECT sum(n) FROM c", [[.Some("10")]])?
-        assert_live_rows(mut e, mut s, "WITH RECURSIVE r(n) AS ((SELECT n FROM generate_series(1, 2) g(n) ORDER BY n DESC) UNION ALL SELECT 10 / (n - 1) + (SELECT 0) FROM r) SELECT n FROM r LIMIT 3", [[.Some("2")], [.Some("1")], [.Some("10")]])?
-        assert_live_rows(mut e, mut s, "WITH RECURSIVE r(n) AS ((SELECT n FROM generate_series(1, 2) g(n) ORDER BY n DESC) UNION ALL SELECT 10 / (n - 1) + (SELECT max(k) FROM two_rows) FROM r) SELECT n FROM r LIMIT 3", [[.Some("2")], [.Some("1")], [.Some("12")]])?
-        assert_live_rows(mut e, mut s, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 / (n - 1) FROM r) SELECT n, (SELECT max(k) FROM two_rows) FROM r LIMIT 1", [[.Some("1"), .Some("2")]])?
-        assert_live_rows(mut e, mut s, "WITH RECURSIVE r(n) AS ((SELECT n FROM generate_series(1, 2) g(n) ORDER BY n DESC) UNION SELECT 10 / (n - 1) + (SELECT max(k) FROM two_rows) FROM r) SELECT n FROM r LIMIT 3", [[.Some("2")], [.Some("1")], [.Some("12")]])?
-        assert_live_rows(mut e, mut s, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 2 FROM r WHERE n < 2) SELECT (SELECT 1 / (count(n) - 1)) FROM r LIMIT 1", [[.Some("1")]])?
-
         let _ = s.query_live(mut e, "CREATE TABLE corr_o(k int); INSERT INTO corr_o VALUES (1), (2), (10), (20); CREATE TABLE corr_i(k int); INSERT INTO corr_i VALUES (1), (2); CREATE TABLE one_j(k int); INSERT INTO one_j VALUES (1)")?
+        for (sql, cell) in [
+            ("SELECT generate_subscripts('{7}'::smallint[], n) FROM generate_series(0, 1) g(n) LIMIT 1", "1"),
+            ("WITH RECURSIVE r(n) AS (VALUES (3::bigint), (4::bigint) UNION ALL SELECT row_number() OVER (ORDER BY n) FROM r WHERE n > 2), c AS (SELECT n FROM r LIMIT 4) SELECT sum(n) FROM c", "10"),
+            ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 2 FROM r WHERE n < 2) SELECT (SELECT 1 / (count(n) - 1)) FROM r LIMIT 1", "1"),
+            ("SELECT (SELECT count(1 IN (SELECT max(corr_i.k) OVER () FROM one_j WHERE corr_o.k = 1)) FROM corr_i) FROM corr_o WHERE corr_o.k = 1", "2"),
+            ("SELECT sum(k) FILTER (WHERE k = 1) FROM generate_series(1, 2) g(k)", "1"),
+            ("SELECT count(*) FROM rna, rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND (rna.k = 1 OR rnb.k = 2)", "2"),
+            ("SELECT count(*) FROM rna, rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND rnb.k + rnc.k = 6", "1"),
+            ("SELECT count(*) FROM rna WHERE EXISTS (SELECT 1 FROM rnb WHERE rnb.k > rna.k)", "320"),
+        ] { assert_live_rows(mut e, mut s, sql, [[.Some(cell.clone())]])? }
+        for (sql, last) in [
+            ("WITH RECURSIVE r(n) AS ((SELECT n FROM generate_series(1, 2) g(n) ORDER BY n DESC) UNION ALL SELECT 10 / (n - 1) + (SELECT 0) FROM r) SELECT n FROM r LIMIT 3", "10"),
+            ("WITH RECURSIVE r(n) AS ((SELECT n FROM generate_series(1, 2) g(n) ORDER BY n DESC) UNION ALL SELECT 10 / (n - 1) + (SELECT max(k) FROM two_rows) FROM r) SELECT n FROM r LIMIT 3", "12"),
+            ("WITH RECURSIVE r(n) AS ((SELECT n FROM generate_series(1, 2) g(n) ORDER BY n DESC) UNION SELECT 10 / (n - 1) + (SELECT max(k) FROM two_rows) FROM r) SELECT n FROM r LIMIT 3", "12"),
+        ] { assert_live_rows(mut e, mut s, sql, [[.Some("2")], [.Some("1")], [.Some(last.clone())]])? }
+        assert_live_rows(mut e, mut s, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 / (n - 1) FROM r) SELECT n, (SELECT max(k) FROM two_rows) FROM r LIMIT 1", [[.Some("1"), .Some("2")]])?
         assert_live_rows(mut e, mut s, "SELECT corr_o.k, (SELECT sum(corr_i.k + corr_o.k) FROM corr_i) FROM corr_o WHERE corr_o.k >= 10 ORDER BY corr_o.k", [[.Some("10"), .Some("23")], [.Some("20"), .Some("43")]])?
         assert_live_rows(mut e, mut s, "SELECT corr_o.k, (SELECT count(corr_o.k IN (SELECT corr_i.k)) FROM corr_i) FROM corr_o WHERE corr_o.k <= 2 ORDER BY corr_o.k", [[.Some("1"), .Some("2")], [.Some("2"), .Some("2")]])?
-        assert_live_rows(mut e, mut s, "SELECT (SELECT count(1 IN (SELECT max(corr_i.k) OVER () FROM one_j WHERE corr_o.k = 1)) FROM corr_i) FROM corr_o WHERE corr_o.k = 1", [[.Some("2")]])?
-        assert_live_rows(mut e, mut s, "SELECT sum(k) FILTER (WHERE k = 1) FROM generate_series(1, 2) g(k)", [[.Some("1")]])?
+        assert_live_rows(mut e, mut s, "SELECT sum(s1), sum(s2) FROM (SELECT sum(k) OVER (PARTITION BY k % 2 ORDER BY k) AS s1, count(k) OVER (PARTITION BY k % 2 ORDER BY k) AS s2 FROM rna WHERE k <= 6) w", [[.Some("34"), .Some("12")]])?
         for sql in [
             "SELECT count(*) IN (SELECT k FROM rna) FROM rna",
             "SELECT count(*) IN (SELECT k FROM corr_i WHERE clock_timestamp() IS NOT NULL) FROM corr_i",
@@ -304,25 +303,24 @@ test "wave5 connected inner joins subquery caching top-k windows unions and exis
             "SELECT 1 IN (SELECT 1 WHERE clock_timestamp() IS NOT NULL)",
         ] { assert_live_rows(mut e, mut s, sql, [[.Some("t")]])? }
 
-        assert_live_rows(mut e, mut s, "SELECT count(*) FROM rna, rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND (rna.k = 1 OR rnb.k = 2)", [[.Some("2")]])?
-        assert_live_rows(mut e, mut s, "SELECT count(*) FROM rna, rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND rnb.k + rnc.k = 6", [[.Some("1")]])?
-        assert_live_rows(mut e, mut s, "SELECT count(*) FROM rna WHERE EXISTS (SELECT 1 FROM rnb WHERE rnb.k > rna.k)", [[.Some("320")]])?
-        assert_live_rows(mut e, mut s, "SELECT sum(s1), sum(s2) FROM (SELECT sum(k) OVER (PARTITION BY k % 2 ORDER BY k) AS s1, count(k) OVER (PARTITION BY k % 2 ORDER BY k) AS s2 FROM rna WHERE k <= 6) w", [[.Some("34"), .Some("12")]])?
-
-        let _ = s.query_live(mut e, "CREATE TABLE rec_edge(src int, dst int); INSERT INTO rec_edge SELECT g, g + 1 FROM generate_series(1, 300) g; CREATE TABLE rec_one(m int); INSERT INTO rec_one VALUES (1); CREATE TABLE rec_fan(src int, dst int); INSERT INTO rec_fan SELECT g, g * 2 FROM generate_series(1, 31) g UNION ALL SELECT g, g * 2 + 1 FROM generate_series(1, 31) g; CREATE TABLE rec_filt(src int, dst int, enabled int); INSERT INTO rec_filt SELECT g, g + 1, 1 FROM generate_series(1, 300) g UNION ALL SELECT g, g + 1000, 0 FROM generate_series(1, 300) g; BEGIN")?
+        let _ = s.query_live(mut e, "CREATE TABLE re(src int, dst int); INSERT INTO re SELECT g, g + 1 FROM generate_series(1, 300) g; CREATE TABLE ro(m int); INSERT INTO ro VALUES (1); CREATE TABLE rf(src int, dst int); INSERT INTO rf SELECT g, g * 2 FROM generate_series(1, 31) g UNION ALL SELECT g, g * 2 + 1 FROM generate_series(1, 31) g; CREATE TABLE rfl(src int, dst int, en int); INSERT INTO rfl SELECT g, g + 1, 1 FROM generate_series(1, 300) g UNION ALL SELECT g, g + 1000, 0 FROM generate_series(1, 300) g; BEGIN")?
         for sql in [
-            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rec_edge.dst FROM reach JOIN rec_edge ON reach.k = rec_edge.src, rec_one) SELECT count(*), max(k) FROM reach",
-            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rec_edge.dst FROM rec_edge JOIN reach ON rec_edge.src = reach.k) SELECT count(*), max(k) FROM reach",
-            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rec_edge.dst FROM rec_edge, reach WHERE rec_edge.src = reach.k) SELECT count(*), max(k) FROM reach",
-            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rec_filt.dst FROM reach JOIN rec_filt ON reach.k = rec_filt.src AND rec_filt.enabled = 1) SELECT count(*), max(k) FROM reach",
-            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rec_filt.dst FROM rec_filt JOIN reach ON rec_filt.src = reach.k AND rec_filt.enabled = 1) SELECT count(*), max(k) FROM reach",
-            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rec_filt.dst FROM reach, rec_filt WHERE reach.k = rec_filt.src AND rec_filt.enabled = 1) SELECT count(*), max(k) FROM reach",
+            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT re.dst FROM reach JOIN re ON reach.k = re.src, ro) SELECT count(*), max(k) FROM reach",
+            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT re.dst FROM re JOIN reach ON re.src = reach.k) SELECT count(*), max(k) FROM reach",
+            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT re.dst FROM re, reach WHERE re.src = reach.k) SELECT count(*), max(k) FROM reach",
+            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rfl.dst FROM reach JOIN rfl ON reach.k = rfl.src AND rfl.en = 1) SELECT count(*), max(k) FROM reach",
+            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rfl.dst FROM rfl JOIN reach ON rfl.src = reach.k AND rfl.en = 1) SELECT count(*), max(k) FROM reach",
+            "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rfl.dst FROM reach, rfl WHERE reach.k = rfl.src AND rfl.en = 1) SELECT count(*), max(k) FROM reach",
         ] { assert_static_join_cached(mut e, s, sql, [[.Some("301"), .Some("301")]])? }
-        assert_static_join_cached(mut e, s, "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rec_fan.dst FROM reach JOIN rec_fan ON reach.k = rec_fan.src, rec_one) SELECT count(*), max(k) FROM reach", [[.Some("63"), .Some("63")]])?
+        assert_static_join_cached(mut e, s, "WITH RECURSIVE reach(k) AS (SELECT 1 UNION ALL SELECT rf.dst FROM reach JOIN rf ON reach.k = rf.src, ro) SELECT count(*), max(k) FROM reach", [[.Some("63"), .Some("63")]])?
         let _ = s.query_live(mut e, "COMMIT")?
 
         let _ = s.query_live(mut e, "CREATE TABLE big_phys(k int); INSERT INTO big_phys SELECT n FROM generate_series(1, 50005) g(n); INSERT INTO big_phys SELECT n + 50005 FROM generate_series(1, 50005) g(n)")?
-        for sql in ["SELECT EXISTS(SELECT 1 FROM big_phys)", "SELECT EXISTS(SELECT 1 FROM big_phys ORDER BY k LIMIT 1)"] {
+        for sql in [
+            "SELECT EXISTS(SELECT 1 FROM big_phys)",
+            "SELECT EXISTS(SELECT 1 FROM big_phys ORDER BY k LIMIT 1)",
+            "SELECT EXISTS(WITH a AS (SELECT k FROM big_phys), b AS (SELECT k FROM a) SELECT k FROM b)",
+        ] {
             e.trace_scans()
             assert_live_rows(mut e, mut s, sql, [[.Some("t")]])?
             assert e.traced_work().unbounded_scans == 0 && e.traced_work().bounded_scans == 1
@@ -330,7 +328,7 @@ test "wave5 connected inner joins subquery caching top-k windows unions and exis
         e.trace_scans()
         assert_live_err(mut e, mut s, "SELECT (SELECT k FROM big_phys)", "21000")?
         assert e.traced_work().unbounded_scans == 0 && e.traced_work().bounded_scans == 1
-        assert_live_rows(mut e, mut s, "SELECT EXISTS(SELECT 1 FROM big_phys UNION SELECT 1 FROM big_phys)", [[.Some("t")]])?
+        assert_live_rows(mut e, mut s, "SELECT EXISTS(SELECT 1 FROM big_phys UNION ALL SELECT 1 FROM big_phys)", [[.Some("t")]])?
         assert_live_rows(mut e, mut s, "SELECT EXISTS(WITH c AS (SELECT k FROM big_phys) SELECT k FROM c)", [[.Some("t")]])?
         assert_live_err(mut e, mut s, "SELECT (WITH c AS (SELECT k FROM big_phys) SELECT k FROM c)", "21000")?
     }

@@ -691,11 +691,19 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             plan_sublinks(data, columns, mut filters)
             for expr in mut values { plan_sublinks(data, columns, mut expr) }
         }
+        let has_outer_scope = !rest.is_empty() && !rest[rest.len - 1].columns.is_empty() &&
+            (for col in rest[rest.len - 1].columns { if col.level == 0 { break false } } else { true })
+        let rel_rest_len = if has_outer_scope { rest.len - 1 } else { rest.len }
+        let inner_cols = if has_outer_scope { columns.len() - rest[rest.len - 1].columns.len() } else { columns.len() }
         let planned = false
-        if rest.len >= 2 && plain_ranges(query, rest.len + 1) {
+        if rel_rest_len >= 2 && plain_ranges(query, rel_rest_len + 1) {
             let ready_filters = Scalar { field: filters.field.clone(), op: .And }
-            collect_ready_conjuncts(filters.clone(), columns.len(), mut ready_filters)
-            planned = connected_join(mut effects, data, mut input, rest, columns, ready_filters)?
+            collect_ready_conjuncts(filters.clone(), inner_cols, mut ready_filters)
+            planned = connected_join(mut effects, data, mut input, rest[..rel_rest_len], columns[..inner_cols], ready_filters)?
+            if planned && has_outer_scope {
+                catalog_prune(data, mut input, mut filters)?
+                input = catalog_join_with(mut effects, data, input, rest[rel_rest_len], .None, false, .Some(filters.clone()))?
+            }
         }
         if !planned {
             for source in rest {
@@ -1400,6 +1408,15 @@ priv fn unfiltered_select_limit(data: CatalogData, sel: std.json.Value, demand: 
     }
 }
 
+priv fn sole_unqualified_from_rel(sel: std.json.Value) -> Option<str> {
+    let .Ok(from) = try sel.get("fromClause") else { return .None }
+    if from.len() != 1 { return .None }
+    let .Some(item) = from.at_view(0) else { return .None }
+    let .Some(fv) = item.get_view("RangeVar") else { return .None }
+    if !(attribute(fv, "schemaname") ?? "").is_empty() { return .None }
+    (try attribute(fv, "relname")).ok()
+}
+
 priv fn collect_select_limits(data: CatalogData, sel: std.json.Value, demand: Option<u64>,
     for_exists: bool, has_outer: bool, mut ctes: Set<str>, skip_with: bool, mut plans: Map<i32, Option<u64>>) fails { NotFound } {
     if !skip_with && (try sel.get("withClause")) is .Ok(clause) {
@@ -1416,23 +1433,73 @@ priv fn collect_select_limits(data: CatalogData, sel: std.json.Value, demand: Op
                     collect_select_limits(data, list.at(i)?.get("CommonTableExpr")?.get("ctequery")?.get("SelectStmt")?, .None, false, false, mut ctes, false, mut plans)?
                 }
             } else {
-                let body_cap = unfiltered_select_limit(data, sel, demand, for_exists, has_outer)
-                let sole_cte: str = if body_cap.is_some() && sel.get("fromClause")?.at(0)?.get_view("RangeVar") is .Some(fv) &&
-                    (attribute(fv, "schemaname") ?? "").is_empty() { attribute(fv, "relname")? } else { "" }
-                let targets = sel.get("targetList") ?? std.json.Value.Null
-                let sorts = sel.get("sortClause") ?? std.json.Value.Null
-                for i in 0..list.len() {
+                let n_ctes = list.len()
+                let cte_names: Vec<str> = Vec.with_capacity(n_ctes)
+                let slot_by_name: Map<str, u64> = Map.new()
+                let all_select = true
+                for i in 0..n_ctes {
                     let cte = list.at(i)?.get("CommonTableExpr")?
                     let cname = attribute(cte, "ctename")?
-                    let cq = cte.get("ctequery")?.get("SelectStmt")?
-                    let pass_cap: Option<u64> = if !cname.is_empty() && sole_cte == cname &&
-                        (attribute(cte, "ctematerialized") ?? "") != "CTEMaterializeAlways" &&
-                        !json_mentions_set_config(cq, true) &&
-                        !(references_cte(targets, cname, false) ?? true) && !(references_cte(sorts, cname, false) ?? true) &&
-                        (for j in (i + 1)..list.len() {
-                            if references_cte(list.at(j)?.get("CommonTableExpr")?.get("ctequery")?, cname, false) ?? true { break false }
-                        } else { true }) { body_cap } else { .None }
-                    collect_select_limits(data, cq, pass_cap, false, false, mut ctes, false, mut plans)?
+                    if (try cte.get("ctequery")?.get("SelectStmt")) is .Err(_) || slot_by_name.contains(cname) {
+                        all_select = false
+                    }
+                    slot_by_name.insert(cname.clone(), i)
+                    cte_names.push(cname)
+                }
+                let cte_caps: Vec<Option<u64>> = Vec.filled(n_ctes, Option<u64>.None)
+                if all_select && n_ctes > 0 {
+                    let needed = Vec.filled(n_ctes, false)
+                    let total_refs = Vec.filled(n_ctes, 0u64)
+                    let consumer_slot = Vec.filled(n_ctes, std.u64.MAX)
+                    let body_refs = collect_cte_ref_counts(sel, true)?
+                    for rname in body_refs.keys_view() {
+                        if slot_by_name.get_cloned(rname) is .Some(j) {
+                            needed[j] = true
+                            total_refs[j] += body_refs.get_cloned(rname) ?? 0
+                            consumer_slot[j] = std.u64.MAX
+                        }
+                    }
+                    let body_cap = unfiltered_select_limit(data, sel, demand, for_exists, has_outer)
+                    let body_sole = sole_unqualified_from_rel(sel)
+                    let k = n_ctes
+                    while k > 0 {
+                        k -= 1
+                        let cte = list.at(k)?.get("CommonTableExpr")?
+                        let cq = cte.get("ctequery")?.get("SelectStmt")?
+                        if !needed[k] {
+                            cte_caps[k] = .Some(0)
+                            continue
+                        }
+                        let cname = cte_names[k]
+                        if total_refs[k] == 1 && !cname.is_empty() &&
+                            (attribute(cte, "ctematerialized") ?? "") != "CTEMaterializeAlways" &&
+                            !json_mentions_set_config(cq, true) {
+                            if consumer_slot[k] == std.u64.MAX {
+                                if body_sole is .Some(bs) && bs == cname { cte_caps[k] = body_cap }
+                            } else {
+                                let c_idx = consumer_slot[k]
+                                let c_cq = list.at(c_idx)?.get("CommonTableExpr")?.get("ctequery")?.get("SelectStmt")?
+                                if sole_unqualified_from_rel(c_cq) is .Some(cs) && cs == cname {
+                                    cte_caps[k] = unfiltered_select_limit(data, c_cq, cte_caps[c_idx], false, false)
+                                }
+                            }
+                        }
+                        let cq_refs = collect_cte_ref_counts(cte.get("ctequery")?, false)?
+                        for rname in cq_refs.keys_view() {
+                            if slot_by_name.get_cloned(rname) is .Some(j) && j < k {
+                                needed[j] = true
+                                total_refs[j] += cq_refs.get_cloned(rname) ?? 0
+                                consumer_slot[j] = k
+                            }
+                        }
+                    }
+                }
+                for i in 0..n_ctes {
+                    let cte = list.at(i)?.get("CommonTableExpr")?
+                    let cname = cte_names[i].clone()
+                    if (try cte.get("ctequery")?.get("SelectStmt")) is .Ok(cq) {
+                        collect_select_limits(data, cq, cte_caps[i], false, false, mut ctes, false, mut plans)?
+                    }
                     if ctes.insert(cname.clone()) { added.push(move cname) }
                 }
             }
@@ -1445,9 +1512,8 @@ priv fn collect_select_limits(data: CatalogData, sel: std.json.Value, demand: Op
     if op == "SETOP_UNION" || op == "SETOP_INTERSECT" || op == "SETOP_EXCEPT" {
         let unsorted = sel.get_view("sortClause").is_none()
         let all_union = op == "SETOP_UNION" && (try sel.get("all")) is .Ok(f) && f.as_bool() == .Some(true) && unsorted
-        let exists_union = op == "SETOP_UNION" && unsorted && demand == .Some(1)
-        let arm_cap: Option<u64> = if demand == .Some(0) { .Some(0) } else if all_union || exists_union { demand } else { .None }
-        let arm_ex = for_exists && (all_union || exists_union)
+        let arm_cap: Option<u64> = if demand == .Some(0) { .Some(0) } else if all_union { demand } else { .None }
+        let arm_ex = for_exists && all_union
         if sel.get_view("larg") is .Some(la) { collect_select_limits(data, la, arm_cap, arm_ex, has_outer, mut ctes, false, mut plans)? }
         if sel.get_view("rarg") is .Some(ra) { collect_select_limits(data, ra, arm_cap, arm_ex, has_outer, mut ctes, false, mut plans)? }
         if sel.get_view("sortClause") is .Some(sc) { collect_sublink_limits(data, sc, has_outer, mut ctes, mut plans)? }

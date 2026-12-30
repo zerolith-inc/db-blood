@@ -24,6 +24,25 @@ priv fn scan_terms(data: CatalogData, columns: [CatalogColumn], node: std.json.V
     }
 }
 
+priv fn scan_join_terms(data: CatalogData, columns: [CatalogColumn], node: std.json.Value, mut tests: Scalar) {
+    if (try node.get("BoolExpr")) is .Ok(group) {
+        if (attribute(group, "boolop") ?? "") != "AND_EXPR" { return }
+        let .Ok(args) = try group.get("args") else { return }
+        for i in 0..args.len() {
+            if (try args.at(i)) is .Ok(arg) { scan_join_terms(data, columns, arg, mut tests) }
+        }
+        return
+    }
+    let .Ok(op) = try node.get("A_Expr") else { return }
+    let .Ok(lnames) = try { op.get("lexpr")?.get("ColumnRef")?.get("fields")? } else { return }
+    let .Ok(rnames) = try { op.get("rexpr")?.get("ColumnRef")?.get("fields")? } else { return }
+    if lnames.len() < 2 || rnames.len() < 2 { return }
+    let bound: Option<Scalar> = try catalog_expr(data, columns, node)
+    if bound is .Some(term) && term.field.oid == 16 && catalog_ready(term, columns.len()) {
+        tests.args.push(move term)
+    }
+}
+
 // Only a top-level conjunct can be used to skip pairs. The bound slot
 // numbers identify the two inputs even in a self join or a nested join.
 priv fn join_equalities(expr: Scalar, split: u64, width: u64, mut pairs: Vec<(u64, u64)>) {
@@ -544,7 +563,16 @@ priv fn join_range(mut effects: ScalarEffects, data: CatalogData, join: std.json
         if keep_left { std.json.Value.Null } else { restriction.clone() }, child_demand)?
     if (try join.get("usingClause")) is .Ok(names) { return using_join(data, left, right, names, keep_left, keep_right)? }
     let on: Option<std.json.Value> = try join.get("quals")
-    return catalog_join_with(mut effects, data, left, right, on, keep_left, .None, keep_right)?
+    let extra_where: Option<Scalar> = if !keep_left && !keep_right && !(restriction is .Null) &&
+        !json_mentions_set_config(restriction, true) {
+        let joined_cols: Vec<CatalogColumn> = Vec.with_capacity(left.columns.len() + right.columns.len())
+        for col in left.columns { let jc = col.clone(); jc.joined = true; joined_cols.push(move jc) }
+        for col in right.columns { let jc = col.clone(); jc.joined = true; joined_cols.push(move jc) }
+        let local_tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
+        scan_join_terms(data, joined_cols, restriction, mut local_tests)
+        if local_tests.args.is_empty() { .None } else { .Some(move local_tests) }
+    } else { .None }
+    return catalog_join_with(mut effects, data, left, right, on, keep_left, extra_where, keep_right)?
 }
 
 // Bind predicates in source order. Only the temporary join keys use
@@ -803,13 +831,20 @@ priv fn inner_component(mut effects: ScalarEffects, data: CatalogData, join: std
         else { rest.push(move item) }
     }
     let input = move first ?? fail NotFound {}
+    let has_where_ready = false
     if !(restriction is .Null) {
+        let before = tests.args.len()
         let scope = columns.clone()
         for col in outer { scope.push(col.clone()) }
-        let bound_where = catalog_truth(catalog_expr(data, scope, restriction)?)?
-        collect_ready_conjuncts(move bound_where, columns.len(), mut tests)
+        let bound_opt: Option<Scalar> = try { catalog_truth(catalog_expr(data, scope, restriction)?)? }
+        if move bound_opt is .Some(bound_where) {
+            collect_ready_conjuncts(move bound_where, columns.len(), mut tests)
+        } else {
+            scan_join_terms(data, columns, restriction, mut tests)
+        }
+        has_where_ready = tests.args.len() > before
     }
-    if !connected_join(mut effects, data, mut input, rest, columns, tests, right_nested, leaf_locs)? { fail NotFound {} }
+    if !connected_join(mut effects, data, mut input, rest, columns, tests, right_nested || has_where_ready, leaf_locs)? { fail NotFound {} }
     catalog_prune(data, mut input, mut tests)?
     input
 }

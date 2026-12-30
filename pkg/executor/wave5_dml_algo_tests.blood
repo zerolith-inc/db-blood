@@ -21,10 +21,28 @@ priv fn count_group_scans(mut e: transactions.Engine, heap: keys.Group, group: k
     hits
 }
 
+priv fn exec_live(mut s: Session, mut e: transactions.Engine, sql: str)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let _ = s.query_live(mut e, sql)?
+}
+
 priv fn assert_cmd_live(mut s: Session, mut e: transactions.Engine, sql: str, tag: str)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     assert s.query_live(mut e, sql)?.results == [.Command(tag.clone())]
+}
+
+priv fn assert_rows_live(mut s: Session, mut e: transactions.Engine, sql: str, exp: Vec<Vec<Option<str>>>)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    assert s.query_live(mut e, sql)?.results[0] is .Rows { rows, .. } && rows == exp
+}
+
+priv fn assert_err_code(mut s: Session, mut e: transactions.Engine, sql: str, code: str)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    assert failures(s.query_live(mut e, sql)?) == [code.clone()]
 }
 
 priv fn assert_fetch_heap(mut s: Session, mut e: transactions.Engine, sql: str, tag: str, col: str, oid: u64, rows: Vec<Vec<Option<str>>>)
@@ -40,33 +58,26 @@ test "wave5 joined writes and one-row locking Execute visit a source snapshot on
         defer transactions.Engine.close(move e)
         let _ = s.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, v int); CREATE TABLE u(id int, v int); INSERT INTO t SELECT g, 0 FROM generate_series(1, 600) g; INSERT INTO u SELECT g, g * 2 FROM generate_series(1, 600) g")?
         assert_cmd_live(mut s, mut e, "UPDATE t SET v=u.id FROM u WHERE t.id=u.id", "UPDATE 600")?
-        for lock in ["UPDATE", "SHARE SKIP LOCKED"] {
-            let _ = s.query_live(mut e, "BEGIN")?
-            let _ = s.parse_live(mut e, "SELECT v FROM t ORDER BY id FOR $lock")?
+        for (sql, check_scans, check_right) in [
+            ("SELECT v FROM t ORDER BY id FOR UPDATE", true, false),
+            ("SELECT v FROM t ORDER BY id FOR SHARE SKIP LOCKED", true, false),
+            ("SELECT t.v FROM t JOIN u ON t.id = u.id ORDER BY t.id FOR UPDATE", false, true),
+        ] {
+            exec_live(mut s, mut e, "BEGIN")?
+            let _ = s.parse_live(mut e, sql)?
             let _ = s.resolve_live(mut e, .Some(0))?
-            e.trace_scans()
+            if check_scans { e.trace_scans() }
             for i in 1..601 {
                 let page = s.execute_live(mut e, 1)?
                 assert page.suspended && page.results[0] is .Rows { rows, .. } && rows == [[.Some("$i")]]
                 if i < 600 {
-                    assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) && pend.fetch.candidates.len() == 600 && pend.fetch.locked_emitted == i
+                    assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) && pend.fetch.candidates.len() == 600 &&
+                        (!check_right || pend.fetch.join_right_ids.len() == 600) && pend.fetch.locked_emitted == i
                 } else { assert s.portals.get_view("") is .Some(p) && p.execution is .Finished }
             }
-            assert !s.execute_live(mut e, 1)?.suspended && e.take_scans().len() == 1 && s.sync_live(mut e)? == .InTrans
-            let _ = s.query_live(mut e, "COMMIT")?
+            assert !s.execute_live(mut e, 1)?.suspended && (!check_scans || e.take_scans().len() == 1) && s.sync_live(mut e)? == .InTrans
+            exec_live(mut s, mut e, "COMMIT")?
         }
-        let _ = s.query_live(mut e, "BEGIN")?
-        let _ = s.parse_live(mut e, "SELECT t.v FROM t JOIN u ON t.id = u.id ORDER BY t.id FOR UPDATE")?
-        let _ = s.resolve_live(mut e, .Some(0))?
-        for i in 1..601 {
-            let page = s.execute_live(mut e, 1)?
-            assert page.suspended && page.results[0] is .Rows { rows, .. } && rows == [[.Some("$i")]]
-            if i < 600 {
-                assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) && pend.fetch.candidates.len() == 600 && pend.fetch.join_right_ids.len() == 600 && pend.fetch.locked_emitted == i
-            } else { assert s.portals.get_view("") is .Some(p) && p.execution is .Finished }
-        }
-        assert !s.execute_live(mut e, 1)?.suspended && s.sync_live(mut e)? == .InTrans
-        let _ = s.query_live(mut e, "COMMIT")?
         assert_cmd_live(mut s, mut e, "DELETE FROM t USING u WHERE t.id=u.id", "DELETE 600")?
     }
 }
@@ -118,22 +129,22 @@ test "wave5 indexed writes deferred unique merge casts composite fks cursors and
         let _ = s.query_live(mut e, "ROLLBACK")?
 
         for key in ["PRIMARY KEY", "UNIQUE"] {
-            let _ = s.query_live(mut e, "CREATE TABLE t_m(a int,b int,v int,$key(a,b)); INSERT INTO t_m VALUES(1,2,0),(1,3,0)")?
+            exec_live(mut s, mut e, "CREATE TABLE t_m(a int,b int,v int,$key(a,b)); INSERT INTO t_m VALUES(1,2,0),(1,3,0)")?
             let m_heap = catalog.heap_group("t_m")?
             e.trace_scans()
             assert_cmd_live(mut s, mut e, "MERGE INTO t_m USING (VALUES (2,1),(4,1)) s(b,a) ON t_m.b=s.b AND t_m.a=s.a WHEN MATCHED THEN UPDATE SET v=1 WHEN NOT MATCHED THEN INSERT VALUES(s.a,s.b,2)", "MERGE 2")?
             assert_no_heap_scans(mut e, m_heap)
-            assert failures(s.query_live(mut e, "MERGE INTO t_m USING (VALUES (2,1,10),(2,1,20)) s(b,a,w) ON t_m.b=s.b AND t_m.a=s.a WHEN MATCHED THEN UPDATE SET v=s.w")?) == ["21000"]
-            assert s.query_live(mut e, "SELECT v FROM t_m WHERE a=1 AND b=2")?.results[0] is .Rows { rows: mr1, .. } && mr1 == [[.Some("1")]]
+            assert_err_code(mut s, mut e, "MERGE INTO t_m USING (VALUES (2,1,10),(2,1,20)) s(b,a,w) ON t_m.b=s.b AND t_m.a=s.a WHEN MATCHED THEN UPDATE SET v=s.w", "21000")?
+            assert_rows_live(mut s, mut e, "SELECT v FROM t_m WHERE a=1 AND b=2", [[.Some("1")]])?
             assert_cmd_live(mut s, mut e, "MERGE INTO t_m USING (VALUES (2,1,10),(2,1,20)) s(b,a,w) ON t_m.b=s.b AND t_m.a=s.a WHEN MATCHED AND s.w > 15 THEN UPDATE SET v=s.w", "MERGE 1")?
-            assert s.query_live(mut e, "SELECT v FROM t_m WHERE a=1 AND b=2")?.results[0] is .Rows { rows: mr2, .. } && mr2 == [[.Some("20")]]
-            let _ = s.query_live(mut e, "DROP TABLE t_m")?
+            assert_rows_live(mut s, mut e, "SELECT v FROM t_m WHERE a=1 AND b=2", [[.Some("20")]])?
+            exec_live(mut s, mut e, "DROP TABLE t_m")?
         }
-        let _ = s.query_live(mut e, "CREATE TABLE t_sm(a smallint PRIMARY KEY, v int); INSERT INTO t_sm VALUES (7, 0)")?
+        exec_live(mut s, mut e, "CREATE TABLE t_sm(a smallint PRIMARY KEY, v int); INSERT INTO t_sm VALUES (7, 0)")?
         e.trace_scans()
         assert_cmd_live(mut s, mut e, "MERGE INTO t_sm USING (VALUES (7), (100000)) s(a) ON t_sm.a = s.a WHEN MATCHED THEN UPDATE SET v = 9", "MERGE 1")?
         assert_no_heap_scans(mut e, catalog.heap_group("t_sm")?)
-        assert s.query_live(mut e, "SELECT v FROM t_sm WHERE a = 7")?.results[0] is .Rows { rows: smr, .. } && smr == [[.Some("9")]]
+        assert_rows_live(mut s, mut e, "SELECT v FROM t_sm WHERE a = 7", [[.Some("9")]])?
 
         let _ = s.query_live(mut e, "CREATE TABLE t_cp(k int,v int)")?
         let _ = s.parse_live(mut e, r"INSERT INTO t_cp VALUES ($1::int4,$2::int4),($3::int4,$4::int4),($2::int4,$1::int4)")?
@@ -283,119 +294,92 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         assert s.execute_live(mut e, 0, "p_casts")?.results == [.Command("INSERT 0 1")]
         let _ = s.sync_live(mut e)?
 
-        let _ = s.query_live(mut e, """
-            CREATE ROLE parent_r; CREATE ROLE child_r; GRANT parent_r TO child_r;
-            CREATE TABLE a1(id int PRIMARY KEY); CREATE TABLE a2(id int PRIMARY KEY); CREATE TABLE a3(id int PRIMARY KEY);
-            INSERT INTO a1 VALUES (1); INSERT INTO a2 VALUES (1); INSERT INTO a3 VALUES (1);
-            GRANT SELECT ON a1 TO parent_r; GRANT SELECT ON a2 TO parent_r; GRANT SELECT ON a3 TO parent_r;
-            SET ROLE child_r
-            """)?
-        assert s.query_live(mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id")?.results[0] is .Rows { rows: jr, .. } && jr == [[.Some("1")]]
+        exec_live(mut s, mut e, "CREATE TABLE a1(id int PRIMARY KEY); CREATE TABLE a2(id int PRIMARY KEY); CREATE TABLE a3(id int PRIMARY KEY); INSERT INTO a1 VALUES (1); INSERT INTO a2 VALUES (1); INSERT INTO a3 VALUES (1); CREATE ROLE parent_r; CREATE ROLE child_r; GRANT parent_r TO child_r; GRANT SELECT ON a1 TO parent_r; GRANT SELECT ON a2 TO parent_r; GRANT SELECT ON a3 TO parent_r; SET ROLE child_r")?
+        assert_rows_live(mut s, mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id", [[.Some("1")]])?
         assert s.decoded.auth.len() == 1 && s.decoded.auth[0].usage_roles.contains("child_r")
-        let _ = s.query_live(mut e, "RESET ROLE; REVOKE SELECT ON a3 FROM parent_r; SET ROLE child_r")?
-        assert failures(s.query_live(mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id")?) == ["42501"]
-        let _ = s.query_live(mut e, "RESET ROLE")?
-
-        let _ = s.query_live(mut e, "CREATE TABLE def_comp(tenant int, id int, UNIQUE(tenant, id) DEFERRABLE INITIALLY DEFERRED)")?
+        exec_live(mut s, mut e, "RESET ROLE; REVOKE SELECT ON a3 FROM parent_r; SET ROLE child_r")?
+        assert_err_code(mut s, mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id", "42501")?
+        exec_live(mut s, mut e, "RESET ROLE; CREATE TABLE def_comp(tenant int, id int, UNIQUE(tenant, id) DEFERRABLE INITIALLY DEFERRED)")?
         let comp_heap = catalog.heap_group("def_comp")?
         e.trace_scans()
-        assert s.query_live(mut e, "BEGIN; INSERT INTO def_comp SELECT 1, g FROM generate_series(1, 1500) g")?.results ==
-            [.Command("BEGIN"), .Command("INSERT 0 1500")]
+        assert s.query_live(mut e, "BEGIN; INSERT INTO def_comp SELECT 1, g FROM generate_series(1, 1500) g")?.results == [.Command("BEGIN"), .Command("INSERT 0 1500")]
         assert s.settings.refs.pending.is_empty()
         assert_no_heap_scans(mut e, comp_heap)
-        let _ = s.query_live(mut e, "INSERT INTO def_comp VALUES (1, 750)")?
+        exec_live(mut s, mut e, "INSERT INTO def_comp VALUES (1, 750)")?
         assert s.settings.refs.pending.len() == 1
-        assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
+        assert_err_code(mut s, mut e, "COMMIT", "23505")?
 
-        let _ = s.query_live(mut e, """
-            CREATE TABLE def_pk_scale(k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, v int);
-            CREATE TABLE def_fk_p(id int PRIMARY KEY); INSERT INTO def_fk_p SELECT g FROM generate_series(1, 40) g;
-            CREATE TABLE def_fk_c(id int PRIMARY KEY, pid int REFERENCES def_fk_p(id) DEFERRABLE INITIALLY DEFERRED)
-            """)?
-        let pk_heap = catalog.heap_group("def_pk_scale")?
-        let _ = s.query_live(mut e, "BEGIN; INSERT INTO def_fk_c SELECT g, g FROM generate_series(1, 40) g")?
+        exec_live(mut s, mut e, "CREATE TABLE dpk(k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, v int); CREATE TABLE dfp(id int PRIMARY KEY); INSERT INTO dfp SELECT g FROM generate_series(1, 40) g; CREATE TABLE dfc(id int PRIMARY KEY, pid int REFERENCES dfp(id) DEFERRABLE INITIALLY DEFERRED); BEGIN; INSERT INTO dfc SELECT g, g FROM generate_series(1, 40) g")?
+        let pk_heap = catalog.heap_group("dpk")?
         assert s.settings.refs.pending.len() == 40
         e.trace_scans()
-        for idx in 1..65 { assert_cmd_live(mut s, mut e, "INSERT INTO def_pk_scale VALUES ($idx, $idx)", "INSERT 0 1")? }
+        for idx in 1..65 { assert_cmd_live(mut s, mut e, "INSERT INTO dpk VALUES ($idx, $idx)", "INSERT 0 1")? }
         assert s.settings.refs.pending.len() == 40 && s.settings.refs.pending_uniques.is_empty()
-        let pk_post_1 = catalog.index_group("def_pk_scale", "def_pk_scale_pkey", .Int4, .Int4(1))?
-        assert count_group_scans(mut e, pk_heap, pk_post_1) == 1
+        let pk_p1 = catalog.index_group("dpk", "dpk_pkey", .Int4, .Int4(1))?
+        assert count_group_scans(mut e, pk_heap, pk_p1) == 1
         for idx in 1..9 {
             e.trace_scans()
-            assert_cmd_live(mut s, mut e, "INSERT INTO def_pk_scale VALUES ($idx, ${idx + 100})", "INSERT 0 1")?
-            let conflict_post = catalog.index_group("def_pk_scale", "def_pk_scale_pkey", .Int4, .Int4(idx.to_i32()))?
-            assert count_group_scans(mut e, pk_heap, conflict_post) == 1
-            assert_cmd_live(mut s, mut e, "DELETE FROM def_pk_scale WHERE k = $idx AND v = ${idx + 100}", "DELETE 1")?
+            assert_cmd_live(mut s, mut e, "INSERT INTO dpk VALUES ($idx, ${idx + 100})", "INSERT 0 1")?
+            assert count_group_scans(mut e, pk_heap, catalog.index_group("dpk", "dpk_pkey", .Int4, .Int4(idx.to_i32()))?) == 1
+            assert_cmd_live(mut s, mut e, "DELETE FROM dpk WHERE k = $idx AND v = ${idx + 100}", "DELETE 1")?
         }
         assert s.settings.refs.pending.len() == 41 && s.settings.refs.pending_uniques.len() == 1
         e.trace_scans()
         assert_cmd_live(mut s, mut e, "COMMIT", "COMMIT")?
-        assert count_group_scans(mut e, pk_heap, pk_post_1) == 1
+        assert count_group_scans(mut e, pk_heap, pk_p1) == 1
         e.trace_scans()
-        assert s.query_live(mut e, "BEGIN; INSERT INTO def_pk_scale VALUES (32, 999)")?.results ==
-            [.Command("BEGIN"), .Command("INSERT 0 1")]
-        assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
-        let pk_post_32 = catalog.index_group("def_pk_scale", "def_pk_scale_pkey", .Int4, .Int4(32))?
-        assert count_group_scans(mut e, pk_heap, pk_post_32) >= 1
-        let _ = s.query_live(mut e, "ROLLBACK")?
-
-        let _ = s.query_live(mut e, "CREATE TABLE def_tenant_pk(tenant int, id int, v int, PRIMARY KEY (tenant, id) DEFERRABLE INITIALLY DEFERRED)")?
-        let tenant_heap = catalog.heap_group("def_tenant_pk")?
-        let tenant_lead = catalog.index_group("def_tenant_pk", "def_tenant_pk_pkey", .Int4, .Int4(1))?
-        let _ = s.query_live(mut e, "BEGIN")?
+        assert s.query_live(mut e, "BEGIN; INSERT INTO dpk VALUES (32, 999)")?.results == [.Command("BEGIN"), .Command("INSERT 0 1")]
+        assert_err_code(mut s, mut e, "COMMIT", "23505")?
+        assert count_group_scans(mut e, pk_heap, catalog.index_group("dpk", "dpk_pkey", .Int4, .Int4(32))?) >= 1
+        exec_live(mut s, mut e, "ROLLBACK; CREATE TABLE dtp(tenant int, id int, v int, PRIMARY KEY (tenant, id) DEFERRABLE INITIALLY DEFERRED); BEGIN")?
+        let th = catalog.heap_group("dtp")?
+        let tl = catalog.index_group("dtp", "dtp_pkey", .Int4, .Int4(1))?
         e.trace_scans()
-        for idx in 1..65 { assert_cmd_live(mut s, mut e, "INSERT INTO def_tenant_pk VALUES (1, $idx, $idx)", "INSERT 0 1")? }
-        let tenant_scans = e.take_scans()
-        let tenant_defs = catalog.definitions("def_tenant_pk")?
-        let comp_1 = keys.prefix_group(catalog.composite("def_tenant_pk", [.Int4, .Int4], [.Int4(1), .Int4(1)])?)
-        let comp_64 = keys.prefix_group(catalog.composite("def_tenant_pk", [.Int4, .Int4], [.Int4(1), .Int4(64)])?)
-        let comp_hits = 0u64
-        let saw_1 = false
-        let saw_64 = false
-        for span in tenant_scans {
-            assert span.lower != tenant_heap.lower && span.lower != tenant_lead.lower
-            if span.lower == tenant_defs.lower && span.upper == tenant_defs.upper { continue }
-            comp_hits += 1
-            if span.lower == comp_1.lower && span.upper == comp_1.upper { saw_1 = true }
-            if span.lower == comp_64.lower && span.upper == comp_64.upper { saw_64 = true }
+        for idx in 1..65 { assert_cmd_live(mut s, mut e, "INSERT INTO dtp VALUES (1, $idx, $idx)", "INSERT 0 1")? }
+        let tdefs = catalog.definitions("dtp")?
+        let c1 = keys.prefix_group(catalog.composite("dtp", [.Int4, .Int4], [.Int4(1), .Int4(1)])?)
+        let c64 = keys.prefix_group(catalog.composite("dtp", [.Int4, .Int4], [.Int4(1), .Int4(64)])?)
+        let (chits, saw_1, saw_64) = (0u64, false, false)
+        for span in e.take_scans() {
+            assert span.lower != th.lower && span.lower != tl.lower
+            if span.lower == tdefs.lower && span.upper == tdefs.upper { continue }
+            chits += 1
+            if span.lower == c1.lower && span.upper == c1.upper { saw_1 = true }
+            if span.lower == c64.lower && span.upper == c64.upper { saw_64 = true }
         }
-        assert comp_hits == 64 && saw_1 && saw_64
+        assert chits == 64 && saw_1 && saw_64
         assert_cmd_live(mut s, mut e, "COMMIT", "COMMIT")?
-        assert s.query_live(mut e, "BEGIN; INSERT INTO def_tenant_pk VALUES (1, 32, 999)")?.results ==
-            [.Command("BEGIN"), .Command("INSERT 0 1")]
-        assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
-        let _ = s.query_live(mut e, "ROLLBACK")?
-
-        let _ = s.query_live(mut e, "CREATE TABLE ge_pk_dml(id int PRIMARY KEY, version int, v int); INSERT INTO ge_pk_dml SELECT g, g % 5, g FROM generate_series(1, 200) g")?
+        assert s.query_live(mut e, "BEGIN; INSERT INTO dtp VALUES (1, 32, 999)")?.results == [.Command("BEGIN"), .Command("INSERT 0 1")]
+        assert_err_code(mut s, mut e, "COMMIT", "23505")?
+        exec_live(mut s, mut e, "ROLLBACK; CREATE TABLE gpk(id int PRIMARY KEY, version int, v int); INSERT INTO gpk SELECT g, g % 5, g FROM generate_series(1, 200) g")?
         e.trace_scans()
-        assert_cmd_live(mut s, mut e, "UPDATE ge_pk_dml SET v = 999 WHERE id = 7 AND version >= 2", "UPDATE 1")?
-        assert_no_heap_scans(mut e, catalog.heap_group("ge_pk_dml")?)
+        assert_cmd_live(mut s, mut e, "UPDATE gpk SET v = 999 WHERE id = 7 AND version >= 2", "UPDATE 1")?
+        assert_no_heap_scans(mut e, catalog.heap_group("gpk")?)
         assert e.traced_work().point_gets <= 8
 
-        let _ = s.query_live(mut e, "CREATE TABLE wj_src(id int PRIMARY KEY, tag int); INSERT INTO wj_src SELECT g, 1 FROM generate_series(1, 200) g; BEGIN")?
-        let wj_sql = "UPDATE ge_pk_dml SET v = (SELECT max(n) FROM generate_series(1, 1000) g(n)) FROM wj_src WHERE ge_pk_dml.id = wj_src.id AND wj_src.tag IN (1, 3, 5, 7)"
+        exec_live(mut s, mut e, "CREATE TABLE wj_src(id int PRIMARY KEY, tag int); INSERT INTO wj_src SELECT g, 1 FROM generate_series(1, 200) g; BEGIN")?
+        let wj_sql = "UPDATE gpk SET v = (SELECT max(n) FROM generate_series(1, 1000) g(n)) FROM wj_src WHERE gpk.id = wj_src.id AND wj_src.tag IN (1, 3, 5, 7)"
         let wj_doc = std.json.Value.parse(parser.parse(wj_sql)?) ?? fail NotFound {}
         let wj_node = wj_doc.get("stmts")?.at(0)?.get("stmt")?.get("UpdateStmt")?
         e.start_at(s.tx, 1)?
-        let wj_schema = read_schema(mut e, s.tx, "ge_pk_dml", catalog.table_key("ge_pk_dml")?, 0)?
+        let wj_schema = read_schema(mut e, s.tx, "gpk", catalog.table_key("gpk")?, 0)?
         let wj_params = Parameters {}
         let wj_plan = write_join(mut e, s, wj_node, wj_schema, false, mut wj_params)?
         e.end_statement(s.tx)?
-        for cand_id in 1..65 {
-            assert join_match(mut wj_plan, [.Int4(cand_id.to_i32()), .Int4(1), .Int4(0)], wj_schema.columns[2], 0, [], cand_id, 2)? ==
-                .Some((cand_id - 1, .Int4(1000)))
+        for cid in 1..65 {
+            assert join_match(mut wj_plan, [.Int4(cid.to_i32()), .Int4(1), .Int4(0)], wj_schema.columns[2], 0, [], cid, 2)? == .Some((cid - 1, .Int4(1000)))
         }
         assert wj_plan.effects.scalar_cache.len() == 1 && wj_plan.effects.lists.len() == 1
-        let _ = s.query_live(mut e, "COMMIT")?
+        exec_live(mut s, mut e, "COMMIT")?
         assert_cmd_live(mut s, mut e, wj_sql, "UPDATE 200")?
 
-        let _ = s.query_live(mut e, "CREATE TABLE def_dup_seq(k int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int); BEGIN")?
-        for seq_v in [1u64, 2] { assert_cmd_live(mut s, mut e, "INSERT INTO def_dup_seq VALUES (42, $seq_v)", "INSERT 0 1")? }
-        let dup_group = keys.prefix_group(catalog.composite("def_dup_seq_k_key", [.Int4], [.Int4(42)])?)
+        exec_live(mut s, mut e, "CREATE TABLE dds(k int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int); BEGIN")?
+        for sv in [1u64, 2] { assert_cmd_live(mut s, mut e, "INSERT INTO dds VALUES (42, $sv)", "INSERT 0 1")? }
+        let dg = keys.prefix_group(catalog.composite("dds_k_key", [.Int4], [.Int4(42)])?)
         e.trace_scans()
-        for seq_v in 3..25 { assert_cmd_live(mut s, mut e, "INSERT INTO def_dup_seq VALUES (42, $seq_v)", "INSERT 0 1")? }
-        for span in e.take_scans() { assert !(span.lower == dup_group.lower && span.upper == dup_group.upper) }
-        assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
-        let _ = s.query_live(mut e, "ROLLBACK")?
+        for sv in 3..25 { assert_cmd_live(mut s, mut e, "INSERT INTO dds VALUES (42, $sv)", "INSERT 0 1")? }
+        for span in e.take_scans() { assert !(span.lower == dg.lower && span.upper == dg.upper) }
+        assert_err_code(mut s, mut e, "COMMIT", "23505")?
+        exec_live(mut s, mut e, "ROLLBACK")?
     }
 }
