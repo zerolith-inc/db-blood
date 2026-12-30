@@ -1,0 +1,163 @@
+namespace commit
+
+// The pinned prefix is a valid archive in its own right. The same bytes
+// after a later acknowledgement must be rejected under the newer head.
+@tag("native")
+@tag("faults")
+test "rotated group recovery distinguishes a pinned prefix from a missing acknowledged suffix" {
+    for fault in ["intact", "missing", "torn", "payload", "stale"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            let log = "data/log2-1/wal.v2"
+            let head = "data/log2-1/head.v2"
+            let (prefix, retired, retired_head) = {
+                let journal = test_journal(.Create)?
+                defer Journal.close(move journal)
+                // Identical transactions and lengths in different generations.
+                let group: Vec<Vec<u8>> = [[2], [3]]
+                journal.append([1])?
+                let _ = journal.append_batch(group)?
+                let old = std.sys.Fs.read("data/log2-0/wal.v2")?
+                let header = std.sys.Fs.read("data/log2-0/head.v2")?
+                journal.rotate([block(1, 3)])?
+                journal.append([1])?
+                let cut = journal.pin_archive()?
+                let versions = journal.append_batch(group)?
+                assert versions == [.{ value: 2 }, .{ value: 3 }]
+                let (generation, end, runs) = archive_extent(cut.path, database)?
+                assert generation == 1 && runs == ["run2-1-1"]
+                let bytes = std.sys.Fs.read("${cut.path}/log2-1/wal.v2")?
+                let restored = restore_log(std.sys.Fs.read("${cut.path}/current.v3")?,
+                    std.sys.Fs.read("${cut.path}/log2-1/head.v2")?, bytes, database, generation, end, runs.len())?
+                assert restored.tail == [[1]]
+                assert restored.validate_run(0, std.sys.Fs.read("${cut.path}/${runs[0]}")?)? == runs[0]
+                assert ArchiveCut.close(move cut)
+                (bytes, old, header)
+            }
+            let selector = std.sys.Fs.read("data/current.v3")?
+            let frames = std.sys.Fs.read(log)?
+            assert frames.len() == retired.len() && frames != retired
+            assert frames[..prefix.len()].to_vec() == prefix && frames.len() > prefix.len()
+            if fault == "missing" { std.sys.Fs.write(log, prefix)? }
+            if fault == "torn" { std.sys.Fs.write(log, frames[..frames.len() - 1].to_vec())? }
+            if fault == "payload" {
+                frames[prefix.len() + wal.JOURNAL_PREFIX] ^= 1
+                std.sys.Fs.write(log, frames)?
+            }
+            if fault == "stale" {
+                std.sys.Fs.write(log, retired)?
+                std.sys.Fs.write(head, retired_head)?
+            }
+            let wal_image = std.sys.Fs.read(log)?
+            let header = std.sys.Fs.read(head)?
+            for seed in [7u64, 202u64] {
+                std.sim.Disk.crash(seed)
+                if fault == "intact" {
+                    let journal = test_journal(.Recover)?
+                    defer Journal.close(move journal)
+                    assert journal.blocks()? == [block(1, 3)]
+                    assert journal.tail()? == [[1], [2], [3]]
+                } else {
+                    assert (try { Journal.close(test_journal(.Recover)?); false } catch { Error.Corrupt => true, _ => ? })
+                    assert (try { let _ = archive_extent("data", database)?; false } catch { Error.Corrupt => true, _ => ? })
+                    assert (try restore_log(selector, header, wal_image, database, 1, wal_image.len(), 1)) is .Err(Error.Corrupt)
+                }
+                assert std.sys.Fs.read("data/current.v3")? == selector
+                assert std.sys.Fs.read(log)? == wal_image && std.sys.Fs.read(head)? == header
+                assert std.sys.Fs.read("data/run2-1-1")? == block(1, 3)
+            }
+        }
+    }
+}
+
+// Interrupt both sides of each sync. Infer the expected prefix from the
+// physical length before the first reopen, never from the recovered head.
+// All three entries have equal length and only the first has a prior ACK.
+@tag("native")
+@tag("faults")
+test "rotated group recovery fences failed syncs and survives another crash during replay" {
+    let survived: Vec<u64> = [0, 0, 0]
+    let zeroed = 0u64
+    for edge in [2u64, 5u64, 7u64] {
+        for before in [true, false] {
+            // Recreate the entire store for each replay of a seed.
+            let first: Vec<u8> = []
+            for trial in 0..64u64 {
+                let seed = trial / 2
+                provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+                    std.sys.Fs.make_dir_all("data")?
+                    let log = "data/log2-1/wal.v2"
+                    let head = "data/log2-1/head.v2"
+                    let (size, prior) = {
+                        let journal = test_journal(.Create)?
+                        defer Journal.close(move journal)
+                        journal.rotate([block(1, 9)])?
+                        journal.append([1])?
+                        let size = std.sys.Fs.stat(log)?.len
+                        let prior = std.sys.Fs.read(head)?
+                        let entries: Vec<Vec<u8>> = [[2], [3]]
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let failed = try { let _ = journal.append_batch(entries)?; false } catch {
+                            Error.Unknown => true, _ => ?
+                        }
+                        assert failed
+                        require_cut(edge)?
+                        assert (try journal.tail()) is .Err(Error.Unavailable)
+                        assert (try { journal.append([4])?; false } catch { Error.Unavailable => true, _ => ? })
+                        (size, prior)
+                    }
+                    let _ = std.sim.Disk.run(.CutCrash { seed })?
+                    let image = std.sys.Fs.read(log)?
+                    let length = image.len()
+                    let state = std.sys.Fs.read(head)?
+                    state.push_bytes(image)
+                    if trial % 2 == 0 { first = move state }
+                    else { assert state == first }
+                    assert size > 0 && size <= length && length <= 3 * size
+                    if edge == 2 && before {
+                        // With all three frames in one sector, SimDisk can
+                        // also persist a new EOF with no new data at all.
+                        if length == 3 * size && image[size] == 0 {
+                            assert image[size..].to_vec() == Vec.zeroed_u8(2 * size)
+                            assert (try { Journal.close(test_journal(.Recover)?); false } catch {
+                                Error.Corrupt => true, _ => ?
+                            })
+                            assert std.sys.Fs.read(log)? == image && std.sys.Fs.read(head)? == prior
+                            zeroed += 1
+                            continue
+                        }
+                        survived[length / size - 1] += 1
+                    } else { assert length == 3 * size }
+                    if edge < 7 { assert std.sys.Fs.read(head)? == prior }
+                    if edge == 7 && !before { assert std.sys.Fs.read(head)? != prior }
+
+                    // A stop before repair must allow the next open to retry
+                    // the same prefix. After resync, a torn tail is gone.
+                    let stage = if seed % 2 == 0 { "replay" } else { "recovery_synced" }
+                    provide { StopGroup(stage) } {
+                        let interrupted = try { Journal.close(test_journal(.Recover)?); false } catch {
+                            std.sys.IoError { kind: .Invalid, path } => path == stage, _ => ?
+                        }
+                        assert interrupted
+                    }
+                    let expected: Vec<Vec<u8>> = [[1], [2], [3]]
+                    for restart in [seed + 32, seed + 64] {
+                        std.sim.Disk.crash(restart)
+                        if stage == "recovery_synced" {
+                            // A second open could hide a missing repair.
+                            assert std.sys.Fs.read(log)? == image[..length / size * size].to_vec()
+                        }
+                        let journal = test_journal(.Recover)?
+                        defer Journal.close(move journal)
+                        assert journal.blocks()? == [block(1, 9)]
+                        assert journal.tail()? == expected[..length / size].to_vec()
+                        assert std.sys.Fs.stat(log)?.len == length / size * size
+                    }
+                }
+            }
+        }
+    }
+    assert zeroed > 0
+    for count in survived { assert count > 0 }
+}

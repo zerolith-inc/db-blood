@@ -53,4 +53,80 @@ The shortest counterexample takes five operations. Write A's two rows and commit
 
 The [`CrashPrefix` regression test](../formal/negative/rules.py) changes the maximum surviving WAL length to a fixed six frames. A violation occurs as soon as one frame appears after a crash with an empty WAL. Without the upper-bound check, even a history in which three unwritten frames appear and restore both rows of A would pass the whole-batch check.
 
-The [existing Rust tests](../verification/rust/crates/verification/tests/commit.rs) cover the response history for a single key and the case where the unsynced tail is discarded. TLC checks cases in which the surviving frames form a contiguous prefix. Tests of the [M2 Blood implementation](local-kv.md) cover the single-writer WAL format, syncing, corruption detection in the committed range, I/O failures, and actual process termination. Group sync across multiple batches, consistency between SQL indexes and rows, and client observations remain for later tests.
+The [existing Rust tests](../verification/rust/crates/verification/tests/commit.rs) cover the response history for a single key and the case where the unsynced tail is discarded. TLC checks cases in which the surviving frames form a contiguous prefix. Tests of the [M2 Blood implementation](local-kv.md) cover the single-writer WAL format, syncing, corruption detection in the committed range, I/O failures, and actual process termination.
+
+## Why the local group still has three barriers
+
+An independent lower bound on acknowledged history is necessary even when
+every surviving record validates. Consider two histories in the same
+generation and preallocated segment.
+
+1. Append and acknowledge A. Crash before writing B.
+2. Append and acknowledge A and B. Lose the part containing B, including
+   its in-band commit marker.
+
+Both can present the exact A-only image, including the same segment length,
+generation, checksums and unused space. Recovery must accept the first and
+refuse the second. With the existing KV fixture, truncating an acknowledged
+185-byte WAL to its valid 88-byte predecessor fails to open with the current
+head. Restoring the old head as well recreates the earlier valid store. This
+also illustrates the limit of the current guarantee if **both** independent
+files roll back together. Generation numbers detect reuse of an older segment
+only if the expected generation survives independently.
+
+Keep the current protocol. Sync the complete WAL group, sync its replacement
+head, then persist the rename by syncing the parent directory. Writing the
+head before flushing the WAL could leave a required record missing after an
+ordinary interrupted append. Preallocation can amortize allocation but does
+not solve either ordering or detection. A future two-slot head would still
+need independent ordering and evidence that a damaged newer slot was never
+acknowledged. No change to checkpoint selection, archive ownership, or
+replicated majority admission follows from this local evaluation.
+
+[Group recovery tests](../pkg/commit/group_recovery_tests.blood) rotate a
+checkpoint, pin an archive, and append two more transactions. The archive
+must restore the old cut while the live generation must reject that same
+short suffix, a required torn frame, corruption and a stale generation. A
+second test cuts before and after each sync for seeds 0–31, fences uncertain
+writers, interrupts replay or its resync, then opens twice more. An
+unsynchronized extension with a zero-filled suffix cannot be inferred to be
+a sequence of complete frames from its length alone.
+
+### Measurement on f0082055
+
+Blood 0.0.28 release, shared i5-12400, default CPU affinity (0–11), NVMe/ext4,
+loopback TCP and SCRAM. Eight persistent libpq clients issued Simple Query
+`UPDATE items SET v=v+1 WHERE k=<client_id>` in autocommit on
+`items(k int PRIMARY KEY, v int)` with 128 rows initially set to `v=3*k`.
+Each round submitted eight queries before collecting their replies. All
+command tags and 128 counters were checked. After four warmup rounds, a
+separate strace of 16 rounds counted 16 groups for 128 commits.
+
+| Work per group | Calls | Bytes transferred | Median traced time per call (µs) |
+| --- | ---: | ---: | ---: |
+| WAL pwrite64 | 1 | 1,448 | 13.5 |
+| WAL fdatasync | 1 | — | 995 |
+| Temporary head write | 1 | 60 | 17.5 |
+| Temporary head fsync | 1 | — | 947.5 |
+| renameat | 1 | — | 73 |
+| Directory fsync | 1 | — | 617.5 |
+| pread64 | 23 | 3,547 | 6 |
+| getdents64 | 18 | 1,008 | 6 |
+
+The same trace counted 20 opens, 20 closes, 12 newfstatat and 13 fstat
+calls per group. The three selection checks in `commit.persist` cover entry,
+post-WAL validation and post-publication validation. Namespace work and
+repeated archive/run verification remain separate costs tracked in #166.
+Traced syscall durations include scheduling and tracing overhead.
+
+Seven untraced pairs alternated engine order, 64 rounds (512 updates) per
+trial with local durability and PostgreSQL 18.7 fsync and synchronous_commit
+enabled. The figures below are medians across trials with ranges in parentheses.
+
+| Engine | Seconds | TPS | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Zerolith | 0.869 (0.352–1.026) | 589 (499–1,454) | 27.8 (10.2–31.5) | 47.2 (17.7–64.2) |
+| PostgreSQL | 0.161 (0.061–0.319) | 3,180 (1,604–8,335) | 4.83 (1.27–13.28) | 6.02 (3.50–21.24) |
+
+The large spread limits these numbers to a baseline. The storage format
+and number of barriers are unchanged.
