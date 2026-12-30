@@ -55,7 +55,7 @@ The field widths and type tags above apply only to these reference examples. The
 
 ## SQL DML encoding v2
 
-The Blood executor measures each supported INSERT, UPDATE and DELETE before staging its heap change. The [v2 vectors](../pkg/executor/logical_cost_tests.blood) cover bigint and text. The [record contract](../.ael/logical_meter.k) identifies a table by its creating branch and OID. It frames the primary key or heap locator, any changed key and the complete resulting tuple in network byte order. Deletion ends after the original key. The executor discards the measurement record after counting it.
+The Blood executor measures each supported INSERT, UPDATE and DELETE before staging its heap change. The [v2 vectors](../pkg/executor/logical_cost_tests.blood) cover bigint and text. The [record contract](../.ael/logical_meter.k) identifies a table by its creating branch and OID. It frames the primary key or heap locator, any changed key and the complete resulting tuple in network byte order. Deletion ends after the original key. The executor counts bytes while traversing the logical record. Only the byte-vector tests materialize that record.
 
 Boolean fields use the ASCII tag `o` and a single `t` or `f` byte. Varchar uses the ASCII tag `v` and UTF-8 values. Its catalog definition includes a four-byte character limit after the tag, with zero for unlimited length.
 
