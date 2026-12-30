@@ -46,32 +46,35 @@ def exercise(conn):
             result = conn.pgconn.exec_params(b"SELECT $1::jsonb", [b"\x01" + doc if fmt else doc], [3802], [fmt], output)
             check("JSONB", b"SELECT 1", result.command_status)
             observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
-    conn.execute("CREATE TABLE wire_rel(k integer)")
-    conn.execute("INSERT INTO wire_rel VALUES (1)")
+    conn.execute("CREATE TABLE wire_rel(k integer, b bytea)")
+    conn.execute("INSERT INTO wire_rel VALUES (1, 'a'), (2, 'b')")
     rel_oid = int(conn.execute("SELECT oid FROM pg_class WHERE relname='wire_rel'").fetchone()[0])
     for oid, expected_name in ((1259, b"pg_class"), (rel_oid, b"wire_rel")):
         raw_oid = struct.pack("!I", oid)
-        for sql in (b"SELECT $1", b"SELECT $1 FROM wire_rel", b"SELECT $1::text", b"SELECT $1::text FROM wire_rel"):
+        for sql in (b"SELECT $1", b"SELECT $1 FROM wire_rel WHERE k=1", b"SELECT $1::text", b"SELECT $1::text FROM wire_rel WHERE k=1"):
             result = conn.pgconn.exec_params(sql, [raw_oid], [2205], [1], 0)
             check("regclass param", (b"SELECT 1", expected_name), (result.command_status, result.get_value(0, 0)))
             observed.append((sql.decode(), result.ftype(0), result.get_value(0, 0)))
-    conn.execute("PREPARE wire_exec(integer) AS SELECT k + $1 FROM wire_rel")
+    conn.execute("PREPARE wire_exec(integer) AS SELECT k + $1, b, k, b FROM wire_rel ORDER BY k")
+    for binary in (False, True):
+        observed.append(("psycopg_execute", binary, conn.execute("EXECUTE wire_exec(6)", binary=binary).fetchall()))
     with socket.fromfd(conn.pgconn.socket, socket.AF_INET, socket.SOCK_STREAM) as raw, raw.makefile("rb") as reader:
         raw.settimeout(4)
-        for output in (0, 1):
+        for fmt, lim in (([1, 0, 0, 1], 1), ([1], 0)):
             raw.sendall(
                 wire.parse("", "EXECUTE wire_exec(6)")
-                + wire.bind("", "", outputs=[output])
-                + wire.execute("")
+                + wire.bind("", "", outputs=fmt)
+                + wire.describe(b"P", "")
+                + wire.execute("", lim) * (3 if lim else 1)
                 + wire.message(b"S")
             )
             frames = []
             while True:
                 tag, body = wire.receive(reader)
-                frames.append((tag, body))
+                frames.append((tag, body if tag != b"T" else body[-2:]))
                 if tag == b"Z":
                     break
-            observed.append(("EXECUTE", output, frames))
+            observed.append(("EXECUTE", fmt, lim, frames))
     return observed
 
 

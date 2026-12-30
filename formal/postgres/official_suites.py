@@ -22,6 +22,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from harness.local import command, configure, free_port
+from harness.reference import endpoint
 import official_manifest as man_mod  # noqa: E402
 
 CAPPED_PREFIX = ("bash", "-c", 'ulimit -v 2097152 && exec "$@"', "zerolith-capped")
@@ -349,7 +350,6 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
     isolation_bin = tbin_dir / "isolation/isolationtester"
     regress_groups = man_mod.parse_schedule_groups(regress_dir / "parallel_schedule")
 
-    compat = runpy.run_path(str(HERE / "compat.py"))
     os.environ.pop("PGREQUIREAUTH", None)
 
     workers = max(1, min(workers or min(8, os.cpu_count() or 4), 16))
@@ -403,7 +403,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                     PGTZ="America/Los_Angeles",
                     PGOPTIONS="-c intervalstyle=postgres_verbose",
                 )
-                with compat["endpoint"](tmp_root / "pg_strict") as strict_dsn:
+                with endpoint(tmp_root / "pg_strict") as strict_dsn:
                     strict_host = psycopg.conninfo.conninfo_to_dict(strict_dsn)["host"]
                     with psycopg.connect(strict_dsn, autocommit=True) as admin:
                         admin.execute("CREATE DATABASE regression TEMPLATE template0")
@@ -423,7 +423,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                             kind, target_cfg, [e["name"] for e in entries], tmp_root / "strict"
                         )
 
-                with compat["endpoint"](tmp_root / "pg_regress") as reg_admin_dsn:
+                with endpoint(tmp_root / "pg_regress") as reg_admin_dsn:
                     reg_host = psycopg.conninfo.conninfo_to_dict(reg_admin_dsn)["host"]
                     with psycopg.connect(reg_admin_dsn, autocommit=True) as admin:
                         admin.execute("CREATE DATABASE regression TEMPLATE template0")
@@ -448,7 +448,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                 iso_cluster_count = min(workers, 4, max(1, len(isolation_entries)))
                 with ExitStack() as stack:
                     cluster_dsns = [
-                        stack.enter_context(compat["endpoint"](tmp_root / f"pg_iso_{idx}"))
+                        stack.enter_context(endpoint(tmp_root / f"pg_iso_{idx}"))
                         for idx in range(iso_cluster_count)
                     ]
 

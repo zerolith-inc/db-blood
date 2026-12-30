@@ -19,29 +19,7 @@ priv fn field(mut data: std.bytes.Bytes, value: str) {
 priv const RECORD: str = "ZCR2\0\0\0\0"
 priv const FORMAT: str = "ZCJ2"
 priv const PREFIX: str = "zcj2-"
-priv const TRAILER: u64 = 40
-
-priv fn hex_u64(value: u64) -> str {
-    let bytes: [u8; 8] = [
-        ((value >> 56) & 255).to_u8(), ((value >> 48) & 255).to_u8(),
-        ((value >> 40) & 255).to_u8(), ((value >> 32) & 255).to_u8(),
-        ((value >> 24) & 255).to_u8(), ((value >> 16) & 255).to_u8(),
-        ((value >> 8) & 255).to_u8(), (value & 255).to_u8(),
-    ]
-    std.enc.hex_str(bytes)
-}
-
-priv fn parse_hex_u64(text: str) -> Option<u64> {
-    let bytes: [u8] = text
-    if bytes.len() != 16 { return .None }
-    let out = 0u64
-    for b in bytes {
-        if b >= 'A' && b <= 'F' { return .None }
-        let .Some(nibble) = std.enc.hex_nibble(b) else { return .None }
-        out = (out << 4) | nibble.to_u64()
-    }
-    .Some(out)
-}
+priv const WITNESS_LEN: u64 = 32
 
 priv fn record_name(name: str) -> bool {
     if !name.starts_with(PREFIX) || name.len() != PREFIX.len() + 64 { return false }
@@ -49,12 +27,10 @@ priv fn record_name(name: str) -> bool {
 }
 
 // A published record must contain the entire scoped key and room for
-// the target ID, method, path, JSON request, sequence, witness and CRC.
-// Context strings need not fit in a single read.
-priv fn complete_key(fd: std.os.Fd, size: u64, target: str, prefix: [u8], staged: bool) -> bool
+// the target ID, method, path, JSON request, witness and CRC. Leave the
+// variable binding and checksum to recover. Context strings need not fit in a single read.
+priv fn complete_key(fd: std.os.Fd, size: u64, target: str, prefix: [u8]) -> bool
     needs { std.sys.Fs } fails { ReplayError, std.sys.IoError } {
-    let .Some(seq) = parse_hex_u64(target[PREFIX.len()..PREFIX.len() + 16]) else { fail ReplayError.Corrupt }
-    if seq == 0 { fail ReplayError.Corrupt }
     let at = 12u64
     let length = 0u64
     for _ in 0..3 {
@@ -74,27 +50,30 @@ priv fn complete_key(fd: std.os.Fd, size: u64, target: str, prefix: [u8], staged
         std.hash.Blake3.update(mut hash, std.sys.Fs.read_exact_at(fd, pos, count)?)
         pos += count
     }
-    let digest = std.hash.Blake3.finish(hash)
-    if target[PREFIX.len() + 16..] != std.enc.hex_str(digest[..24]) { fail ReplayError.Corrupt }
+    if target != "$PREFIX${std.enc.hex_str(std.hash.Blake3.finish(hash))}" { fail ReplayError.Corrupt }
     // The last key field is the request ID, repeated in the JSON body.
-    let minimum = 4 * 8 + "POST".len() + "/branches".len() + "{\"request_id\":\"\"}".len() + length + TRAILER + 4
-    if size - at < minimum { return false }
-    if !staged {
-        let raw_seq = if size <= prefix.len() {
-            std.bytes.load_u64_le(prefix, size - TRAILER - 4)
-        } else {
-            std.bytes.load_u64_le(std.sys.Fs.read_exact_at(fd, size - TRAILER - 4, 8)?, 0)
-        }
-        if raw_seq != seq { fail ReplayError.Corrupt }
-    }
-    true
+    let minimum = 4 * 8 + "POST".len() + "/branches".len() + "{\"request_id\":\"\"}".len() + length + WITNESS_LEN + 4
+    size - at >= minimum
 }
 
-priv fn witness(files: [str], skip: u64) -> [u8; 32] {
+priv fn witnessable(stat: std.sys.Stat) -> bool {
+    stat.kind == .File && stat.nlink == 1 && (stat.inode != 0 || stat.changed.ns != 0)
+}
+
+priv fn witness(files: [(str, std.sys.Stat)], skip: u64) -> [u8; 32] {
     let hash = std.hash.Blake3.new()
     for i in 0..files.len() {
         if i == skip { continue }
-        std.hash.Blake3.update(mut hash, std.bytes.of_str(files[i]))
+        let (name, stat) = files[i]
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(name)
+        buf.push_u64_le(stat.dev)
+        buf.push_u64_le(stat.inode)
+        buf.push_u64_le(stat.inode_hi)
+        buf.push_u64_le(stat.len)
+        buf.push_u64_le(stat.modified.ns.to_u64())
+        buf.push_u64_le(stat.changed.ns.to_u64())
+        std.hash.Blake3.update(mut hash, buf.view_of())
     }
     std.hash.Blake3.finish(hash)
 }
@@ -113,7 +92,7 @@ priv fn inspect_entry(root: str, file_name: str, target: str, staged: bool, full
         if staged && types.zero_filled(fd, size)? { return [] }
         fail ReplayError.Corrupt
     }
-    if size >= 12 && complete_key(fd, size, target, prefix, staged)? {
+    if size >= 12 && complete_key(fd, size, target, prefix)? {
         if !staged && read_len == size {
             if std.hash.crc32c(prefix[..size - 4]) != std.bytes.load_u32_le(prefix, size - 4) {
                 fail ReplayError.Corrupt
@@ -127,13 +106,13 @@ priv fn inspect_entry(root: str, file_name: str, target: str, staged: bool, full
 }
 
 // A bare digest may belong to either of two legacy tenants sharing this
-// database ID. Check the locked directory incrementally via the latest
-// sequence-ordered record and its fixed-size BLAKE3 namespace witness.
-priv fn check_namespace(root: str) -> (u64, [u8; 32], Vec<str>, Vec<u8>)
-    needs { std.sys.Fs } fails { ReplayError, std.sys.IoError } {
+// database ID. Check the entire locked directory, including records moved
+// or overwritten under an existing name, reusing a fixed-size BLAKE3 stat
+// witness from the latest record.
+priv fn check_namespace(root: str) -> [u8; 32] needs { std.sys.Fs } fails { ReplayError, std.sys.IoError } {
     let files = std.sys.Fs.list_lossless(root)?
     if !files.invalid.is_empty() { fail ReplayError.Corrupt }
-    let published: Vec<str> = []
+    let published: Vec<(str, std.sys.Stat)> = []
     for entry in files.entries {
         if entry.kind != .File { fail ReplayError.Corrupt }
         if types.durable_target(entry.name) is .Some(target) {
@@ -141,26 +120,35 @@ priv fn check_namespace(root: str) -> (u64, [u8; 32], Vec<str>, Vec<u8>)
             let _ = inspect_entry(root, entry.name, target, true, false)?
         } else {
             if !record_name(entry.name) { fail ReplayError.Corrupt }
-            published.push(entry.name.clone())
+            let stat = std.sys.Fs.lstat("$root/${entry.name}")?
+            if stat.kind != .File { fail ReplayError.Corrupt }
+            published.push((entry.name.clone(), stat))
         }
     }
-    published.sort_by { a, b => a.cmp(b) }
+    published.sort_by { a, b => a.0.cmp(b.0) }
     let out = witness(published, published.len())
-    if published.is_empty() { return (1, out, move published, []) }
-    let best = published.len() - 1
-    let .Some(top_seq) = parse_hex_u64(published[best][PREFIX.len()..PREFIX.len() + 16]) else { fail ReplayError.Corrupt }
-    if top_seq == std.u64.MAX { fail ReplayError.Corrupt }
-    let unique_top = best == 0 || published[best][..PREFIX.len() + 16] != published[best - 1][..PREFIX.len() + 16]
-    let latest = inspect_entry(root, published[best], published[best], false, true)?
-    let size = latest.len()
-    let verified = unique_top && size >= TRAILER + 4 &&
-        std.bytes.eq(latest[size - 36..size - 4], witness(published, best))
-    if !verified {
-        for i in 0..best {
-            let _ = inspect_entry(root, published[i], published[i], false, false)?
+    if published.is_empty() { return out }
+    let best = 0u64
+    for i in 1..published.len() {
+        let cur = published[i].1
+        let top = published[best].1
+        if cur.changed.ns > top.changed.ns || (cur.changed.ns == top.changed.ns && cur.inode > top.inode) {
+            best = i
         }
     }
-    (top_seq + 1, out, move published, move latest)
+    let latest_bytes = inspect_entry(root, published[best].0, published[best].0, false,
+        published.len() > 1 && witnessable(published[best].1))?
+    let size = latest_bytes.len()
+    let verified = size >= WITNESS_LEN + 4 &&
+        std.bytes.eq(latest_bytes[size - 36..size - 4], witness(published, best))
+    for i in 0..published.len() {
+        if i == best { continue }
+        let (name, stat) = published[i]
+        if !verified || !witnessable(stat) {
+            let _ = inspect_entry(root, name, name, false, false)?
+        }
+    }
+    out
 }
 
 // Never use caller text as a path. Compare the full scoped key on read,
@@ -196,16 +184,15 @@ priv fn binding(id: u64, key: std.bytes.Bytes, wire: Request, parent: Option<Tar
     data
 }
 
-// The variable suffix after the canonical binding is the original selector
-// name (empty for an explicit ID), followed by the 8-byte sequence, 32-byte
-// namespace witness and CRC32C. An ID retry may omit that name, but a name
-// retry must match it exactly.
-priv fn recover(data: [u8], key: std.bytes.Bytes, cmd: Command, name: str, request_id: str, seq: u64) -> Prepared
+// The only variable suffix after the canonical binding is the original
+// selector name (empty for an explicit ID), followed by the 32-byte stat
+// witness and CRC32C. An ID retry may omit that name, but a name retry must
+// match it exactly.
+priv fn recover(data: [u8], key: std.bytes.Bytes, cmd: Command, name: str, request_id: str) -> Prepared
     fails { ReplayError } {
-    if data.len() < RECORD.len() + key.len() + 8 + TRAILER + 4 { fail .Corrupt }
+    if data.len() < RECORD.len() + key.len() + 8 + WITNESS_LEN + 4 { fail .Corrupt }
     let end = data.len() - 4
     if std.hash.crc32c(data[..end]) != std.bytes.load_u32_le(data, end) { fail .Corrupt }
-    if seq == 0 || std.bytes.load_u64_le(data, end - TRAILER) != seq { fail .Corrupt }
     let id = std.bytes.load_u64_le(data, RECORD.len() + key.len())
     let parent_id: Option<u64> = .None
     let selector = cmd.parent.clone()
@@ -231,8 +218,8 @@ priv fn recover(data: [u8], key: std.bytes.Bytes, cmd: Command, name: str, reque
     let expected = binding(id, key, wire, selector, parent_id)
     let n = expected.len()
     if end < n || !std.bytes.eq(data[..n], expected.view_of()) { fail .Conflict }
-    if end - n < TRAILER { fail .Corrupt }
-    let name_end = end - TRAILER
+    if end - n < WITNESS_LEN { fail .Corrupt }
+    let name_end = end - WITNESS_LEN
     if !name.is_empty() && !std.bytes.eq(data[n..name_end], name) { fail .Conflict }
     .{ id, request_id: request_id.clone(), request: wire, parent_id }
 }
@@ -277,29 +264,19 @@ pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>, 
     let root = if std.sys.Fs.native_fd(lock).is_some() {
         "/proc/self/fd/${lock.borrow().raw_fd()}/."
     } else { dir.clone() }
-    let (next_seq, witnesses, published, latest) = check_namespace(root)?
-    let digest = std.hash.blake3(key.view_of())
-    let suffix = std.enc.hex_str(digest[..24])
-    // Allow escaped request and leaf, plus two paths and the fixed 40-byte trailer.
-    let limit = key.len() + 6 * request_id.len() + 4096 + 2 * 1024 * 1024 + TRAILER
-    let saved: Option<(u64, Vec<u8>)> = .None
-    for idx in 0..published.len() {
-        if published[idx][PREFIX.len() + 16..] != suffix { continue }
-        let raw = if idx + 1 == published.len() && !latest.is_empty() && latest.len() <= limit {
-            latest.clone()
-        } else {
-            std.sys.Fs.read_regular_bounded_nofollow("$root/${published[idx]}", limit)?.into_vec()
-        }
-        if raw.len() < RECORD.len() + key.len() { fail ReplayError.Corrupt }
-        if std.bytes.eq(raw[RECORD.len()..RECORD.len() + key.len()], key.view_of()) {
-            if saved.is_some() { fail ReplayError.Corrupt }
-            let .Some(seq) = parse_hex_u64(published[idx][PREFIX.len()..PREFIX.len() + 16]) else { fail ReplayError.Corrupt }
-            saved = .Some((seq, move raw))
-        }
+    let witnesses = check_namespace(root)?
+    let path = "$root/${PREFIX}${std.enc.hex_str(std.hash.blake3(key.view_of()))}"
+    // Allow escaped request and leaf, plus two paths and the fixed 32-byte witness.
+    let limit = key.len() + 6 * request_id.len() + 4096 + 2 * 1024 * 1024 + WITNESS_LEN
+    let saved: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, limit)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
     }
-    if move saved is .Some((seq, data)) {
+    if saved is .Some(data) {
         if cmd.request_id.is_none() { fail ReplayError.Conflict }
-        let prior = recover(data, key, cmd, name, request_id, seq)?
+        let prior = recover(data.view_of(), key, cmd, name, request_id)?
         // A previous writer could have stopped between rename and parent sync.
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
         return .Ready(prior)
@@ -309,10 +286,8 @@ pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>, 
     }
     let .Some(id) = target else { fail ReplayError.Invalid }
     let .Ok(wire) = try request(cmd, id, request_id, parent_id) else { fail ReplayError.Invalid }
-    let path = "$root/${PREFIX}${hex_u64(next_seq)}${suffix}"
     let data = binding(id, key, wire, cmd.parent, parent_id)
     data.push_str(name)
-    data.push_u64_le(next_seq)
     data.push_bytes(witnesses)
     let crc = std.hash.crc32c(data.view_of())
     data.push_u32_le(crc)
