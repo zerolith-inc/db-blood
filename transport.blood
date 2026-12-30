@@ -35,6 +35,12 @@ priv fn fill(fd: std.os.Fd, mut s: tls.Stream, mut input: std.bytes.Bytes) -> bo
     !s.ended() || input.len() != before
 }
 
+priv fn send_plain(fd: std.os.Fd, mut output: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let n = std.sys.Net.send_from(fd, output, 0) catch { err => return transient(err) }
+    output.consume(n)
+    n != 0
+}
+
 // Move one batch in one direction. False means that the connection ended.
 // The caller owns the raw descriptor.
 priv fn transfer_bytes(raw: i32, mut stream: Option<tls.Stream>, mut input: std.bytes.Bytes,
@@ -55,13 +61,8 @@ priv fn transfer_bytes(raw: i32, mut stream: Option<tls.Stream>, mut input: std.
         stream = .Some(move s)
         moved
     } else {
-        try {
-            if writable {
-                let n = std.sys.Net.send_from(fd, output, 0)?
-                output.consume(n)
-                n != 0
-            } else { std.sys.Net.recv_upto(fd, mut input, 65536)? != 0 }
-        } catch { err => transient(err) }
+        if writable { send_plain(fd, mut output) }
+        else { try { std.sys.Net.recv_upto(fd, mut input, 65536)? != 0 } catch { err => transient(err) } }
     }
     let _ = std.os.into_raw(move fd)
     alive
@@ -130,6 +131,9 @@ priv linear struct ReadLane {
     free_cancels: Vec<std.sync.Shared<std.sync.Atomic<bool>>> = [],
     wake: std.sync.Shared<std.sync.Atomic<bool>>,
     outstanding: u64 = 0,
+    sending: bool = false,
+    batch: Vec<ReadSend> = [],
+    writer: Option<ReadWriter> = .None,
     scans: u64 = 0,
     turn: u64 = 0,
 }
@@ -142,6 +146,10 @@ priv fn open_read_lane(replicated: bool, system_poller: bool)
 
 priv fn read_worker_context(lane: ReadLane, slot: u64) -> ReadWorkerContext {
     .{ slot, enabled: lane.enabled }
+}
+
+priv fn wake_read_lane(wake: std.sync.Shared<std.sync.Atomic<bool>>, waker: std.sys.Waker) {
+    if !(wake.with { flag => flag.swap(true, .AcqRel) }) { waker.wake() }
 }
 
 priv fn read_response(move work: ReadWork, mut worker: transactions.Engine, mut cache: branches.ReadCache,
@@ -168,7 +176,7 @@ priv fn read_response(move work: ReadWork, mut worker: transactions.Engine, mut 
             },
         }
     }
-    if !(wake.with { flag => flag.swap(true, .AcqRel) }) { waker.wake() }
+    wake_read_lane(wake, waker)
 }
 
 priv fn run_read_worker(ctx: ReadWorkerContext, waker: std.sys.Waker,
@@ -214,7 +222,8 @@ priv fn release_pending(mut free_cancels: Vec<std.sync.Shared<std.sync.Atomic<bo
 
 priv fn release_read_lane(move lane: ReadLane, move fast: std.sync.Channel<ReadWork>,
     move scans: std.sync.Channel<ReadWork>, move replies: std.sync.Channel<ReadReply>) {
-    let ReadLane { pending, free_cancels, wake, .. } = move lane
+    let ReadLane { pending, free_cancels, wake, writer, .. } = move lane
+    release_writer(move writer)
     for item in move pending {
         release_pending(mut free_cancels, move item, true)
     }
@@ -255,6 +264,56 @@ priv fn on_client_closed_read(mut lane: ReadLane, pid: u32, conn_gen: u64) {
     }
 }
 
+// Borrow one plaintext socket for one nonblocking send. The owner keeps
+// the connection in SendingRead until the buffer comes back, even on RST.
+priv struct ReadSend {
+    id: ReadId, fd: i32, bytes: std.bytes.Bytes, alive: bool = true,
+}
+
+priv linear struct ReadWriter {
+    jobs: std.sync.Sink<Vec<ReadSend>>,
+    done: std.sync.Channel<Vec<ReadSend>>,
+}
+
+priv fn open_read_writer(mut lane: ReadLane)
+    -> (std.sync.Channel<Vec<ReadSend>>, std.sync.Sink<Vec<ReadSend>>, std.sync.Shared<std.sync.Atomic<bool>>) {
+    let jobs = std.sync.Channel.new<Vec<ReadSend>>(1)
+    let finished = std.sync.Channel.new<Vec<ReadSend>>(1)
+    let done = finished.sink()
+    release_writer(std.mem.replace(mut lane.writer, .Some(.{ jobs: jobs.sink(), done: move finished })))
+    (move jobs, move done, lane.wake.share())
+}
+
+priv fn release_writer(move writer: Option<ReadWriter>) {
+    if move writer is .Some(w) {
+        let ReadWriter { jobs, done } = move w
+        std.sync.Sink.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+}
+
+priv fn send_read_replies(enabled: bool, jobs: std.sync.Channel<Vec<ReadSend>>, done: std.sync.Sink<Vec<ReadSend>>,
+    wake: std.sync.Shared<std.sync.Atomic<bool>>, waker: std.sys.Waker) needs { std.sys.Net } {
+    if !enabled { return }
+    while (try jobs.recv()) is .Ok(batch) {
+        for job in mut batch {
+            let fd = std.os.from_raw(job.fd)
+            job.alive = send_plain(fd, mut job.bytes)
+            let _ = std.os.into_raw(move fd)
+        }
+        // The owner never lends another batch before taking this one.
+        if done.try_send(move batch) is .Err(_) { return }
+        wake_read_lane(wake, waker)
+    }
+}
+
+priv fn send_inline_read(mut c: Client, i: u64, mut active: Vec<u64>, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, tls.OpenSsl } fails { std.sys.IoError } {
+    if !transfer(mut c, true) { abandon_client(mut c) }
+    update_watch(mut c, mut poll)?
+    activate(mut active, mut c, i)
+}
+
 priv fn drain_read_lane(mut lane: ReadLane, replies: std.sync.Channel<ReadReply>,
     mut clients: Vec<Client>, mut active: Vec<u64>, slots: Map<u64, u64>,
     mut e: transactions.Engine, mut poll: std.sys.Poller)
@@ -264,7 +323,24 @@ priv fn drain_read_lane(mut lane: ReadLane, replies: std.sync.Channel<ReadReply>
     // reply. Clear even on an otherwise idle wake so the next request
     // cannot inherit a consumed notification.
     lane.wake.with { flag => flag.store(false, .Release) }
+    if lane.sending && lane.writer is .Some(w) && w.done.try_recv() is .Ok(batch) {
+        lane.sending = false
+        while (try batch.pop()) is .Ok(job) {
+            let .Some(i) = slots.lookup(job.id.pid.to_u64()) else { fail branches.Error.Corrupt }
+            if clients[i].conn_gen != job.id.connection || clients[i].req_gen != job.id.request ||
+                !(clients[i].query is .SendingRead) { fail branches.Error.Corrupt }
+            clients[i].query = .Complete
+            if job.alive && !clients[i].closing { clients[i].output = move job.bytes }
+            else { abandon_client(mut clients[i]) }
+            update_watch(mut clients[i], mut poll)?
+            activate(mut active, mut clients[i], i)
+        }
+        lane.batch = move batch
+    }
     if lane.outstanding == 0 { return }
+    // One handoff for a group of independent reads. A lone read or a
+    // busy sender stays on the reactor without another queue round trip.
+    let handoff = lane.outstanding > 1 && !lane.sending && lane.writer.is_some()
     for i in active {
         if clients[i].closing && clients[i].query is .Reading(req) {
             let id = ReadId { pid: clients[i].pid, connection: clients[i].conn_gen, request: req }
@@ -301,9 +377,26 @@ priv fn drain_read_lane(mut lane: ReadLane, replies: std.sync.Channel<ReadReply>
                 send_reply(mut clients[i], .{ results: [.Failure(.{ code: "XX000" })], notifications: move notes, state: .Idle })?
             } else { clients[i].output = pgwire.finish_read_wire(move bytes, notes)? }
         }
-        if !transfer(mut clients[i], true) { clients[i].closing = true; clients[i].output.clear(); discard(mut clients[i].stream) }
-        update_watch(mut clients[i], mut poll)?
-        activate(mut active, mut clients[i], i)
+        if handoff && !extended && clients[i].stream.is_none() {
+            let bytes = std.mem.replace(mut clients[i].output, std.bytes.Bytes.new())
+            lane.batch.push(.{ id, fd: clients[i].fd, bytes: move bytes })
+            clients[i].query = .SendingRead
+            continue
+        }
+        send_inline_read(mut clients[i], i, mut active, mut poll)?
+    }
+    // An outstanding scan may leave just one ready point. Avoid two
+    // channel transfers and a wakeup for that single send.
+    if lane.batch.len() == 1 {
+        let job = lane.batch.pop() ?? fail branches.Error.Corrupt
+        let i = slots.lookup(job.id.pid.to_u64()) ?? fail branches.Error.Corrupt
+        clients[i].query = .Complete
+        clients[i].output = move job.bytes
+        send_inline_read(mut clients[i], i, mut active, mut poll)?
+    } else if !lane.batch.is_empty() && lane.writer is .Some(w) {
+        let batch = std.mem.replace(mut lane.batch, [])
+        if w.jobs.try_send(move batch) is .Err(_) { fail branches.Error.Corrupt }
+        lane.sending = true
     }
 }
 

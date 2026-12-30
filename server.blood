@@ -1,12 +1,16 @@
 namespace zerolith
 
 @derive(Copy, Eq)
-priv enum Watch { Read, Write, Paused }
+priv enum Watch { Read, Write, Parked, Paused }
 
 // Complete still needs an admission pass: cancellation identifies a
 // backend, so a queued request cannot distinguish consecutive Queries.
 @derive(Copy)
-priv enum QueryState { Idle, Waiting, Copying, Complete, Reading(u64), Committing(u64) }
+priv enum QueryState { Idle, Waiting, Copying, Complete, Reading(u64), SendingRead, Committing(u64) }
+
+priv fn QueryState.inflight(q: QueryState) -> bool {
+    q is .Reading(_) || q is .SendingRead || q is .Committing(_)
+}
 
 @derive(Copy)
 priv enum StartupFailure { Busy, InvalidStore, NoMajority, InvalidTls, PublicSecret, PublicKeyFile }
@@ -36,7 +40,7 @@ priv fn Client.new(fd: i32, pid: u32, policy: pgwire.Encryption, until: u64) -> 
 
 priv fn Client.sending(c: Client) -> bool { sending(c.output, c.stream) }
 
-priv fn Client.abandon(mut c: Client) {
+priv fn abandon_client(mut c: Client) {
     c.closing = true
     c.output.clear()
     discard(mut c.stream)
@@ -469,15 +473,25 @@ priv fn needs_admission(c: Client) -> bool {
 // the executor drains this Query. A completed prefix can still be sent.
 priv fn update_watch(mut c: Client, mut poll: std.sys.Poller)
     needs { std.sys.Poll } fails { std.sys.IoError } {
-    let inflight = c.query is .Reading(_) || c.query is .Committing(_)
-    let paused = inflight || c.queued != 0 || needs_admission(c)
+    let paused = c.query.inflight() || c.queued != 0 || needs_admission(c)
     let next: Watch = if c.sending() { .Write } else if paused { .Paused } else { .Read }
+    // A queued query normally receives no more data until its reply.
+    // Keep the readable registration while logically paused. Only switch
+    // to an edge if another event (including FIN) would keep waking us.
+    if next is .Paused && !c.closing && (c.watch is .Read || c.watch is .Parked) && !c.notified {
+        c.watch = .Parked
+        return
+    }
+    if next is .Read && c.watch is .Parked {
+        c.watch = .Read
+        return
+    }
     if c.watch == next { return }
     // A reset must wake a blocked session and release its earlier locks.
     // Use an edge for paused reads so queued data or a FIN cannot spin.
     let interest = match next {
         .Write => std.sys.Interest.of(.Writable),
-        .Read => std.sys.Interest.of(.Readable),
+        .Read | .Parked => std.sys.Interest.of(.Readable),
         .Paused => std.sys.Interest.of(.Readable).with(.Edge),
     }
     std.sys.Poll.modify(mut poll, c.fd, .{ raw: c.pid.to_u64() }, interest)?
@@ -557,7 +571,7 @@ priv fn startup(mut c: Client, verifier: pgwire.Verifier, reserved: bool, securi
     }
     // Flush negotiation or 53300 before handing off the descriptor.
     if alive && c.sending() { alive = transfer(mut c, true) }
-    if !alive { c.abandon() }
+    if !alive { abandon_client(mut c) }
     .None
 }
 
@@ -611,10 +625,9 @@ priv fn service_clients(mut clients: Vec<Client>, mut active: Vec<u64>, mut slot
             update_watch(mut clients[i], mut poll)?
         } else if !clients[i].login.ready() && std.sys.Clock.now() >= clients[i].until {
             // The peer never read its refusal.
-            clients[i].abandon()
+            abandon_client(mut clients[i])
         }
-        if clients[i].closing && !clients[i].sending() &&
-            !(clients[i].query is .Reading(_)) && !(clients[i].query is .Committing(_)) {
+        if clients[i].closing && !clients[i].sending() && !clients[i].query.inflight() {
             refresh_meter(mut clients[i], mut e, true)?
             on_client_closed_read(mut read_lane, clients[i].pid, clients[i].conn_gen)
             close_client(mut clients[i], mut e, mut poll)
@@ -659,7 +672,7 @@ priv fn process_frame(mut c: Client, mut e: transactions.Engine, in_batch: bool 
         branches.Error.Unavailable => end_session(mut c, mut e, "57P03", "WAL majority unavailable")?,
         branches.Error.Invalid => reject_target(mut c, mut e)?,
         _ => {
-            c.abandon()
+            abandon_client(mut c)
             std.sys.Stdio.eprintln("zerolith: session closed on processing error")
         },
     }
@@ -680,16 +693,16 @@ priv fn service_frame(mut c: Client, mut e: transactions.Engine, in_batch: bool 
 // An incomplete frame stays readable. A complete one must survive a FIN
 // even if a different branch wins this turn.
 priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenSsl } {
-    if c.notified && !(c.watch is .Paused) {
+    if c.notified && (c.watch is .Read || c.watch is .Write) {
         c.notified = false
         let writing = c.watch is .Write
         if !transfer(mut c, writing) {
-            c.abandon()
+            abandon_client(mut c)
             return false
         }
     }
     if !c.closing && c.login.ready() && c.output.len() == 0 && c.queued == 0 &&
-        !(c.query is .Reading(_)) && !(c.query is .Committing(_)) {
+        !c.query.inflight() {
         // Only CopyDone admits the parsed rows for SQL execution.
         if c.query is .Copying {
             if !pgwire.copy_ends(c.input.view_of()) { return c.input.len() != 0 }
@@ -778,7 +791,7 @@ priv fn next_client(mut clients: Vec<Client>, active: Vec<u64>, deferred: bool, 
     let expired: Option<u64> = .None
     for i in active {
         if clients[i].closing || clients[i].queued == 0 || clients[i].output.len() != 0 ||
-            clients[i].query is .Reading(_) || clients[i].query is .Committing(_) ||
+            clients[i].query.inflight() ||
             (deferred && needs_admission(clients[i])) { continue }
         if wal_busy {
             if protected_wal {
@@ -839,7 +852,7 @@ priv fn oldest_client(clients: Vec<Client>, active: Vec<u64>, deferred: bool) ->
     for i in active {
         let c = clients[i]
         if c.closing || c.queued == 0 || c.output.len() != 0 ||
-            c.query is .Reading(_) || c.query is .Committing(_) ||
+            c.query.inflight() ||
             (deferred && needs_admission(c)) { continue }
         if best is .Some(j) && !earlier(clients, i, j) { continue }
         best = .Some(i)
@@ -907,7 +920,7 @@ priv fn poll_clients(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent
             if slots.lookup(event.token.raw) is .Some(i) {
                 activate(mut active, mut clients[i], i)
                 if event.error {
-                    clients[i].abandon()
+                    abandon_client(mut clients[i])
                 } else { clients[i].notified = true }
             }
         }
@@ -1083,6 +1096,10 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
     defer release_wal_lane(move wal_work, move wal_replies)
     let (read_lane, fast_read_work, scan_read_work, read_replies) = open_read_lane(replicated, system_poller)
     defer release_read_lane(move read_lane, move fast_read_work, move scan_read_work, move read_replies)
+    let (jobs, done, write_wake) = open_read_writer(mut read_lane)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Sink.release(move done)
+    defer std.sync.Shared.release_atomic(move write_wake)
     let wal_ctx = wal_worker_context(wal_lane)
     let r0 = read_worker_context(read_lane, 0)
     let r1 = read_worker_context(read_lane, 1)
@@ -1101,6 +1118,9 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
     let read_t3 = fork { run_read_worker(r3, read_waker, fast_read_work, scan_read_work, read_replies) }
     defer std.tasks.Task.join_ok(move read_t3)
     defer stop_read_lane(fast_read_work, scan_read_work)
+    let sender = fork { send_read_replies(r0.enabled, jobs, done, write_wake, read_waker) }
+    defer std.tasks.Task.join_ok(move sender)
+    defer std.sync.Channel.close(jobs)
     let pid = 1u32
     let deferred = false
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
@@ -1166,8 +1186,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             while index < active.len() {
                 let i = active[index]
                 if !deferred && clients[i].query is .Complete { clients[i].query = .Idle }
-                let done = !(clients[i].query is .Waiting) && !(clients[i].query is .Reading(_)) &&
-                    !(clients[i].query is .Committing(_)) && clients[i].output.len() == 0
+                let done = !(clients[i].query is .Waiting) && !clients[i].query.inflight() && clients[i].output.len() == 0
                 refresh_meter(mut clients[i], mut engine, done)?
                 if prepare(mut clients[i], turn) {
                     if try_service_client_frame(mut clients[i], mut engine, !replicated)? is .Some(true) {
@@ -1178,8 +1197,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                             sync_commits.push(.{ slot: i, tx_id })
                         }
                     }
-                } else if !(clients[i].query is .Waiting) && !(clients[i].query is .Reading(_)) &&
-                    !(clients[i].query is .Committing(_)) && clients[i].output.len() == 0 {
+                } else if !(clients[i].query is .Waiting) && !clients[i].query.inflight() && clients[i].output.len() == 0 {
                     refresh_meter(mut clients[i], mut engine, true)?
                 }
                 update_watch(mut clients[i], mut poll)?
@@ -1378,6 +1396,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
         service_background(mut admin, mut poll, mut engine, mut last_tick)?
     }
     wait_wal_lane_idle(mut wal_lane, wal_work, wal_replies, mut clients, mut active, slots, mut engine, mut poll)?
+    } // Join socket writers before closing any client descriptors.
     if std.mem.replace(mut slot, .None) is .Some(r) { close_client(mut r.client, mut engine, mut poll) }
     for i in 0..clients.len() {
         let _ = tick_meter(mut clients[i], mut engine, true) ?? false
@@ -1386,7 +1405,6 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
     clients.clear()
     // A clean stop has no outstanding work to charge on the next start.
     engine.settle_idle() ?? ()
-    }
 }
 
 
