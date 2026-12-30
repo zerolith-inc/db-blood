@@ -198,6 +198,8 @@ def controls(evidence):
     with tempfile.TemporaryDirectory() as tmp:
         for src in ROOT.glob("*.blood"):
             shutil.copy(src, tmp)
+        if (ROOT / "package.lock").exists():
+            shutil.copy(ROOT / "package.lock", tmp)
         shutil.copytree(ROOT / "pkg", Path(tmp, "pkg"))
         path = Path(tmp, "pkg/branches/views.blood")
         src = path.read_text()
