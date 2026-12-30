@@ -214,6 +214,32 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         assert left_cross.results[0] is .Rows { rows: lc_rows, .. } && lc_rows == [[.Some("321")]]
         let bad_scope = s.query_live(mut e, "SELECT count(*) FROM rna JOIN (rnb JOIN rnc ON rna.k = rnb.k) ON rnb.k = rnc.k")?
         assert bad_scope.results[0] is .Failure(serr) && serr.code == "42P01"
+        let mixed_cross_comma = s.query_live(mut e, "SELECT count(*) FROM rna CROSS JOIN rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k")?
+        assert mixed_cross_comma.results[0] is .Rows { rows: mcc_rows, .. } && mcc_rows == [[.Some("321")]]
+        let mixed_comma_cross = s.query_live(mut e, "SELECT count(*) FROM rnc, rna CROSS JOIN rnb WHERE rna.k = rnc.k AND rnb.k = rnc.k")?
+        assert mixed_comma_cross.results[0] is .Rows { rows: mcc2_rows, .. } && mcc2_rows == [[.Some("321")]]
+        let mixed_aliased_join = s.query_live(mut e, "SELECT count(*) FROM (rna CROSS JOIN rnb) AS ab(ak, av, bk, bv), rnc WHERE ab.ak = rnc.k AND ab.bk = rnc.k")?
+        assert mixed_aliased_join.results[0] is .Rows { rows: maj_rows, .. } && maj_rows == [[.Some("321")]]
+        let sublink_mixed_join = s.query_live(mut e, "SELECT (SELECT count(*) FROM rna CROSS JOIN rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k) FROM rna x LIMIT 1")?
+        assert sublink_mixed_join.results[0] is .Rows { rows: smj_rows, .. } && smj_rows == [[.Some("321")]]
+        let corr_sublink_mixed_join = s.query_live(mut e, "SELECT (SELECT count(*) FROM rna CROSS JOIN rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND rnc.k <= x.k) FROM rna x WHERE x.k <= 2 ORDER BY x.k")?
+        assert corr_sublink_mixed_join.results[0] is .Rows { rows: csmj_rows, .. } && csmj_rows == [[.Some("1")], [.Some("2")]]
+    }
+}
+
+@tag("native")
+test "wave5 derived subquery caching, join top-k heap, and wide CTE graphs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, """
+            CREATE TABLE rna(k int, av int);
+            CREATE TABLE rnb(k int, bv int);
+            INSERT INTO rna SELECT n, n * 10 FROM generate_series(1, 321) g(n);
+            INSERT INTO rnb SELECT n, n * 100 FROM generate_series(1, 321) g(n)
+            """)?
 
         let derived_sub = s.query_live(mut e, "SELECT count(*), min(sub_max) FROM (SELECT (SELECT max(k) FROM (SELECT k FROM rnb) d) AS sub_max FROM rna) q")?
         assert derived_sub.results[0] is .Rows { rows: ds_rows, .. } && ds_rows == [[.Some("321"), .Some("321")]]
@@ -256,25 +282,32 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         let cte_sql = "WITH RECURSIVE ${std.text.join(ctes, ", ")} SELECT v FROM c64"
         let cte_res = s.query_live(mut e, cte_sql)?
         assert cte_res.results[0] is .Rows { rows: cte_rows, .. } && cte_rows == [[.Some("64")]]
+    }
+}
 
-        // 1. Bind-only zero-demand scalar subqueries and LIMIT 0 never evaluate 0-row implicit aggregates.
-        let _ = s.query_live(mut e, "CREATE TABLE two_rows(k int); INSERT INTO two_rows VALUES (1), (2); CREATE TABLE zero_rows(k int)")?
-        let sub_div = s.query_live(mut e, "SELECT (SELECT 10 / count(*) FROM two_rows)")?
-        assert sub_div.results[0] is .Rows { rows: sd_rows, .. } && sd_rows == [[.Some("5")]]
-        let sub_empty_div = s.query_live(mut e, "SELECT (SELECT 10 / count(*) FROM zero_rows)")?
-        assert sub_empty_div.results[0] is .Failure(zerr) && zerr.code == "22012"
-        let lim0_div = s.query_live(mut e, "SELECT 10 / count(*) FROM two_rows LIMIT 0")?
-        assert lim0_div.results[0] is .Rows { rows: l0_rows, .. } && l0_rows.is_empty()
-        let lim0_bad = s.query_live(mut e, "SELECT k, 10 / count(*) FROM two_rows LIMIT 0")?
-        assert lim0_bad.results[0] is .Failure(gerr) && gerr.code == "42803"
+@tag("native")
+test "wave5 sliding window expressions, filtered frames, and window subqueries stay linear" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, """
+            CREATE TABLE rna(k int, av int);
+            CREATE TABLE rnb(k int, bv int);
+            INSERT INTO rna SELECT n, n * 10 FROM generate_series(1, 321) g(n);
+            INSERT INTO rnb SELECT n, n * 100 FROM generate_series(1, 321) g(n)
+            """)?
 
-        // 2. Sliding window aggregates over expressions (2,500 rows x 1,000-row frame = ~2.5M logical members).
         let _ = s.query_live(mut e, "CREATE TABLE win_expr(n int); INSERT INTO win_expr SELECT g FROM generate_series(1, 2500) g")?
         let win_sum = s.query_live(mut e, "SELECT s FROM (SELECT n, sum(n + 1) OVER (ORDER BY n ROWS BETWEEN 999 PRECEDING AND CURRENT ROW) AS s FROM win_expr) q WHERE n IN (1, 1000, 2500) ORDER BY n")?
         assert win_sum.results[0] is .Rows { rows: ws_rows, .. } &&
             ws_rows == [[.Some("2")], [.Some("501500")], [.Some("2001500")]]
 
-        // 3. Window PARTITION BY independent scalar subquery shares ScalarEffects and caches once.
+        let filt_win = s.query_live(mut e, "SELECT count(*) FILTER (WHERE k % 2 = 0) OVER (ORDER BY k ROWS BETWEEN 999 PRECEDING AND CURRENT ROW), sum(k) FILTER (WHERE k % 2 = 1) OVER (ORDER BY k ROWS BETWEEN 999 PRECEDING AND CURRENT ROW) FROM generate_series(1, 2500) g(k)")?
+        let .Rows { rows: fw_rows, .. } = filt_win.results[0] else { fail NotFound {} }
+        assert fw_rows.len() == 2500 && fw_rows[0] == [.Some("0"), .Some("1")] && fw_rows[2499] == [.Some("500"), .Some("1000000")]
+
         let _ = s.query_live(mut e, "BEGIN")?
         let win_doc = std.json.Value.parse(parser.parse("SELECT row_number() OVER (PARTITION BY (SELECT max(k) FROM rnb) ORDER BY k) FROM rna")?) ?? fail NotFound {}
         let win_sel = win_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
@@ -287,9 +320,74 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         let win_out = catalog_select_with(mut win_effects, win_data, win_sel, [], [], true)?
         assert win_out.rows.len() == 321 && win_out.rows[0] == [.Some("1")] && win_out.rows[320] == [.Some("321")]
         assert win_effects.scalar_cache.len() == 1
-        let _ = s.query_live(mut e, "COMMIT")?
 
-        // 4. Right-nested DISTINCT UNION tree deduplicates in one pass while preserving binary pairwise type rules.
+        let win_sub_sql = "SELECT (SELECT count(k) OVER () FROM rnb LIMIT 1) FROM rna"
+        let ws_doc = std.json.Value.parse(parser.parse(win_sub_sql)?) ?? fail NotFound {}
+        let ws_sel = ws_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
+        e.start_at(s.tx, 1)?
+        let ws_sources = write_sources(mut e, s, ws_sel)?
+        let ws_params = Parameters {}
+        let ws_data = query_data(mut e, s, ws_sel, ws_sources, false, mut ws_params)?
+        e.end_statement(s.tx)?
+        let ws_effects = ScalarEffects {}
+        let ws_out = catalog_select_with(mut ws_effects, ws_data, ws_sel, [], [], true)?
+        assert ws_out.rows.len() == 321 && ws_out.rows[0] == [.Some("321")] && ws_out.rows[320] == [.Some("321")]
+        assert ws_effects.scalar_cache.len() == 1
+
+        let named_win_sub_sql = "SELECT (SELECT sum(k) OVER w FROM rnb WINDOW w AS (ORDER BY k) LIMIT 1) FROM rna"
+        let nws_doc = std.json.Value.parse(parser.parse(named_win_sub_sql)?) ?? fail NotFound {}
+        let nws_sel = nws_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
+        e.start_at(s.tx, 1)?
+        let nws_sources = write_sources(mut e, s, nws_sel)?
+        let nws_params = Parameters {}
+        let nws_data = query_data(mut e, s, nws_sel, nws_sources, false, mut nws_params)?
+        e.end_statement(s.tx)?
+        let nws_effects = ScalarEffects {}
+        let nws_out = catalog_select_with(mut nws_effects, nws_data, nws_sel, [], [], true)?
+        assert nws_out.rows.len() == 321 && nws_out.rows[0] == [.Some("1")] && nws_out.rows[320] == [.Some("1")]
+        assert nws_effects.scalar_cache.len() == 1
+
+        let choice_cache_sql = "SELECT coalesce((SELECT max(k) FROM rnb), 0), (ARRAY[(SELECT min(k) FROM rnb)])[1] FROM rna"
+        let cc_doc = std.json.Value.parse(parser.parse(choice_cache_sql)?) ?? fail NotFound {}
+        let cc_sel = cc_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
+        e.start_at(s.tx, 1)?
+        let cc_sources = write_sources(mut e, s, cc_sel)?
+        let cc_params = Parameters {}
+        let cc_data = query_data(mut e, s, cc_sel, cc_sources, false, mut cc_params)?
+        e.end_statement(s.tx)?
+        let cc_effects = ScalarEffects {}
+        let cc_out = catalog_select_with(mut cc_effects, cc_data, cc_sel, [], [], true)?
+        assert cc_out.rows.len() == 321 && cc_out.rows[0] == [.Some("321"), .Some("1")] && cc_out.rows[320] == [.Some("321"), .Some("1")]
+        assert cc_effects.scalar_cache.len() == 2
+        let _ = s.query_live(mut e, "COMMIT")?
+    }
+}
+
+@tag("native")
+test "wave5 union deduplication, exists demand, and aggregate scope levels" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, """
+            CREATE TABLE rna(k int, av int);
+            CREATE TABLE rnb(k int, bv int);
+            INSERT INTO rna SELECT n, n * 10 FROM generate_series(1, 321) g(n);
+            INSERT INTO rnb SELECT n, n * 100 FROM generate_series(1, 321) g(n);
+            CREATE TABLE two_rows(k int); INSERT INTO two_rows VALUES (1), (2);
+            CREATE TABLE zero_rows(k int)
+            """)?
+
+        let sub_div = s.query_live(mut e, "SELECT (SELECT 10 / count(*) FROM two_rows)")?
+        assert sub_div.results[0] is .Rows { rows: sd_rows, .. } && sd_rows == [[.Some("5")]]
+        let sub_empty_div = s.query_live(mut e, "SELECT (SELECT 10 / count(*) FROM zero_rows)")?
+        assert sub_empty_div.results[0] is .Failure(zerr) && zerr.code == "22012"
+        let lim0_div = s.query_live(mut e, "SELECT 10 / count(*) FROM two_rows LIMIT 0")?
+        assert lim0_div.results[0] is .Rows { rows: l0_rows, .. } && l0_rows.is_empty()
+        let lim0_bad = s.query_live(mut e, "SELECT k, 10 / count(*) FROM two_rows LIMIT 0")?
+        assert lim0_bad.results[0] is .Failure(gerr) && gerr.code == "42803"
+
         let right_union = "SELECT k + 470 FROM rna WHERE k <= 50"
         let u_idx = 47u64
         while u_idx > 0 {
@@ -305,7 +403,6 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         assert lu_unknown_ok.results[0] is .Rows { rows: lu_rows, .. } &&
             lu_rows == [[.Some("1")], [.Some("2")], [.Some("3")]]
 
-        // 5. Multiple independent self-recursive CTEs reuse precomputed dependency edges.
         let rec_ctes: Vec<str> = []
         let rec_sums: Vec<str> = []
         for idx in 1..17 {
@@ -316,8 +413,6 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         let rec_res = s.query_live(mut e, rec_sql)?
         assert rec_res.results[0] is .Rows { rows: rec_rows, .. } && rec_rows == [[.Some("48")]]
 
-        // 6. Deterministic UNION with VALUES arm caches once across outer rows, recursive CTE inside EXISTS stops on seed demand,
-        // and unexecuted subqueries still enforce SELECT DISTINCT ... ORDER BY (42P10).
         let _ = s.query_live(mut e, "BEGIN")?
         let uv_doc = std.json.Value.parse(parser.parse("SELECT EXISTS(SELECT k FROM rnb UNION VALUES (1)) FROM rna")?) ?? fail NotFound {}
         let uv_sel = uv_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
@@ -399,6 +494,30 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         assert rec_outer_real_agg.results[0] is .Rows { rows: rora_rows, .. } &&
             rora_rows == [[.Some("1")]]
 
+        let _ = s.query_live(mut e, "CREATE TABLE corr_o(k int); INSERT INTO corr_o VALUES (1), (2), (10), (20); CREATE TABLE corr_i(k int); INSERT INTO corr_i VALUES (1), (2)")?
+        let corr_agg = s.query_live(mut e, "SELECT corr_o.k, (SELECT sum(corr_i.k + corr_o.k) FROM corr_i) FROM corr_o WHERE corr_o.k >= 10 ORDER BY corr_o.k")?
+        assert corr_agg.results[0] is .Rows { rows: ca_rows, .. } && ca_rows == [[.Some("10"), .Some("23")], [.Some("20"), .Some("43")]]
+        let corr_in_agg = s.query_live(mut e, "SELECT corr_o.k, (SELECT count(corr_o.k IN (SELECT corr_i.k)) FROM corr_i) FROM corr_o WHERE corr_o.k <= 2 ORDER BY corr_o.k")?
+        assert corr_in_agg.results[0] is .Rows { rows: cia_rows, .. } && cia_rows == [[.Some("1"), .Some("2")], [.Some("2"), .Some("2")]]
+        let filt_group_sum = s.query_live(mut e, "SELECT sum(k) FILTER (WHERE k = 1) FROM generate_series(1, 2) g(k)")?
+        assert filt_group_sum.results[0] is .Rows { rows: fgs_rows, .. } && fgs_rows == [[.Some("1")]]
+
+        let agg_in_hit = s.query_live(mut e, "SELECT count(*) IN (SELECT k FROM rna) FROM rna")?
+        assert agg_in_hit.results[0] is .Rows { rows: aih_rows, .. } && aih_rows == [[.Some("t")]]
+        let agg_in_miss = s.query_live(mut e, "SELECT count(*) IN (SELECT k FROM rna WHERE k < 10) FROM rna")?
+        assert agg_in_miss.results[0] is .Rows { rows: aim_rows, .. } && aim_rows == [[.Some("f")]]
+        let agg_in_volatile = s.query_live(mut e, "SELECT count(*) IN (SELECT k FROM corr_i WHERE clock_timestamp() IS NOT NULL) FROM corr_i")?
+        assert agg_in_volatile.results[0] is .Rows { rows: aiv_rows, .. } && aiv_rows == [[.Some("t")]]
+    }
+}
+
+@tag("native")
+test "wave5 recursive CTE streaming, subquery caching, and static join hash reuse" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
         let _ = s.query_live(mut e, "BEGIN")?
         let direct_cache_sql = "WITH RECURSIVE r(n) AS (SELECT n FROM generate_series(1, 1000) g(n) UNION ALL SELECT n + (SELECT x FROM generate_series(1, 1000) q(x) WHERE x = 1000) FROM r) SELECT n FROM r LIMIT 2000"
         let dc_doc = std.json.Value.parse(parser.parse(direct_cache_sql)?) ?? fail NotFound {}
@@ -438,44 +557,7 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         let gc_out = catalog_select_with(mut gc_effects, gc_data, gc_sel, [], [], true)?
         assert gc_out.rows == [[.Some("201"), .Some("200001")]]
         assert gc_effects.scalar_cache.len() == 1
-
-        let win_sub_sql = "SELECT (SELECT count(k) OVER () FROM rnb LIMIT 1) FROM rna"
-        let ws_doc = std.json.Value.parse(parser.parse(win_sub_sql)?) ?? fail NotFound {}
-        let ws_sel = ws_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
-        e.start_at(s.tx, 1)?
-        let ws_sources = write_sources(mut e, s, ws_sel)?
-        let ws_params = Parameters {}
-        let ws_data = query_data(mut e, s, ws_sel, ws_sources, false, mut ws_params)?
-        e.end_statement(s.tx)?
-        let ws_effects = ScalarEffects {}
-        let ws_out = catalog_select_with(mut ws_effects, ws_data, ws_sel, [], [], true)?
-        assert ws_out.rows.len() == 321 && ws_out.rows[0] == [.Some("321")] && ws_out.rows[320] == [.Some("321")]
-        assert ws_effects.scalar_cache.len() == 1
-
-        let named_win_sub_sql = "SELECT (SELECT sum(k) OVER w FROM rnb WINDOW w AS (ORDER BY k) LIMIT 1) FROM rna"
-        let nws_doc = std.json.Value.parse(parser.parse(named_win_sub_sql)?) ?? fail NotFound {}
-        let nws_sel = nws_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
-        e.start_at(s.tx, 1)?
-        let nws_sources = write_sources(mut e, s, nws_sel)?
-        let nws_params = Parameters {}
-        let nws_data = query_data(mut e, s, nws_sel, nws_sources, false, mut nws_params)?
-        e.end_statement(s.tx)?
-        let nws_effects = ScalarEffects {}
-        let nws_out = catalog_select_with(mut nws_effects, nws_data, nws_sel, [], [], true)?
-        assert nws_out.rows.len() == 321 && nws_out.rows[0] == [.Some("1")] && nws_out.rows[320] == [.Some("1")]
-        assert nws_effects.scalar_cache.len() == 1
         let _ = s.query_live(mut e, "COMMIT")?
-
-        let mixed_cross_comma = s.query_live(mut e, "SELECT count(*) FROM rna CROSS JOIN rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k")?
-        assert mixed_cross_comma.results[0] is .Rows { rows: mcc_rows, .. } && mcc_rows == [[.Some("321")]]
-        let mixed_comma_cross = s.query_live(mut e, "SELECT count(*) FROM rnc, rna CROSS JOIN rnb WHERE rna.k = rnc.k AND rnb.k = rnc.k")?
-        assert mixed_comma_cross.results[0] is .Rows { rows: mcc2_rows, .. } && mcc2_rows == [[.Some("321")]]
-        let mixed_aliased_join = s.query_live(mut e, "SELECT count(*) FROM (rna CROSS JOIN rnb) AS ab(ak, av, bk, bv), rnc WHERE ab.ak = rnc.k AND ab.bk = rnc.k")?
-        assert mixed_aliased_join.results[0] is .Rows { rows: maj_rows, .. } && maj_rows == [[.Some("321")]]
-        let sublink_mixed_join = s.query_live(mut e, "SELECT (SELECT count(*) FROM rna CROSS JOIN rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k) FROM rna x LIMIT 1")?
-        assert sublink_mixed_join.results[0] is .Rows { rows: smj_rows, .. } && smj_rows == [[.Some("321")]]
-        let corr_sublink_mixed_join = s.query_live(mut e, "SELECT (SELECT count(*) FROM rna CROSS JOIN rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND rnc.k <= x.k) FROM rna x ORDER BY x.k LIMIT 2")?
-        assert corr_sublink_mixed_join.results[0] is .Rows { rows: csmj_rows, .. } && csmj_rows == [[.Some("1")], [.Some("2")]]
 
         let _ = s.query_live(mut e, "CREATE TABLE rec_edge(src int, dst int); INSERT INTO rec_edge SELECT g, g + 1 FROM generate_series(1, 300) g; CREATE TABLE rec_one(m int); INSERT INTO rec_one VALUES (1)")?
         let _ = s.query_live(mut e, "BEGIN")?
@@ -508,37 +590,5 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         assert rfan_out.rows == [[.Some("63"), .Some("63")]]
         assert rfan_effects.static_joins.len() == 1
         let _ = s.query_live(mut e, "COMMIT")?
-
-        // Correlated aggregate referencing both inner and outer columns belongs to the inner SELECT.
-        let _ = s.query_live(mut e, "CREATE TABLE corr_o(k int); INSERT INTO corr_o VALUES (10), (20); CREATE TABLE corr_i(k int); INSERT INTO corr_i VALUES (1), (2)")?
-        let corr_agg = s.query_live(mut e, "SELECT corr_o.k, (SELECT sum(corr_i.k + corr_o.k) FROM corr_i) FROM corr_o ORDER BY corr_o.k")?
-        assert corr_agg.results[0] is .Rows { rows: ca_rows, .. } && ca_rows == [[.Some("10"), .Some("23")], [.Some("20"), .Some("43")]]
-
-        // Outer aggregate in the test expression of an IN sublink aggregates the outer SELECT.
-        let agg_in_hit = s.query_live(mut e, "SELECT count(*) IN (SELECT k FROM rna) FROM rna")?
-        assert agg_in_hit.results[0] is .Rows { rows: aih_rows, .. } && aih_rows == [[.Some("t")]]
-        let agg_in_miss = s.query_live(mut e, "SELECT count(*) IN (SELECT k FROM rna WHERE k < 10) FROM rna")?
-        assert agg_in_miss.results[0] is .Rows { rows: aim_rows, .. } && aim_rows == [[.Some("f")]]
-
-        // COALESCE / ARRAY[...] forward ScalarEffects so deterministic uncorrelated subqueries cache once.
-        let _ = s.query_live(mut e, "BEGIN")?
-        let choice_cache_sql = "SELECT coalesce((SELECT max(k) FROM rnb), 0), (ARRAY[(SELECT min(k) FROM rnb)])[1] FROM rna"
-        let cc_doc = std.json.Value.parse(parser.parse(choice_cache_sql)?) ?? fail NotFound {}
-        let cc_sel = cc_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
-        e.start_at(s.tx, 1)?
-        let cc_sources = write_sources(mut e, s, cc_sel)?
-        let cc_params = Parameters {}
-        let cc_data = query_data(mut e, s, cc_sel, cc_sources, false, mut cc_params)?
-        e.end_statement(s.tx)?
-        let cc_effects = ScalarEffects {}
-        let cc_out = catalog_select_with(mut cc_effects, cc_data, cc_sel, [], [], true)?
-        assert cc_out.rows.len() == 321 && cc_out.rows[0] == [.Some("321"), .Some("1")] && cc_out.rows[320] == [.Some("321"), .Some("1")]
-        assert cc_effects.scalar_cache.len() == 2
-        let _ = s.query_live(mut e, "COMMIT")?
-
-        // Filtered sliding window SUM / COUNT over 2,500 rows with 999 PRECEDING stays O(N) without 54000.
-        let filt_win = s.query_live(mut e, "SELECT count(*) FILTER (WHERE k % 2 = 0) OVER (ORDER BY k ROWS BETWEEN 999 PRECEDING AND CURRENT ROW), sum(k) FILTER (WHERE k % 2 = 1) OVER (ORDER BY k ROWS BETWEEN 999 PRECEDING AND CURRENT ROW) FROM generate_series(1, 2500) g(k)")?
-        let .Rows { rows: fw_rows, .. } = filt_win.results[0] else { fail NotFound {} }
-        assert fw_rows.len() == 2500 && fw_rows[0] == [.Some("0"), .Some("1")] && fw_rows[2499] == [.Some("500"), .Some("1000000")]
     }
 }
