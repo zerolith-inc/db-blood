@@ -5,7 +5,8 @@ versions under the database borrow. The transaction owner has already
 checked locks, predicates, isolation, credentials and budgets. The database
 validates the live branches, actors and cumulative charges in order.
 Each worker can now sort and coalesce a private edit and encode its record
-using the assigned version. Workers borrow the immutable write slice.
+using the assigned version. Workers borrow the immutable write slice and the published catalog to
+resolve references to wide values.
 They own neither the database nor the journal.
 
 At least two writes with 64 or more changes each and at least two scheduler
