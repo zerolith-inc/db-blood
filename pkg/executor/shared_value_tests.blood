@@ -1,0 +1,75 @@
+namespace executor
+
+priv fn seeded_payload(width: u64, seed: u64) -> str fails { std.Malformed } {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let rng = std.rand.seeded(seed)
+    let data = Vec.with_capacity_u8(width)
+    for _ in 0..width { data.push(alphabet.byte(rng.below(62))) }
+    std.text.from_utf8(data)?
+}
+
+@tag("live")
+test "point SQL UPDATE bounds WAL growth and preserves full logical values and charges" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        for width in [0u64, 4096, 65536] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = tmp.join("db")?
+            std.sys.Fs.make_dir_all(path)?
+            let wal = "$path/log2-0/wal.v2"
+            let original = seeded_payload(width, 35)?
+            let replacement = seeded_payload(std.num.max(1u64, width), 36)?
+            let update = "UPDATE items SET v=v+1 WHERE k=1"
+            // Meter v2 includes 14 header bytes, 8 key bytes, the key-change
+            // flag, two bytes of arity, two int4 cells and a framed text cell.
+            let full = 51 + width
+            let total = full + 51 + replacement.len()
+            let child = {
+                let e = open_engine(path, .Create)?
+                defer transactions.Engine.close(move e)
+                let setup = Session.new(0)
+                diff_query(mut e, mut setup, 1, "CREATE TABLE items(k int PRIMARY KEY,v int,payload text)")?
+                diff_query(mut e, mut setup, 2, "INSERT INTO items VALUES(1,0,'$original')")?
+                diff_query(mut e, mut setup, 3, update)?
+                let branch = e.manage(4, .Fork { branch: 0, at: .Head, name: [1] })?
+                let writer = Session.new(branch)
+                let before = std.sys.Fs.stat(wal)?.len
+                for i in 0..32 {
+                    assert writer.query(mut e, 5 + i, update)?.results == [.Command("UPDATE 1")]
+                }
+                let growth = std.sys.Fs.stat(wal)?.len - before
+                assert growth > 0 && growth <= 32 * 256
+                assert writer.committed_cost() == cost(32, 32 * full)
+
+                let work = e.set_work_budget("p", .{ write_bytes: .Some(full - 1) })?
+                let charged = Session.for_work(branch, work)
+                assert charged.query(mut e, 37, update)?.results == [.Failure(.{ code: "53400" })]
+                assert e.work_usage(work)?.spent == cost(0,0)
+                let _ = e.set_work_budget("p", .{ write_bytes: .Some(full) })?
+                let .Rows { rows, .. } = charged.query(mut e, 38, "$update RETURNING v,payload")?.results[0] else { fail NotFound {} }
+                assert rows == [[.Some("34"),.Some(original.clone())]]
+                assert e.work_usage(work)?.spent == cost(1,full)
+                let diff = changes(mut e, 39, .Branch { id: 0, at: .Head }, .Branch { id: branch, at: .Head })?
+                assert diff.lhs == std.json.Value.parse("[]")?
+                assert diff.rhs == std.json.Value.parse("[[\"update\",\"items\",[1,1,\"$original\"],[1,34,\"$original\"]]]")?
+
+                let _ = e.set_work_budget("p", .{ write_bytes: .Some(total) })?
+                let prior = std.sys.Fs.stat(wal)?.len
+                diff_query(mut e, mut charged, 40, "UPDATE items SET v=v+1,payload='$replacement' WHERE k=1")?
+                let changed = std.sys.Fs.stat(wal)?.len - prior
+                assert changed >= replacement.len() && changed <= replacement.len() + 256
+                assert e.work_usage(work)?.spent == cost(2,total)
+                branch
+            }
+            let e = open_engine(path, .Recover)?
+            defer transactions.Engine.close(move e)
+            let work = e.set_work_budget("p", .{ write_bytes: .Some(total) })?
+            assert e.work_usage(work)?.spent == cost(2,total)
+            let s = Session.new(child)
+            let .Rows { rows, .. } = s.query(mut e, 41, "SELECT v,payload FROM items WHERE k=1")?.results[0] else { fail NotFound {} }
+            assert rows == [[.Some("35"),.Some(replacement.clone())]]
+            let diff = changes(mut e, 42, .Branch { id: 0, at: .Head }, .Branch { id: child, at: .Head })?
+            assert diff.rhs == std.json.Value.parse("[[\"update\",\"items\",[1,1,\"$original\"],[1,35,\"$replacement\"]]]")?
+        }
+    }
+}

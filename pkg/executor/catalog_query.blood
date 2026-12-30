@@ -141,9 +141,11 @@ priv fn flatten_catalog_settings(mut out: Vec<SettingChange>, mut rows: CatalogR
     for ch in move tail { out.push(move ch) }
 }
 
+priv struct HeapProbeBest { empty: bool = false, len: u64 = std.u64.MAX, map_key: u64 = 0, ord_key: str = "" }
+
 priv fn try_heap_eq_pair(mut effects: ScalarEffects, data: CatalogData, loc: i32, local_cols: [CatalogColumn], combined: [CatalogColumn],
     outer: [CatalogColumn], row: [Option<str>], side_a: std.json.Value, side_b: std.json.Value,
-    mut best: Option<Vec<u64>>) {
+    mut best: HeapProbeBest) {
     if !outer.is_empty() && row.is_empty() { return }
     let .Ok(col_a) = try side_a.get("ColumnRef") else { return }
     let lhs_opt: Option<Scalar> = try catalog_column(combined, col_a)
@@ -158,7 +160,7 @@ priv fn try_heap_eq_pair(mut effects: ScalarEffects, data: CatalogData, loc: i32
     let eval_opt: Option<Option<str>> = try catalog_eval(data, outer, row, rhs)
     let .Some(raw_val) = eval_opt else { return }
     if raw_val.is_none() {
-        best = .Some([])
+        best = .{ empty: true, len: 0 }
         return
     }
     let rhs_val: Option<str> = .None
@@ -168,7 +170,7 @@ priv fn try_heap_eq_pair(mut effects: ScalarEffects, data: CatalogData, loc: i32
         let conv_opt: Option<Option<str>> = try catalog_value(705, raw_val, lhs.field.oid, 0, data.time_zone)
         let .Some(conv) = conv_opt else { return }
         if conv.is_none() {
-            best = .Some([])
+            best = .{ empty: true, len: 0 }
             return
         }
         rhs_val = conv
@@ -194,21 +196,26 @@ priv fn try_heap_eq_pair(mut effects: ScalarEffects, data: CatalogData, loc: i32
         effects.heap_indexes.insert(map_key, move index)
     }
     let .Some(idx_map) = effects.heap_indexes.get_view(map_key) else { return }
-    let matches_view: [u64] = if idx_map.get_view(ord_key) is .Some(v) { v[..] } else { [] }
-    if best is .Some(prev) && matches_view.len >= prev.len() { return }
-    best = .Some(matches_view.to_vec())
+    let m_len = if idx_map.get_view(ord_key) is .Some(v) { v.len() } else { 0u64 }
+    if m_len == 0 {
+        best = .{ empty: true, len: 0 }
+        return
+    }
+    if m_len < best.len {
+        best = .{ len: m_len, map_key, ord_key: move ord_key }
+    }
 }
 
 priv fn scan_heap_probe(mut effects: ScalarEffects, data: CatalogData, loc: i32, local_cols: [CatalogColumn], combined: [CatalogColumn],
-    outer: [CatalogColumn], row: [Option<str>], node: std.json.Value, mut best: Option<Vec<u64>>) {
-    if best is .Some(cur) && cur.is_empty() { return }
+    outer: [CatalogColumn], row: [Option<str>], node: std.json.Value, mut best: HeapProbeBest) {
+    if best.empty { return }
     if (try node.get("BoolExpr")) is .Ok(group) {
         if (attribute(group, "boolop") ?? "") != "AND_EXPR" { return }
         let .Ok(args) = try group.get("args") else { return }
         for i in 0..args.len() {
             if (try args.at(i)) is .Ok(arg) {
                 scan_heap_probe(mut effects, data, loc, local_cols, combined, outer, row, arg, mut best)
-                if best is .Some(cur) && cur.is_empty() { return }
+                if best.empty { return }
             }
         }
         return
@@ -220,7 +227,7 @@ priv fn scan_heap_probe(mut effects: ScalarEffects, data: CatalogData, loc: i32,
     let .Ok(lexpr) = try op.get("lexpr") else { return }
     let .Ok(rexpr) = try op.get("rexpr") else { return }
     try_heap_eq_pair(mut effects, data, loc, local_cols, combined, outer, row, lexpr, rexpr, mut best)
-    if best is .Some(cur) && cur.is_empty() { return }
+    if best.empty { return }
     try_heap_eq_pair(mut effects, data, loc, local_cols, combined, outer, row, rexpr, lexpr, mut best)
 }
 
@@ -228,9 +235,12 @@ priv fn heap_probe_matches(mut effects: ScalarEffects, data: CatalogData, loc: i
     row: [Option<str>], node: std.json.Value) -> Option<Vec<u64>> {
     let combined = local_cols.to_vec()
     for col in outer { combined.push(col.clone()) }
-    let best: Option<Vec<u64>> = .None
+    let best = HeapProbeBest {}
     scan_heap_probe(mut effects, data, loc, local_cols, combined, outer, row, node, mut best)
-    best
+    if best.empty { return .Some([]) }
+    if best.len == std.u64.MAX { return .None }
+    let .Some(idx_map) = effects.heap_indexes.get_view(best.map_key) else { return .None }
+    if idx_map.get_view(best.ord_key) is .Some(v) { .Some(v[..].to_vec()) } else { .Some([]) }
 }
 
 priv fn simple_range_node(node: std.json.Value) -> bool {
@@ -682,7 +692,7 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             for expr in mut values { plan_sublinks(data, columns, mut expr) }
         }
         let planned = false
-        if rest.len >= 2 && !has_sublink_or_volatile(filters) && !contains_set_config(filters) && plain_ranges(query,rest.len+1) {
+        if rest.len >= 2 && plain_ranges(query, rest.len + 1) {
             let ready_filters = Scalar { field: filters.field.clone(), op: .And }
             collect_ready_conjuncts(filters.clone(), columns.len(), mut ready_filters)
             planned = connected_join(mut effects, data, mut input, rest, columns, ready_filters)?
@@ -1316,29 +1326,29 @@ priv fn record_source_limit(mut plans: Map<i32, Option<u64>>, pos: i32, cap: Opt
 }
 
 priv fn collect_sublink_limits(data: CatalogData, node: std.json.Value, has_outer: bool,
-    ctes: Vec<str>, mut plans: Map<i32, Option<u64>>) fails { NotFound } {
+    mut ctes: Set<str>, mut plans: Map<i32, Option<u64>>) fails { NotFound } {
     if node.is_array() {
-        for i in 0..node.len() { collect_sublink_limits(data, node.at_view(i) ?? fail NotFound {}, has_outer, ctes, mut plans)? }
+        for i in 0..node.len() { collect_sublink_limits(data, node.at_view(i) ?? fail NotFound {}, has_outer, mut ctes, mut plans)? }
         return
     }
     let .Object { keys, .. } = node else { return }
     if node.get_view("SubLink") is .Some(link) {
-        if link.get_view("testexpr") is .Some(te) { collect_sublink_limits(data, te, has_outer, ctes, mut plans)? }
+        if link.get_view("testexpr") is .Some(te) { collect_sublink_limits(data, te, has_outer, mut ctes, mut plans)? }
         if (try link.get("subselect")) is .Ok(sub) && (try sub.get("SelectStmt")) is .Ok(sub_sel) {
             let kind = attribute(link, "subLinkType") ?? ""
             let (sub_cap, sub_ex): (Option<u64>, bool) = if kind == "EXISTS_SUBLINK" { (.Some(1u64), true) }
                 else if kind == "EXPR_SUBLINK" { (.Some(2u64), false) } else { (.None, false) }
-            collect_select_limits(data, sub_sel, sub_cap, sub_ex, has_outer, ctes, false, mut plans)?
+            collect_select_limits(data, sub_sel, sub_cap, sub_ex, has_outer, mut ctes, false, mut plans)?
         }
         return
     }
     for i in 0..keys.len() {
-        if node.get_view(keys.get(i)) is .Some(child) { collect_sublink_limits(data, child, has_outer, ctes, mut plans)? }
+        if node.get_view(keys.get(i)) is .Some(child) { collect_sublink_limits(data, child, has_outer, mut ctes, mut plans)? }
     }
 }
 
 priv fn collect_from_limits(data: CatalogData, item: std.json.Value, cap: Option<u64>,
-    has_outer: bool, ctes: Vec<str>, mut plans: Map<i32, Option<u64>>) fails { NotFound } {
+    has_outer: bool, mut ctes: Set<str>, mut plans: Map<i32, Option<u64>>) fails { NotFound } {
     if (try item.get("RangeVar")) is .Ok(var) {
         let schema = attribute(var, "schemaname") ?? ""
         let name = attribute(var, "relname") ?? ""
@@ -1349,13 +1359,13 @@ priv fn collect_from_limits(data: CatalogData, item: std.json.Value, cap: Option
     } else if (try item.get("RangeSubselect")) is .Ok(sub) {
         let lat = (try sub.get("lateral")) is .Ok(f) && f.as_bool() == .Some(true)
         if (try sub.get("subquery")) is .Ok(sq) && (try sq.get("SelectStmt")) is .Ok(child) {
-            collect_select_limits(data, child, cap, false, has_outer || lat, ctes, false, mut plans)?
+            collect_select_limits(data, child, cap, false, has_outer || lat, mut ctes, false, mut plans)?
         }
     } else if (try item.get("JoinExpr")) is .Ok(join) {
-        if join.get_view("larg") is .Some(la) { collect_from_limits(data, la, .None, has_outer, ctes, mut plans)? }
-        if join.get_view("rarg") is .Some(ra) { collect_from_limits(data, ra, .None, has_outer, ctes, mut plans)? }
-        if join.get_view("quals") is .Some(q) { collect_sublink_limits(data, q, true, ctes, mut plans)? }
-    } else { collect_sublink_limits(data, item, true, ctes, mut plans)? }
+        if join.get_view("larg") is .Some(la) { collect_from_limits(data, la, .None, has_outer, mut ctes, mut plans)? }
+        if join.get_view("rarg") is .Some(ra) { collect_from_limits(data, ra, .None, has_outer, mut ctes, mut plans)? }
+        if join.get_view("quals") is .Some(q) { collect_sublink_limits(data, q, true, mut ctes, mut plans)? }
+    } else { collect_sublink_limits(data, item, true, mut ctes, mut plans)? }
 }
 
 priv fn unfiltered_select_limit(data: CatalogData, sel: std.json.Value, demand: Option<u64>,
@@ -1366,13 +1376,17 @@ priv fn unfiltered_select_limit(data: CatalogData, sel: std.json.Value, demand: 
         sel.get_view("havingClause").is_some() || sel.get_view("distinctClause").is_some() ||
         sel.get_view("windowClause").is_some() || (attribute(sel, "limitOption") ?? "") == "LIMIT_OPTION_WITH_TIES" ||
         json_mentions_set_config(sel, false) { return .None }
+    let .Some(source) = from.at_view(0) else { return .None }
     let targets = sel.get("targetList") ?? std.json.Value.Null
-    if !non_expanding_target(targets) || (has_outer && json_has_sublink(targets)) { return .None }
+    if !non_expanding_target(targets) ||
+        (json_has_sublink(targets) && (has_outer || !range_binds_without_outer_agg(data, sel, source, true, [], false))) {
+        return .None
+    }
     let bounds: Option<(Option<u64>, u64)> = try query_page_bounds(data, sel)
     let .Some((p_lim, p_off)) = bounds else { return .None }
     let sorts = sel.get("sortClause") ?? std.json.Value.Null
     if sel.get_view("sortClause").is_some() && !(for_exists && sel.get_view("limitOffset").is_none() &&
-        p_lim.is_none() && non_expanding_target(sorts) && !json_has_sublink(sorts) && !json_mentions_set_config(sorts, true)) {
+        non_expanding_target(sorts) && !json_has_sublink(sorts) && !json_mentions_set_config(sorts, true)) {
         return .None
     }
     if demand == .Some(0) || p_lim == .Some(0) { return .Some(0) }
@@ -1387,39 +1401,45 @@ priv fn unfiltered_select_limit(data: CatalogData, sel: std.json.Value, demand: 
 }
 
 priv fn collect_select_limits(data: CatalogData, sel: std.json.Value, demand: Option<u64>,
-    for_exists: bool, has_outer: bool, ctes: Vec<str>, skip_with: bool, mut plans: Map<i32, Option<u64>>) fails { NotFound } {
-    let local_ctes = ctes.clone()
+    for_exists: bool, has_outer: bool, mut ctes: Set<str>, skip_with: bool, mut plans: Map<i32, Option<u64>>) fails { NotFound } {
     if !skip_with && (try sel.get("withClause")) is .Ok(clause) {
         let recursive = (try clause.get("recursive")) is .Ok(f) && f.as_bool() == .Some(true)
         let list = clause.get("ctes")?
-        if recursive {
-            for i in 0..list.len() { local_ctes.push(attribute(list.at(i)?.get("CommonTableExpr")?, "ctename")?) }
-            for i in 0..list.len() {
-                collect_select_limits(data, list.at(i)?.get("CommonTableExpr")?.get("ctequery")?.get("SelectStmt")?, .None, false, false, local_ctes, false, mut plans)?
+        let added: Vec<str> = []
+        let step_res: Result<(), NotFound> = try {
+            if recursive {
+                for i in 0..list.len() {
+                    let cname = attribute(list.at(i)?.get("CommonTableExpr")?, "ctename")?
+                    if ctes.insert(cname.clone()) { added.push(move cname) }
+                }
+                for i in 0..list.len() {
+                    collect_select_limits(data, list.at(i)?.get("CommonTableExpr")?.get("ctequery")?.get("SelectStmt")?, .None, false, false, mut ctes, false, mut plans)?
+                }
+            } else {
+                let body_cap = unfiltered_select_limit(data, sel, demand, for_exists, has_outer)
+                let sole_cte: str = if body_cap.is_some() && sel.get("fromClause")?.at(0)?.get_view("RangeVar") is .Some(fv) &&
+                    (attribute(fv, "schemaname") ?? "").is_empty() { attribute(fv, "relname")? } else { "" }
+                let targets = sel.get("targetList") ?? std.json.Value.Null
+                let sorts = sel.get("sortClause") ?? std.json.Value.Null
+                for i in 0..list.len() {
+                    let cte = list.at(i)?.get("CommonTableExpr")?
+                    let cname = attribute(cte, "ctename")?
+                    let cq = cte.get("ctequery")?.get("SelectStmt")?
+                    let pass_cap: Option<u64> = if !cname.is_empty() && sole_cte == cname &&
+                        (attribute(cte, "ctematerialized") ?? "") != "CTEMaterializeAlways" &&
+                        !json_mentions_set_config(cq, true) &&
+                        !(references_cte(targets, cname, false) ?? true) && !(references_cte(sorts, cname, false) ?? true) &&
+                        (for j in (i + 1)..list.len() {
+                            if references_cte(list.at(j)?.get("CommonTableExpr")?.get("ctequery")?, cname, false) ?? true { break false }
+                        } else { true }) { body_cap } else { .None }
+                    collect_select_limits(data, cq, pass_cap, false, false, mut ctes, false, mut plans)?
+                    if ctes.insert(cname.clone()) { added.push(move cname) }
+                }
             }
-        } else {
-            let body_cap = unfiltered_select_limit(data, sel, demand, for_exists, has_outer)
-            let sole_cte: str = if body_cap.is_some() && sel.get("fromClause")?.at(0)?.get_view("RangeVar") is .Some(fv) &&
-                (attribute(fv, "schemaname") ?? "").is_empty() { attribute(fv, "relname")? } else { "" }
-            let targets = sel.get("targetList") ?? std.json.Value.Null
-            let sorts = sel.get("sortClause") ?? std.json.Value.Null
-            for i in 0..list.len() {
-                let cte = list.at(i)?.get("CommonTableExpr")?
-                let cname = attribute(cte, "ctename")?
-                let cq = cte.get("ctequery")?.get("SelectStmt")?
-                let pass_cap: Option<u64> = if !cname.is_empty() && sole_cte == cname &&
-                    (attribute(cte, "ctematerialized") ?? "") != "CTEMaterializeAlways" &&
-                    !json_mentions_set_config(cq, true) &&
-                    !(references_cte(targets, cname, false) ?? true) && !(references_cte(sorts, cname, false) ?? true) &&
-                    (for j in (i + 1)..list.len() {
-                        if references_cte(list.at(j)?.get("CommonTableExpr")?.get("ctequery")?, cname, false) ?? true { break false }
-                    } else { true }) { body_cap } else { .None }
-                collect_select_limits(data, cq, pass_cap, false, false, local_ctes, false, mut plans)?
-                local_ctes.push(cname)
-            }
+            collect_select_limits(data, sel, demand, for_exists, has_outer, mut ctes, true, mut plans)?
         }
-        collect_select_limits(data, sel, demand, for_exists, has_outer, local_ctes, true, mut plans)?
-        return
+        for name in added { let _ = ctes.remove(name) }
+        return step_res?
     }
     let op = attribute(sel, "op") ?? ""
     if op == "SETOP_UNION" || op == "SETOP_INTERSECT" || op == "SETOP_EXCEPT" {
@@ -1428,23 +1448,23 @@ priv fn collect_select_limits(data: CatalogData, sel: std.json.Value, demand: Op
         let exists_union = op == "SETOP_UNION" && unsorted && demand == .Some(1)
         let arm_cap: Option<u64> = if demand == .Some(0) { .Some(0) } else if all_union || exists_union { demand } else { .None }
         let arm_ex = for_exists && (all_union || exists_union)
-        if sel.get_view("larg") is .Some(la) { collect_select_limits(data, la, arm_cap, arm_ex, has_outer, local_ctes, false, mut plans)? }
-        if sel.get_view("rarg") is .Some(ra) { collect_select_limits(data, ra, arm_cap, arm_ex, has_outer, local_ctes, false, mut plans)? }
-        if sel.get_view("sortClause") is .Some(sc) { collect_sublink_limits(data, sc, has_outer, local_ctes, mut plans)? }
+        if sel.get_view("larg") is .Some(la) { collect_select_limits(data, la, arm_cap, arm_ex, has_outer, mut ctes, false, mut plans)? }
+        if sel.get_view("rarg") is .Some(ra) { collect_select_limits(data, ra, arm_cap, arm_ex, has_outer, mut ctes, false, mut plans)? }
+        if sel.get_view("sortClause") is .Some(sc) { collect_sublink_limits(data, sc, has_outer, mut ctes, mut plans)? }
         return
     }
     if sel.get_view("valuesLists") is .Some(vl) {
-        collect_sublink_limits(data, vl, has_outer, local_ctes, mut plans)?
+        collect_sublink_limits(data, vl, has_outer, mut ctes, mut plans)?
         return
     }
     let row_cap = unfiltered_select_limit(data, sel, demand, for_exists, has_outer)
     let has_from = sel.get_view("fromClause").is_some()
     if (try sel.get("fromClause")) is .Ok(from) {
-        if from.len() == 1 { collect_from_limits(data, from.at(0)?, row_cap, has_outer, local_ctes, mut plans)? }
-        else { for i in 0..from.len() { collect_from_limits(data, from.at(i)?, .None, has_outer, local_ctes, mut plans)? } }
+        if from.len() == 1 { collect_from_limits(data, from.at(0)?, row_cap, has_outer, mut ctes, mut plans)? }
+        else { for i in 0..from.len() { collect_from_limits(data, from.at(i)?, .None, has_outer, mut ctes, mut plans)? } }
     }
     for key in ["targetList", "whereClause", "sortClause", "groupClause", "havingClause", "windowClause", "distinctClause", "limitCount", "limitOffset"] {
-        if sel.get_view(key) is .Some(clause) { collect_sublink_limits(data, clause, has_outer || has_from, local_ctes, mut plans)? }
+        if sel.get_view(key) is .Some(clause) { collect_sublink_limits(data, clause, has_outer || has_from, mut ctes, mut plans)? }
     }
 }
 
@@ -1608,7 +1628,8 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         } else { .None }
         if lookup is .Some(plan) { order = [plan.first, plan.second] }
         let source_limits: Map<i32, Option<u64>> = Map.new()
-        collect_select_limits(data, query, .None, false, false, [], false, mut source_limits) ?? ()
+        let active_ctes: Set<str> = Set.new()
+        collect_select_limits(data, query, .None, false, false, mut active_ctes, false, mut source_limits) ?? ()
         for i in order {
             let source = sources[i]
             let partner: Option<BoundTerm> = if lookup is .Some(plan) && plan.second == i {
