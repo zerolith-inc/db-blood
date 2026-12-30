@@ -1,7 +1,6 @@
 namespace replication
 
-// One connection per request. A stalled or severed connection cannot
-// redirect a later reply to another request or monopolize a new ballot.
+// Only the transport owns pooled sockets. A Peer remains a copyable address.
 pub fn Peer.tcp(address: std.sys.SocketAddr, target: u8) -> Peer
     needs { std.sys.Random } fails { commit.Error } {
     if !valid(target) || address.port() == 0 { fail commit.Error.Invalid }
@@ -14,6 +13,13 @@ priv const WINDOW_NS: u64 = 5000000000
 // trickle cannot extend the deadline for a control message or an echo.
 priv const PROGRESS: u64 = 262144
 priv fn offline() -> std.sys.IoError { .{ kind: .Invalid, path: "peer" } }
+
+// An idle close may race the first write. Depending on when the
+// peer observes it, the kernel reports EOF, EPIPE or a reset.
+priv fn disconnected(err: std.sys.IoError) -> bool {
+    if err.kind is .Other(code) { return code == std.os.ECONNRESET }
+    err.kind is .UnexpectedEof || err.kind is .BrokenPipe
+}
 
 priv fn wait_socket(fd: std.os.Fd, interest: std.sys.Interest, until: u64)
     needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
@@ -44,6 +50,7 @@ priv fn send_line(fd: std.os.Fd, text: str, until: u64)
                 offset += n
             },
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => wait_socket(fd, std.sys.Interest.of(.Writable), deadline)?,
+            .Err(err) if offset != 0 && disconnected(err) => fail offline(),
             .Err(err) => fail err,
         }
     }
@@ -56,8 +63,15 @@ priv fn receive_line(fd: std.os.Fd, until: u64) -> str
     loop {
         if std.sys.Clock.now() >= deadline { fail offline() }
         match try std.sys.Net.recv_upto(fd, mut bytes, 65536) {
-            .Ok(0) => fail offline(),
+            .Ok(0) => {
+                if bytes.len() == 0 { fail std.sys.io(.UnexpectedEof, "peer") }
+                fail offline()
+            },
             .Ok(n) => {
+                // No pipelining: there can be only one outstanding line.
+                if std.bytes.find_byte_opt(bytes.view_of()[bytes.len() - n..bytes.len() - 1], 10).is_some() {
+                    fail offline()
+                }
                 if bytes.len() / PROGRESS > (bytes.len() - n) / PROGRESS { deadline = std.sys.Clock.now() + WINDOW_NS }
                 if bytes.view_of()[bytes.len() - 1] == 10 {
                     let .Ok(line) = try bytes.to_str() else { fail offline() }
@@ -65,6 +79,7 @@ priv fn receive_line(fd: std.os.Fd, until: u64) -> str
                 }
             },
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => wait_socket(fd, std.sys.Interest.of(.Readable), deadline)?,
+            .Err(err) if bytes.len() != 0 && disconnected(err) => fail offline(),
             .Err(err) => fail err,
         }
     }
@@ -74,32 +89,110 @@ priv fn fingerprint(line: str) -> str {
     std.enc.hex_str(std.hash.blake3(std.bytes.of_str(line)))
 }
 
-// Scope network access to the host. Simulations can provide the same
-// operation without granting any host capability to the database engine.
+// One idle descriptor per address, at most one per cluster member.
+// Take it out before I/O. Concurrent calls can never read each other's
+// replies, and a failed exchange cannot return its socket to the pool.
+@derive(Copy)
+priv struct IdleSocket { address: std.sys.SocketAddr, raw: i32 }
+
+priv fn new_pool() -> std.sync.Shared<std.sync.Mutex<Vec<IdleSocket>>> {
+    std.sync.Shared.new_mutex([])
+}
+
+priv fn close_pool(move pool: std.sync.Shared<std.sync.Mutex<Vec<IdleSocket>>>) needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(pool) { mut idle =>
+        for socket in idle { std.sys.Net.close_quiet(move std.os.from_raw(socket.raw)) }
+    }
+    std.sync.Shared.release_mutex(move pool)
+}
+
+priv fn take_socket(mut idle: Vec<IdleSocket>, address: std.sys.SocketAddr) -> Option<i32> {
+    for i in 0..idle.len() {
+        if idle[i].address == address {
+            let socket = idle.swap_remove(i) ?? return .None
+            return .Some(socket.raw)
+        }
+    }
+    .None
+}
+
+priv fn return_socket(mut idle: Vec<IdleSocket>, address: std.sys.SocketAddr, raw: i32)
+    needs { std.sys.Net } {
+    if take_socket(mut idle, address) is .Some(old) { std.sys.Net.close_quiet(move std.os.from_raw(old)) }
+    if idle.len() >= 3 { std.sys.Net.close_quiet(move std.os.from_raw(raw)); return }
+    idle.push(.{ address, raw })
+}
+
+// An idle stream must have no unread bytes. A late duplicate cannot
+// serve as the next response, even if it arrives in a separate packet.
+priv fn check_idle(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    match try std.sys.Net.recv_upto(fd, mut pending, 1) {
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+        .Err(err) => fail err,
+        .Ok(0) => fail std.sys.io(.UnexpectedEof, "peer"),
+        .Ok(_) => fail offline(),
+    }
+}
+
+priv fn round_trip(fd: std.os.Fd, message: str, decision: bool, sync_bytes: u64, until: u64,
+    mut awaiting: bool) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    send_line(fd, message, until)?
+    // Elections rotate the whole image even if the wire suffix is empty.
+    // Budget one extra second per 8 MB of work, capped at one minute.
+    let work = std.num.max(message.len(), sync_bytes)
+    let deadline = if work >= PROGRESS {
+        std.sys.Clock.now() + WINDOW_NS + std.num.min(work, 480000000) * 125
+    } else { until }
+    let response = receive_line(fd, deadline)?
+    awaiting = false
+    if !decision || response == "unavailable" { return response }
+    let fields = response.split(" ")
+    if fields.len() != 3 || fields[0] != "confirm" || fields[1].len() != 32 ||
+        fields[2] != fingerprint(message) { fail offline() }
+    send_line(fd, response, deadline)?
+    let reply = receive_line(fd, deadline)?
+    // No reconnect after confirmation. The publication may be durable.
+    if reply == "unavailable" { fail offline() }
+    reply
+}
+
 pub layer Tcp: commit.Events needs { commit.Events, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let pool: std.sync.Shared<std.sync.Mutex<Vec<IdleSocket>>> = new_pool()
+    defer close_pool(move pool)
     fn reached(stage: str) fails { std.sys.IoError } { commit.Events.reached(stage)? }
 
     fn exchange(address: std.sys.SocketAddr, message: str, decision: bool, sync_bytes: u64) -> str fails { std.sys.IoError } {
         let until = std.sys.Clock.now() + WINDOW_NS
-        let fd = std.sys.Net.connect(address, .Some(.{ sec: 3, nsec: 0 }))?
-        defer std.sys.Net.close_quiet(move fd)
-        std.sys.Net.set_nonblocking(fd, true)?
-        send_line(fd, message, until)?
-        // Elections rotate the whole image even if the wire suffix is empty.
-        // Budget one extra second per 8 MB of work, capped at one minute.
-        let work = std.num.max(message.len(), sync_bytes)
-        if work >= PROGRESS { until = std.sys.Clock.now() + WINDOW_NS + std.num.min(work, 480000000) * 125 }
-        let response = receive_line(fd, until)?
-        if !decision || response == "unavailable" { return response }
-        let fields = response.split(" ")
-        if fields.len() != 3 || fields[0] != "confirm" || fields[1].len() != 32 ||
-            fields[2] != fingerprint(message) { fail offline() }
-        send_line(fd, response, until)?
-        let reply = receive_line(fd, until)?
-        // After confirmation a duplicate's refusal cannot rule out an
-        // earlier completed publication whose response went missing.
-        if reply == "unavailable" { fail offline() }
-        reply
+        let cached = std.sync.Shared.with_mutex(pool) { mut idle => take_socket(mut idle, address) }
+        loop {
+            let reused = cached.is_some()
+            let fd = if cached is .Some(raw) { std.os.from_raw(raw) }
+                else { std.sys.Net.connect(address, .Some(.{ sec: 3, nsec: 0 }))? }
+            let awaiting = true
+            let result = try {
+                if reused { check_idle(fd)? }
+                else { std.sys.Net.set_nonblocking(fd, true)? }
+                round_trip(fd, message, decision, sync_bytes, until, mut awaiting)?
+            }
+            match result {
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move fd)
+                    if reused && awaiting && disconnected(err) {
+                        cached = .None
+                        continue
+                    }
+                    fail err
+                },
+                .Ok(reply) => {
+                    if reply.starts_with("{") && reply.ends_with("}") {
+                        let raw = std.os.into_raw(move fd)
+                        std.sync.Shared.with_mutex(pool) { mut idle => return_socket(mut idle, address, raw) }
+                    } else { std.sys.Net.close_quiet(move fd) }
+                    return reply
+                },
+            }
+        }
     }
     ..
 }
@@ -155,4 +248,5 @@ pub fn Replica.respond(mut node: Replica, fd: std.os.Fd)
         _ => ?,
     }
     send_line(fd, reply, std.sys.Clock.now() + WINDOW_NS)?
+    if reply == "unknown" || reply == "unavailable" { fail offline() }
 }
