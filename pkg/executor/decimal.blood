@@ -100,21 +100,79 @@ priv fn decimal_round(mut n: Decimal, scale: i64, truncate: bool = false, even: 
     n.value.scale = std.num.max(scale, 0)
 }
 
+priv fn pow_u64_bigint(base: u64, exp_in: u64) -> std.bigint.BigInt fails { Diagnostic } {
+    let .Ok(one) = try std.bigint.BigInt.parse("1") else { fail Diagnostic { code: "XX000" } }
+    let .Ok(step) = try std.bigint.BigInt.parse("$base") else { fail Diagnostic { code: "XX000" } }
+    let acc = move one
+    let factor = move step
+    let exp = exp_in
+    while exp > 0 {
+        if (exp & 1) != 0 { acc = acc.mul(factor) }
+        exp >>= 1
+        if exp > 0 { factor = factor.mul(factor) }
+    }
+    acc
+}
+
+priv fn float_exact_decimal(raw: str, oid: u64, position: i32) -> Decimal fails { Diagnostic } {
+    let value = parse_float_value(raw, oid, position)?
+    let bits = value.to_bits()
+    let negative = (bits >> 63) != 0
+    let exp_bits = ((bits >> 52) & 0x7ff).to_i64()
+    let frac = bits & 0x000fffffffffffffu64
+    if exp_bits == 0x7ff {
+        if frac != 0 { return .{ special: 2 } }
+        return .{ special: if negative { -1 } else { 1 } }
+    }
+    if exp_bits == 0 && frac == 0 {
+        return .{}
+    }
+    let significand = if exp_bits == 0 { frac } else { (1u64 << 52) | frac }
+    let bin_exp = (if exp_bits == 0 { 1i64 } else { exp_bits }) - 1023 - 52
+    while (significand & 1) == 0 {
+        significand >>= 1
+        bin_exp += 1
+    }
+    let .Ok(parsed_sig) = try std.bigint.BigInt.parse("$significand") else { fail Diagnostic { code: "XX000" } }
+    let coeff = move parsed_sig
+    let scale = if bin_exp >= 0 {
+        coeff = coeff.mul(pow_u64_bigint(2, bin_exp.to_u64())?)
+        0i64
+    } else {
+        let k = (-bin_exp).to_u64()
+        coeff = coeff.mul(pow_u64_bigint(5, k)?)
+        k.to_i64()
+    }
+    let dec_str = coeff.to_str()
+    let digits = Vec.with_capacity_u8(dec_str.len())
+    let idx = dec_str.len()
+    while idx > 0 {
+        idx -= 1
+        digits.push(dec_str.byte(idx) - '0')
+    }
+    let out = Decimal { value: .{ digits, scale, negative } }
+    out.value.normalize()
+    out
+}
+
 priv fn float_decimal_cast(raw: str, source: u64, modifier: i64, position: i32) -> str fails { Diagnostic } {
-    let wide = if source == 700 { widen_real(raw)? } else { float_value(raw, 701, position)? }
-    let n = decimal_input(wide, position)?
-    if n.special == 0 {
-        if n.value.digits.is_empty() {
-            n.value.negative = false
-            n.value.scale = 0
-        } else {
-            let sig = if source == 700 { 6i64 } else { 15i64 }
+    let n = float_exact_decimal(raw, source, position)?
+    if n.special == 0 && !n.value.digits.is_empty() {
+        let sig = if source == 700 { 6i64 } else { 15i64 }
+        if n.value.digits.len().to_i64() > sig {
             let target_scale = sig - (n.value.digits.len().to_i64() - n.value.scale)
             decimal_round(mut n, target_scale, false, true)
-            while n.value.scale > 0 && !n.value.digits.is_empty() && n.value.digits[0] == 0 {
-                decimal_round(mut n, n.value.scale - 1)
-            }
-            if n.value.digits.is_empty() { n.value.negative = false }
+        }
+        let trim = 0u64
+        while trim.to_i64() < n.value.scale && trim < n.value.digits.len() && n.value.digits[trim] == 0 {
+            trim += 1
+        }
+        if trim > 0 {
+            let kept = Vec.with_capacity_u8(n.value.digits.len() - trim)
+            kept.push_bytes(n.value.digits[trim..])
+            n.value.digits = move kept
+            n.value.scale -= trim.to_i64()
+            n.value.normalize()
         }
     }
     decimal_cast(decimal_output(n)?, modifier, position)?
@@ -303,11 +361,11 @@ priv fn hex_float(text: str, start: u64, oid: u64, position: i32) -> f64 fails {
     if negative { -value } else { value }
 }
 
-priv fn float_value(raw: str, oid: u64, position: i32) -> str fails { Diagnostic } {
+priv fn parse_float_value(raw: str, oid: u64, position: i32) -> f64 fails { Diagnostic } {
     let text = std.text.trim_bytes(raw, std.bytes.is_space).clone()
     let start = if text.starts_with("-") || text.starts_with("+") { 1u64 } else { 0u64 }
     if text[start..].starts_with("0x") || text[start..].starts_with("0X") {
-        return float_output(hex_float(text, start, oid, position)?, oid)?
+        return hex_float(text, start, oid, position)?
     }
     let n = std.num.parse_f64(text) ?? fail Diagnostic { code: "22P02", position }
     if n == 0.0 || (oid == 700 && n.to_f32() == 0.0) {
@@ -317,11 +375,17 @@ priv fn float_value(raw: str, oid: u64, position: i32) -> str fails { Diagnostic
             if c >= '1' && c <= '9' { fail Diagnostic { code: "22003", position } }
         }
     }
-    let out = float_output(n, oid)?
-    if (out == "Infinity" || out == "-Infinity") && !std.text.ascii_lower_str(text).contains("inf") {
+    let value = if oid == 700 { n.to_f32().to_f64() } else { n }
+    let bits = value.to_bits()
+    let is_inf = ((bits >> 52) & 0x7ff) == 0x7ff && (bits & 0x000fffffffffffffu64) == 0
+    if is_inf && !std.text.ascii_lower_str(text).contains("inf") {
         fail Diagnostic { code: "22003", position }
     }
-    out
+    value
+}
+
+priv fn float_value(raw: str, oid: u64, position: i32) -> str fails { Diagnostic } {
+    float_output(parse_float_value(raw, oid, position)?, oid)?
 }
 
 priv fn float_math(left: str, right: str, op: str, oid: u64) -> str fails { Diagnostic } {
