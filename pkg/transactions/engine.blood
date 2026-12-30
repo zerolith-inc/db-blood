@@ -17,6 +17,7 @@ priv struct Transaction {
     level: Isolation,
     read_only: bool,
     connection: u64 = 0,
+    advisory_keys: Set<(bool, i64)> = Set.new(),
     advisory_wait: Option<AdvisoryTag> = .None,
     snapshot_taken: bool = false,
     safe_wait: Vec<u64> = [],
@@ -66,7 +67,7 @@ pub linear struct Engine {
     priv schedule_head: u64 = 0,
     priv schedule_epoch: u64 = 0,
     priv active: Vec<Transaction>,
-    priv serial: Vec<SerializableCommit> = [],
+    priv serial: Map<u64, SerialHistory> = Map.new(),
     priv slots: Map<u64, u64> = Map.new(),
     priv batching: bool = false,
     priv staging_scope: bool = false,
@@ -75,9 +76,16 @@ pub linear struct Engine {
     priv deferred_commits: Vec<QueuedCommit> = [],
     priv settled_deferred: Map<u64, Result<Resolution, CommitError>> = Map.new(),
     priv pending: PendingCounters = .{},
+    priv highs: Map<(u64, Vec<u8>), CounterHigh> = Map.new(),
+    priv queued_highs: Map<(u64, Vec<u8>), u64> = Map.new(),
+    priv counter_prefix: Vec<branches.BatchWrite> = [],
     priv accounts: Vec<Account> = [],
+    priv account_slots: Map<str, u64> = Map.new(),
+    priv unsettled: Set<u64> = Set.new(),
     priv backends: Map<u64,u32> = Map.new(),
-    priv advisory: Vec<Advisory> = [],
+    priv advisory: Map<(u64, bool, i64), Vec<Advisory>> = Map.new(),
+    priv session_keys: Map<u64, Set<(bool, i64, bool)>> = Map.new(),
+    priv session_branches: Map<(u64, bool, i64, bool), Set<u64>> = Map.new(),
     priv deadlock_lines: Vec<str> = [],
     priv manager: locks.Manager,
     priv next: u64,
@@ -93,13 +101,14 @@ pub fn Engine.new(move db: branches.Database) -> Engine {
 pub fn Engine.instance_id(e: Engine) -> u64 { e.instance }
 
 pub fn Engine.lock_blocked(e: Engine, id: u64) -> bool {
-    for tx in e.active {
-        if tx.id != id { continue }
+    if e.slots.lookup(id) is .Some(i) {
+        let tx = e.active[i]
         if advisory_blocked(e, tx) { return true }
         if !tx.safe_wait.is_empty() && !unsafe_snapshot(e, tx) {
-            for peer in e.active { if waiting_for_writer(tx, peer) { return true } }
+            for writer in tx.safe_wait {
+                if e.slots.lookup(writer) is .Some(j) && serial_peer(e.active[j], tx.branch) { return true }
+            }
         }
-        break
     }
     e.manager.blocked(id)
 }
@@ -121,8 +130,8 @@ pub fn Engine.blocking_pids(e: Engine, id: u64) -> Map<u32,Vec<u32>> fails { Err
         let .Some(pid) = e.backends.get_cloned(tx.connection) else { continue }
         let pids: Vec<u32> = []
         for owner in e.manager.blockers(tx.id) {
-            for other in e.active {
-                if other.id == owner && e.backends.get_cloned(other.connection) is .Some(other_pid) { pids.push(other_pid) }
+            if e.slots.lookup(owner) is .Some(j) && e.backends.lookup(e.active[j].connection) is .Some(other_pid) {
+                pids.push(other_pid)
             }
         }
         for other in e.active {
@@ -139,9 +148,7 @@ pub fn Engine.blocking_pids(e: Engine, id: u64) -> Map<u32,Vec<u32>> fails { Err
 }
 
 priv fn owner_pid(e: Engine, owner: u64) -> u32 {
-    for tx in e.active {
-        if tx.id == owner && e.backends.get_cloned(tx.connection) is .Some(pid) { return pid }
-    }
+    if e.slots.lookup(owner) is .Some(i) && e.backends.lookup(e.active[i].connection) is .Some(pid) { return pid }
     owner.to_u32()
 }
 
@@ -336,6 +343,10 @@ priv fn start_with(mut e: Engine, i: u64, admission: Result<(branches.Access, u6
     e.active[i].probe_mark = .None
     if e.active[i].level is .Serializable && !e.active[i].snapshot_taken {
         e.active[i].ssi.cut = e.db.cut(reader)?
+        let branch = e.active[i].branch
+        let history = e.serial.remove(branch) ?? SerialHistory {}
+        let _ = history.cuts.insert((e.active[i].ssi.cut, e.active[i].id))
+        e.serial.insert(branch, move history)
     }
     e.active[i].snapshot_taken = true
     e.active[i].executing = true
@@ -346,7 +357,7 @@ priv fn finish_reader(mut e: Engine, i: u64) fails { branches.Error } {
         // Borrowed history survives an abort, rollback or read-only commit.
         if e.active[i].access.reader().is_none() { e.db.finish(e.active[i].reader)? }
         e.active[i].reader = 0
-        if e.active[i].level is .Serializable { forget_serial_commits(mut e, e.active[i].branch) }
+        if e.active[i].level is .Serializable && !e.active[i].ssi.safe { forget_serial_commits(mut e, i) }
     }
 }
 
@@ -397,6 +408,9 @@ priv fn remove_transaction(mut e: Engine, i: u64) fails { branches.Error } {
     e.manager.finish(id)
     discard_portals(mut e, i, 0)?
     finish_reader(mut e, i)?
+    for key in e.active[i].counters.keys_view() {
+        update_high(mut e.highs, e.active[i], key, 0)
+    }
     let _ = e.slots.remove(id)
     let _ = e.active.swap_remove(i) ?? fail branches.Error.Corrupt
     if i < e.active.len() { e.slots.insert(e.active[i].id, i) }
@@ -488,7 +502,7 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
     // allocations and other changes still need snapshot validation.
     if e.active[i].level is .Serializable {
         observe_allocations(mut e, i, false)?
-        let stale = e.active[i].ssi.doomed || changed(e, mut e.active[i])?
+        let stale = e.active[i].ssi.doomed || changed(e, e.active[i])?
         if stale {
             e.abort(id)?
             fail .Serialization
@@ -540,6 +554,17 @@ pub fn Engine.enqueue_commit(mut e: Engine, id: u64, now: u64, actor: Option<bra
         let .Some((_, sc)) = std.mem.replace(mut e.staged_in_scope, .None) else { fail Error.Invalid }
         .Some(move sc)
     } else { .None }
+    // Queued advances survive even cancellation of their row commit.
+    if shared is .Some(sc) {
+        let changes = changes_of_ends(sc.ends)?
+        e.counter_prefix.push(counter_batch_write(e, sc.account, sc.cost, sc.branch, changes))
+        for key in sc.ends.keys_view() {
+            let resource = (sc.branch, key.clone())
+            let end = sc.ends.lookup(key) ?? fail Error.Invalid
+            let highest = std.num.max(end, e.queued_highs.lookup(resource) ?? 0)
+            e.queued_highs.insert(resource, highest)
+        }
+    }
     e.deferred_commits.push(.{ id, now, actor: actor.clone(), credential, shared: move shared })
 }
 
@@ -583,6 +608,8 @@ priv fn drain_deferred_commits(mut e: Engine, floor_now: u64 = 0)
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
     if e.flushing_batch || e.deferred_commits.is_empty() { return }
     let queued = std.mem.replace(mut e.deferred_commits, [])
+    e.queued_highs.clear()
+    e.counter_prefix.clear()
     let at_now = if floor_now != 0 { floor_now } else {
         let max_q = 0u64
         for q in queued { if q.now > max_q { max_q = q.now } }
@@ -795,8 +822,15 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
             outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id)? ?? .Branch(berr))
             continue
         }
-        let changes = e.active[i].edits.entries.clone()
-        for item in move range_changes { changes.push(move item) }
+        // Keep the log intact for single-commit fallback. Only the last
+        // offset of each key can reach the WAL.
+        let log = e.active[i].edits
+        let changes: Vec<types.Change> = Vec.with_capacity(log.places.len() + range_changes.len())
+        log.places.for_each { _, offsets => changes.push(log.entries[offsets[offsets.len() - 1]].clone()) }
+        if !range_changes.is_empty() {
+            for item in move range_changes { changes.push(move item) }
+            changes.sort_by { a, b => a.key.cmp(b.key) }
+        }
         let coalesced_ranges = changes.is_empty() && (has_durable_ranges(e.active[i]) || entry.shared.is_some())
         if changes.is_empty() && !coalesced_ranges {
             outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }

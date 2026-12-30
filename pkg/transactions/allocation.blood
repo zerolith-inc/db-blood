@@ -7,6 +7,26 @@ namespace transactions
 priv enum Allocation { Locator, Private(u64), Shared }
 priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64 = 0, recheck: bool = false }
 
+// Reverse the end so the first entry supplies the surviving maximum
+// after an abort. Keep one entry per owner, not one per nextval call.
+priv struct CounterHigh {
+    highest: u64 = 0,
+    ends: std.BTreeSet<(u64, u64)> = std.BTreeSet.new(),
+}
+
+priv fn update_high(mut highs: Map<(u64, Vec<u8>), CounterHigh>, tx: Transaction, key: Vec<u8>, end: u64) {
+    let resource = (tx.branch, key.clone())
+    let high = highs.remove(resource) ?? CounterHigh {}
+    if tx.counters.lookup(key) is .Some(j) {
+        let _ = high.ends.remove((std.u64.MAX - tx.ranges[j].end, tx.id))
+    }
+    if end != 0 { let _ = high.ends.insert((std.u64.MAX - end, tx.id)) }
+    if high.ends.first_cloned() is .Some((reverse, _)) {
+        high.highest = std.u64.MAX - reverse
+        highs.insert(move resource, move high)
+    }
+}
+
 priv fn index_range(mut tx: Transaction, pos: u64) {
     let r = tx.ranges[pos]
     tx.counters.insert(r.key.clone(), pos)
@@ -67,20 +87,14 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
             if e.staged_in_scope is .Some((_, sc)) && sc.branch == tx.branch && sc.ends.lookup(key) is .Some(end) {
                 n = std.num.max(n, end)
             }
-            for q in e.deferred_commits {
-                if q.shared is .Some(qsc) && qsc.branch == tx.branch && qsc.ends.lookup(key) is .Some(end) {
-                    n = std.num.max(n, end)
-                }
-            }
-            // The newest range for each owner is its highest surviving end.
-            for other in e.active {
-                if other.branch != tx.branch { continue }
-                if other.counters.lookup(key) is .Some(j) { n = std.num.max(n, other.ranges[j].end) }
-            }
+            let resource = (tx.branch, key.clone())
+            n = std.num.max(n, e.queued_highs.lookup(resource) ?? 0)
+            if e.highs.get_view(resource) is .Some(high) { n = std.num.max(n, high.highest) }
             n
         }
     if start > limit || count > limit - start { return .None }
     if !(kind is .Shared) && e.active[i].level is .Serializable { check_serial_write(mut e, i, key)? }
+    update_high(mut e.highs, e.active[i], key, start + count)
     let pos = e.active[i].ranges.len()
     e.active[i].ranges.push(.{ key: key.clone(), start, end: start + count, kind, slot, recheck })
     index_range(mut e.active[i], pos)
@@ -125,9 +139,7 @@ priv fn publish_ranges_batch(db: branches.Database, mut batch_high_water: Map<(u
 pub fn Engine.create_serial(mut e: Engine, id: u64, key: Vec<u8>) fails { Error } {
     let i = require_state(e, id, true)?
     if e.active[i].temp.selected {
-        for (existing, _) in e.active[i].temp.serials {
-            if existing == key { return }
-        }
+        if !e.active[i].temp.serial_keys.insert(key.clone()) { return }
         let pos = e.active[i].temp.edits.entries.len()
         e.active[i].temp.serials.push((key.clone(), pos))
         return
@@ -148,7 +160,7 @@ pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key:
     if e.active[i].temp.selected {
         let view = e.active[i].temp
         let created_temp = last_edit(view.edits, owner, view.visible).is_some() ||
-            (for (existing, _) in view.serials { if existing == key { break true } } else { false })
+            view.serial_keys.contains(key)
         let n = if temporary_value(view, key, view.edits.entries.len()) is .Some(bytes) {
             if bytes.len() != 8 { fail Error.Invalid }
             std.bytes.load_u64_be(bytes, 0)
@@ -313,6 +325,19 @@ pub fn Engine.batch_allocations<T>(mut e: Engine, run: |mut Engine| -> T fails E
     run(mut e)?
 }
 
+// Only the final write is tentative. Preserve the verified queue prefix
+// across dispatches and discard this suffix on success and on every error.
+priv fn check_counter_prefix(mut e: Engine, now: u64, move write: branches.BatchWrite) -> bool
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let prefix = e.counter_prefix.len()
+    e.counter_prefix.push(move write)
+    defer { e.counter_prefix.truncate(prefix) }
+    try { e.db.can_write_batch(now, e.counter_prefix)? } catch {
+        branches.Error.Invalid if prefix > 0 => e.db.can_write_batch(now, e.counter_prefix.view_of()[prefix..])?,
+        _ => ?,
+    }
+}
+
 // Rejection, abort and row waits have no filesystem capability. Keep the
 // edits, locks and charge intact until the dispatch has synced its prefix.
 // No client can observe a reply or enter the engine before this returns.
@@ -345,24 +370,7 @@ priv fn flush_counters(mut e: Engine) needs { std.sys.Fs, commit.Events }
         }
         let own_changes = changes_of_ends(merged.ends)?
         let own_write = counter_batch_write(e, account, merged.cost, branch, own_changes)
-        let tentative: Vec<branches.BatchWrite> = []
-        for q in e.deferred_commits {
-            if q.shared is .Some(qsc) {
-                let q_changes = changes_of_ends(qsc.ends)?
-                tentative.push(counter_batch_write(e, qsc.account, qsc.cost, qsc.branch, q_changes))
-            }
-        }
-        tentative.push(own_write.clone())
-        let fits = try { e.db.can_write_batch(merged.now, tentative)? } catch {
-            branches.Error.Invalid if tentative.len() > 1 => try {
-                e.db.can_write_batch(merged.now, [own_write.clone()])?
-            } catch {
-                err => {
-                    refund_shared_counter(mut e, merged)
-                    e.reject(id)?
-                    fail err
-                },
-            },
+        let fits = try { check_counter_prefix(mut e, merged.now, move own_write)? } catch {
             err => {
                 refund_shared_counter(mut e, merged)
                 e.reject(id)?

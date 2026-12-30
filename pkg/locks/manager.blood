@@ -45,8 +45,9 @@ pub fn Manager.wait_mode(m: Manager, owner: u64) -> Option<Mode> {
 
 priv fn resource(request: Request) -> (u64, Vec<u8>) { (request.branch, request.key.clone()) }
 
-priv fn granted(m: Manager, request: Request) -> Vec<u64> {
-    m.places.get_cloned(resource(request)) ?? []
+priv fn granted(m: Manager, request: Request) -> [u64] {
+    if m.places.get_view(resource(request)) is .Some(slots) { return slots.view_of() }
+    m.free.view_of()[..0]
 }
 
 priv fn add_grant(mut m: Manager, move grant: Grant) {
@@ -182,13 +183,18 @@ priv fn position(m: Manager, request: Request) -> u64 {
     for j in 0..ids.len() {
         if ids[j] == request.owner { return j }
     }
+    let owned = 0u64
+    for slot in granted(m, request) {
+        if m.held[slot].request.owner == request.owner {
+            let (bit, _) = masks(m.held[slot].request.mode)
+            owned |= bit
+        }
+    }
+    if owned == 0 { return ids.len() }
     for j in 0..ids.len() {
         let other = m.queue[slot_of(m, ids[j])].request
-        if !conflicts(request, other) { continue }
-        for slot in granted(m, request) {
-            let grant = m.held[slot]
-            if grant.request.owner == request.owner && conflicts(grant.request, other) { return j }
-        }
+        let (_, blocked) = masks(other.mode)
+        if (owned & blocked) != 0 && conflicts(request, other) { return j }
     }
     ids.len()
 }
@@ -264,10 +270,6 @@ priv fn follow(m: Manager, i: u64, path: Path, omitted: Vec<u64>, mut pending: V
             pending.push(.{ owner: x.owner, table })
             return
         }
-        if !queued_behind(m, request, position(m, request)) {
-            if target(m, request) is .Some(x) { pending.push(.{ owner: x.owner, table }) }
-            return
-        }
     } else {
         for slot in granted(m, request) {
             let grant = m.held[slot]
@@ -282,6 +284,7 @@ priv fn follow(m: Manager, i: u64, path: Path, omitted: Vec<u64>, mut pending: V
         // trying the last reversible edge first.
         table = .Some(i)
     }
+    let first = pending.len()
     if m.lines.get_view(line(request)) is .Some(ids) {
         for id in ids {
             if id == request.owner { break }
@@ -290,37 +293,69 @@ priv fn follow(m: Manager, i: u64, path: Path, omitted: Vec<u64>, mut pending: V
             }
         }
     }
+    if row(request.mode) && pending.len() == first && target(m, request) is .Some(x) {
+        pending.push(.{ owner: x.owner, table })
+    }
 }
 
 // A retry can move to another resource without producing a reply.
 // Use the same live dependencies as deadlock detection at dispatch.
 pub fn Manager.blocked(m: Manager, owner: u64) -> bool {
     let .Some(i) = m.waiting.get_cloned(owner) else { return false }
-    let pending: Vec<Path> = []
-    follow(m, i, .{ owner }, [], mut pending)
-    !pending.is_empty()
+    if m.queue[i].xid.is_some() { return true }
+    let request = m.queue[i].request
+    if m.lines.get_view(line(request)) is .Some(ids) {
+        for id in ids {
+            if id == owner { break }
+            if conflicts(request, m.queue[slot_of(m, id)].request) { return true }
+        }
+    }
+    for slot in granted(m, request) {
+        if conflicts(request, m.held[slot].request) { return true }
+    }
+    false
 }
 
 // Report direct owners only, including grants, earlier incompatible
 // requests, and the current tuple XID. Multiple grants can share an owner.
 pub fn Manager.blockers(m: Manager, owner: u64) -> Vec<u64> {
+    let covered: Set<u64> = Set.new()
+    m.walk_blockers(owner, mut covered)
+}
+
+// A queued UPDATE behind another waiter only points back into the same
+// prefix. The caller already enqueued every member of that prefix.
+pub fn Manager.walk_blockers(m: Manager, owner: u64, mut covered: Set<u64>) -> Vec<u64> {
     let owners: Vec<u64> = []
+    if covered.contains(owner) { return owners }
     if m.waiting.get_cloned(owner) is .Some(i) {
         let pending: Vec<Path> = []
         follow(m, i, .{ owner }, [], mut pending)
+        let seen: Set<u64> = Set.new()
         for edge in pending {
-            if !owners.contains(edge.owner) { owners.push(edge.owner) }
+            if !owners.is_empty() && m.queue[i].request.mode is .Update {
+                cover_update(m, edge.owner, mut covered)
+            }
+            if seen.insert(edge.owner) { owners.push(edge.owner) }
         }
     }
     owners
 }
 
+priv fn cover_update(m: Manager, id: u64, mut covered: Set<u64>) {
+    let i = slot_of(m, id)
+    if i < m.queue.len() && m.queue[i].request.mode is .Update && m.queue[i].xid.is_none() {
+        let _ = covered.insert(id)
+    }
+}
+
 // Follow live waits breadth first. Carry the last reversible edge along
 // each path so the shortest cycle picks a specific table, even if a
 // longer path goes through other queues. Tuple order stays fixed.
-priv fn walk(m: Manager, start: u64, omitted: Vec<u64>) -> (std.BTreeSet<u64>, Cycle) {
-    let visited: std.BTreeSet<u64> = std.BTreeSet.new()
+priv fn walk(m: Manager, start: u64, omitted: Vec<u64>) -> (Set<u64>, Cycle) {
+    let visited: Set<u64> = Set.new()
     let pending: Vec<Path> = [.{ owner: start }]
+    let covered: Set<u64> = Set.new()
     let next = 0u64
     while next < pending.len() {
         let path = pending[next]
@@ -336,45 +371,143 @@ priv fn walk(m: Manager, start: u64, omitted: Vec<u64>) -> (std.BTreeSet<u64>, C
             owners.reverse()
             return (move visited, .Hard(move owners))
         }
-        if !visited.insert(path.owner) { continue }
+        if !visited.insert(path.owner) || covered.contains(path.owner) { continue }
         if m.waiting.get_cloned(path.owner) is .Some(i) {
             let first = pending.len()
             follow(m, i, path, omitted, mut pending)
-            for k in first..pending.len() { pending[k].parent = next - 1 }
+            for k in first..pending.len() {
+                pending[k].parent = next - 1
+                if k > first && m.queue[i].request.mode is .Update {
+                    cover_update(m, pending[k].owner, mut covered)
+                }
+            }
         }
     }
     (move visited, .Clear)
 }
 
-// Restore a table's queue subject to all paths outside it. Fill from
-// the back, picking the latest waiter no other remaining waiter needs.
+// At most eleven levels for u64 positions. Each summary bit names a
+// nonempty word on the level below, so adding or removing a waiter never
+// rescans the queue or shifts other positions.
+priv struct ReadySlots { levels: Vec<Vec<u64>> = [] }
+
+priv fn ReadySlots.new(size: u64) -> ReadySlots {
+    let ready = ReadySlots {}
+    let words = size
+    loop {
+        words = (words + 63) / 64
+        ready.levels.push(Vec.filled(words, 0u64))
+        if words <= 1 { break }
+    }
+    ready
+}
+
+priv fn ReadySlots.add(mut ready: ReadySlots, index: u64) {
+    let bit = index
+    for level in mut ready.levels {
+        level[bit / 64] |= 1u64 << (bit % 64)
+        bit /= 64
+    }
+}
+
+priv fn ReadySlots.latest(mut ready: ReadySlots) -> Option<u64> {
+    let depth = ready.levels.len()
+    let bit = 0u64
+    while depth > 0 {
+        depth -= 1
+        let word = ready.levels[depth][bit]
+        if word == 0 { return .None }
+        let pos = 0u64
+        while word > 1 { word >>= 1; pos += 1 }
+        bit = 64 * bit + pos
+    }
+    let picked = bit
+    for level in mut ready.levels {
+        level[bit / 64] ^= 1u64 << (bit % 64)
+        bit /= 64
+        if level[bit] != 0 { break }
+    }
+    .Some(picked)
+}
+
+// Expand each reachable waiter once. Slots after the original queue
+// represent intervening waits on other resources. Drain them as soon as
+// they have no incoming edges, so only live queue dependencies constrain
+// the choice of the last table waiter.
 priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
     let key = line(m.queue[at].request)
     let ids = m.lines.get_cloned(key) ?? []
-    let needs: Vec<std.BTreeSet<u64>> = []
-    for id in ids {
-        let (reachable, _) = walk(m, id, omitted)
-        needs.push(move reachable)
-    }
-    let end = ids.len()
-    while end > 1 {
-        let pick = end
-        while pick > 0 {
-            pick -= 1
-            let owner = ids[pick]
-            let needed = for j in 0..end {
-                if j != pick && needs[j].contains(owner) { break true }
-            } else { false }
-            if !needed { break }
+    let count = ids.len()
+    let slots: Map<u64, u64> = Map.new()
+    for j in 0..count { slots.insert(ids[j], j) }
+    let needs: Vec<Vec<u64>> = Vec.with_capacity(count)
+    let incoming = Vec.filled(count, 0u64)
+    let pending: Vec<Path> = []
+    while needs.len() < ids.len() {
+        let owner = ids[needs.len()]
+        let edges: Vec<u64> = []
+        pending.clear()
+        follow(m, slot_of(m, owner), .{ owner }, omitted, mut pending)
+        for edge in pending {
+            if !m.waiting.contains(edge.owner) { continue }
+            let j = slots.lookup(edge.owner) ?? ids.len()
+            if j == ids.len() {
+                slots.insert(edge.owner, j)
+                ids.push(edge.owner)
+                incoming.push(0)
+            }
+            incoming[j] += 1
+            edges.push(j)
         }
-        end -= 1
-        while pick < end {
-            ids.swap(pick, pick + 1)
-            needs.swap(pick, pick + 1)
-            pick += 1
+        needs.push(move edges)
+    }
+    if table_order(ids, count, needs, mut incoming) is .Some(order) {
+        m.lines.insert(move key, move order)
+        return
+    }
+    // A deferred deadlock on another resource can leave a cyclic graph.
+    // Its own detector selects the victim. Preserve the original queue
+    // tie-break by counting just the table waiters reachable from each id.
+    needs.clear()
+    incoming = Vec.filled(count, 0u64)
+    for i in 0..count {
+        let (reachable, _) = walk(m, ids[i], omitted)
+        let edges: Vec<u64> = []
+        for owner in reachable.items_view() {
+            if owner != ids[i] && slots.lookup(owner) is .Some(j) && j < count {
+                incoming[j] += 1
+                edges.push(j)
+            }
+        }
+        needs.push(move edges)
+    }
+    if table_order(ids, count, needs, mut incoming, true) is .Some(order) {
+        m.lines.insert(move key, move order)
+    }
+}
+
+priv fn table_order(ids: Vec<u64>, count: u64, needs: Vec<Vec<u64>>, mut incoming: Vec<u64>, projected: bool = false)
+    -> Option<Vec<u64>> {
+    let ready = ReadySlots.new(incoming.len())
+    for j in 0..incoming.len() { if incoming[j] == 0 { ready.add(j) } }
+    let order: Vec<u64> = Vec.with_capacity(count)
+    let front = 0u64
+    while order.len() < count {
+        let pick = if ready.latest() is .Some(j) { j } else {
+            if !projected { return .None }
+            while incoming[front] == std.u64.MAX { front += 1 }
+            front
+        }
+        if pick < count { order.push(ids[pick]) }
+        incoming[pick] = std.u64.MAX
+        for j in needs[pick] {
+            if incoming[j] == std.u64.MAX { continue }
+            incoming[j] -= 1
+            if incoming[j] == 0 { ready.add(j) }
         }
     }
-    m.lines.insert(move key, move ids)
+    order.reverse()
+    .Some(move order)
 }
 
 // Temporarily exclude only table queue edges on a witnessed cycle.

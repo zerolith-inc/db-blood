@@ -434,8 +434,14 @@ priv fn needs_admission(c: Client) -> bool {
 // While waiting on a row or table the current Query already belongs to
 // the executor. Leave pipelined messages and any FIN in the socket until
 // the executor drains this Query. A completed prefix can still be sent.
-priv fn update_watch(mut c: Client, mut poll: std.sys.Poller)
-    needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn update_watch(mut c: Client, mut poll: std.sys.Poller, flush_reply: bool = false)
+    needs { std.sys.Poll, std.sys.Net, tls.OpenSsl } fails { std.sys.IoError } {
+    // A pipelined reply belongs to the next intake. Sending it early can
+    // let a newly arriving branch preempt the already buffered successor.
+    // A single reply can bypass the write watch if one send drains it.
+    if flush_reply && c.input.is_empty() && c.sending() && !(c.watch is .Write) && !c.session.has_deferred_commit() {
+        if !transfer(mut c, true) { c.abandon() }
+    }
     let paused = c.queued != 0 || needs_admission(c)
     let next: Watch = if c.sending() { .Write } else if paused { .Paused } else { .Read }
     if c.watch == next { return }
@@ -454,7 +460,7 @@ priv fn update_watch(mut c: Client, mut poll: std.sys.Poller)
 // no cancellation flag for a later Query on the same connection.
 priv fn cancel_query(mut clients: Vec<Client>, slots: Map<u64, u64>, mut e: transactions.Engine,
     mut poll: std.sys.Poller, request: pgwire.Cancellation)
-    needs { std.sys.Poll } fails { std.sys.IoError, transactions.Error, branches.Error, pgwire.Error } {
+    needs { std.sys.Poll, std.sys.Net, tls.OpenSsl } fails { std.sys.IoError, transactions.Error, branches.Error, pgwire.Error } {
     let .Some(i) = slots.lookup(request.backend()) else { return }
     if clients[i].closing || !clients[i].login.matches(request) { return }
     let reply = if clients[i].query is .Waiting || clients[i].query is .Copying {
@@ -470,6 +476,7 @@ priv fn cancel_query(mut clients: Vec<Client>, slots: Map<u64, u64>, mut e: tran
     }
     clients[i].queued = 0
     send_reply(mut clients[i], reply)?
+    // Close the CancelRequest connection before sending its diagnostic.
     update_watch(mut clients[i], mut poll)?
 }
 
@@ -628,11 +635,16 @@ priv fn service_frame(mut c: Client, mut e: transactions.Engine, in_batch: bool 
 // even if a different branch wins this turn.
 priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenSsl } {
     if c.notified && !(c.watch is .Paused) {
-        c.notified = false
         let writing = c.watch is .Write
-        if !transfer(mut c, writing) {
-            c.abandon()
-            return false
+        // A fast send may leave the read watch armed. Consume buffered
+        // control frames (especially Sync) before observing a subsequent
+        // FIN. Keep the notification until a partial frame needs input.
+        if writing || (c.queued == 0 && (c.input.is_empty() || (try pgwire.decode(c.input.view_of())) is .Ok(.None))) {
+            c.notified = false
+            if !transfer(mut c, writing) {
+                c.abandon()
+                return false
+            }
         }
     }
     if !c.closing && c.login.ready() && c.output.len() == 0 && c.queued == 0 {
@@ -720,11 +732,13 @@ priv fn next_client(clients: Vec<Client>, active: Vec<u64>, deferred: bool, last
             }
             if priority != .Some(true) { branch = .None }
         }
-        if c.login.credential() is .Some(id) && e.login(wall_seconds(), id)?.is_none() {
+        if c.query is .Waiting && c.session.lock_blocked(e) { continue }
+        // Scheduling uses the refreshed catalog. process_frame still
+        // checks the current leader and credential before each dispatch.
+        if c.login.credential() is .Some(id) && e.cached_login(wall_seconds(), id)?.is_none() {
             if expired is .None || (expired is .Some(j) && earlier(clients, i, j)) { expired = .Some(i) }
             continue
         }
-        if c.query is .Waiting && c.session.lock_blocked(e) { continue }
         if best is .Some((j, prior)) {
             if branch == prior {
                 if !earlier(clients, i, j) { continue }
@@ -807,15 +821,19 @@ priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: V
 // A full batch can hide a ready listener. Coalesce client events until
 // the listener is found or one rotation of the registered sockets ends.
 priv fn poll_clients(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
-    mut clients: Vec<Client>, mut active: Vec<u64>, slots: Map<u64, u64>, timeout: u64) -> bool
+    mut clients: Vec<Client>, mut active: Vec<u64>, slots: Map<u64, u64>, mut admin: Operator, timeout: u64) -> bool
     needs { std.sys.Poll } fails { std.sys.IoError } {
     let incoming = false
     let delay = timeout
-    for _ in 0..((clients.len() + 1) / std.sys.POLL_BATCH + 1) {
+    for _ in 0..((clients.len() + admin.peers.len() + 4) / std.sys.POLL_BATCH + 1) {
         let n = std.sys.Poll.wait(mut poll, mut events, .Some(delay))?
         delay = 0
         for event in events {
             if event.token.raw == 0 { incoming = true; continue }
+            if event.token.raw >= OPERATOR_LISTENER {
+                let _ = admin.ready.insert(event.token.raw)
+                continue
+            }
             if slots.lookup(event.token.raw) is .Some(i) {
                 activate(mut active, mut clients[i], i)
                 if event.error {
@@ -938,6 +956,21 @@ priv fn maintain(mut e: transactions.Engine, now: u64) -> bool
     }
 }
 
+// Only pending work can produce a SQL timeout without a socket event.
+// The poll API and executor deadlines both use monotonic nanoseconds.
+priv fn idle_delay(clients: Vec<Client>, active: Vec<u64>, now: u64) -> u64 {
+    let delay = 25000000u64
+    for i in active {
+        let c = clients[i]
+        if c.closing || !(c.query is .Waiting) || c.sending() { continue }
+        let at = c.session.wait_deadline()
+        if at == 0 { continue }
+        if at <= now { return 0 }
+        delay = std.num.min(delay, at - now)
+    }
+    delay
+}
+
 priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Network, security: Option<tls.Context>, signals: std.sys.SignalWatcher,
     verifier: pgwire.Verifier, operator: command.Context, socket: Option<str>, work: std.sync.Channel<ArchiveWork>,
     replies: std.sync.Channel<ArchiveReply>, mut progress: ArchiveProgress, archive: bool)
@@ -987,20 +1020,20 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
         // extra entry at the backlog boundary. At most two per SQL turn.
         let capacity = options.backlog.to_u64() + 1
         let budget = capacity
-        let timeout = if immediate { 0u64 } else { 25000000u64 }
+        let timeout = if immediate { 0u64 } else { idle_delay(clients, active, std.sys.Clock.now()) }
         // Suppress a full listener only while sleeping. A client event
         // can wake the loop after capacity has returned without any local
         // descriptor closing. Always drain admission before the next SQL.
         if deferred && timeout != 0 {
             std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
-            let _ = poll_clients(mut poll, mut events, mut clients, mut active, slots, timeout)?
+            let _ = poll_clients(mut poll, mut events, mut clients, mut active, slots, mut admin, timeout)?
             std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
             timeout = 0
         }
         let prepared = false
         loop {
             deferred = false
-            let incoming = poll_clients(mut poll, mut events, mut clients, mut active, slots, timeout)?
+            let incoming = poll_clients(mut poll, mut events, mut clients, mut active, slots, mut admin, timeout)?
             timeout = 0
             service_reserved(mut slot, incoming && budget > 0, verifier, security, mut clients, slots, mut engine, mut poll)?
             if incoming && budget > 0 {
@@ -1047,7 +1080,11 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 } else if !(clients[i].query is .Waiting) && clients[i].output.len() == 0 {
                     refresh_meter(mut clients[i], mut engine, true)?
                 }
-                update_watch(mut clients[i], mut poll)?
+                // A newly queued frame may finish on this turn. Keep
+                // Read until dispatch unless this is already a live wait.
+                if clients[i].queued == 0 || needs_admission(clients[i]) || !(clients[i].watch is .Read) {
+                    update_watch(mut clients[i], mut poll, true)?
+                }
                 let c = clients[i]
                 if c.login.ready() && !c.closing && !c.notified && c.query is .Idle &&
                     c.queued == 0 && c.meter.is_none() && c.input.len() == 0 && !c.sending() {
@@ -1055,13 +1092,13 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 } else { index += 1 }
                 if !replicated && sync_commits.len() >= 32 {
                     flush_deferred_commits(mut clients, sync_commits, sync_now, mut engine)?
-                    for entry in sync_commits { update_watch(mut clients[entry.slot], mut poll)? }
+                    for entry in sync_commits { update_watch(mut clients[entry.slot], mut poll, true)? }
                     sync_commits.clear()
                 }
             }
             if !replicated && !sync_commits.is_empty() {
                 flush_deferred_commits(mut clients, sync_commits, sync_now, mut engine)?
-                for entry in sync_commits { update_watch(mut clients[entry.slot], mut poll)? }
+                for entry in sync_commits { update_watch(mut clients[entry.slot], mut poll, true)? }
             }
             if !prepared { break }
             budget = capacity
@@ -1080,7 +1117,9 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             branches.Error.Unavailable if replicated => oldest_client(clients, active, deferred),
             _ => ?,
         }
-        immediate = next.is_some()
+        // A control reply may already have left without a writable
+        // notification to wake the next buffered frame.
+        immediate = prepared || next.is_some()
         if next is .Some((first_j, first_branch)) {
             let batched: Vec<u64> = []
             let pending_commits: Vec<PendingClientCommit> = []
@@ -1124,7 +1163,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                         if metered(clients[j]) && engine.policy(clients[j].principal) is .Some((_, policy)) &&
                             policy.time_limit.is_some() { break }
                         if same_branch_contended || deferred || slot.is_some() { break }
-                        if poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? {
+                        if poll_clients(mut poll, mut events, mut clients, mut active, slots, mut admin, 0)? {
                             intake_ready = true
                             break
                         }
@@ -1160,7 +1199,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 let pending_startup = for m in active {
                     if !clients[m].closing && !clients[m].login.ready() { break true }
                 } else { false }
-                if pending_startup || poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? {
+                if pending_startup || poll_clients(mut poll, mut events, mut clients, mut active, slots, mut admin, 0)? {
                     break
                 }
                 let next_expired = served_expired
@@ -1176,7 +1215,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 current = .Some((k, next_branch))
             }
             if !replicated { flush_deferred_commits(mut clients, pending_commits, batch_now, mut engine)? }
-            for idx in batched { update_watch(mut clients[idx], mut poll)? }
+            for idx in batched { update_watch(mut clients[idx], mut poll, true)? }
         }
         service_operator(mut admin, mut poll, mut engine)?
         let now = wall_seconds()

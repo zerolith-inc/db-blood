@@ -29,11 +29,14 @@ pub fn Engine.advisory_lock(mut e: Engine, id: u64, owner: u64, request: Advisor
     let depth = e.active[i].scopes.len()
     let tag = AdvisoryTag { key, shared, two_keys }
     e.active[i].advisory_wait = .None
-    for lock in e.advisory {
-        if !advisory_conflict(lock, branch, owner, tag) { continue }
-        if !wait { return false }
-        e.active[i].advisory_wait = .Some(tag)
-        break
+    let resource = (branch, two_keys, key)
+    if e.advisory.get_view(resource) is .Some(held) {
+        for lock in held {
+            if !advisory_conflict(lock, branch, owner, tag) { continue }
+            if !wait { return false }
+            e.active[i].advisory_wait = .Some(tag)
+            break
+        }
     }
     if e.active[i].advisory_wait.is_some() {
         if mixed_deadlock(mut e, id) {
@@ -44,14 +47,28 @@ pub fn Engine.advisory_lock(mut e: Engine, id: u64, owner: u64, request: Advisor
         if e.active[i].executing { e.db.suspend(mut e.active[i].access) }
         fail .Waiting
     }
-    for lock in mut e.advisory {
-        if lock.branch != branch || lock.owner != owner || lock.tag != tag { continue }
-        if session { lock.sessions += 1 }
-        else if lock.tx == 0 { lock.tx = id; lock.depth = depth }
-        return true
+    let held = e.advisory.remove(resource) ?? []
+    let pos = for j in 0..held.len() {
+        if held[j].owner == owner && held[j].tag == tag { break j }
+    } else { held.len() }
+    if pos == held.len() { held.push(.{ branch, owner, tag }) }
+    if session {
+        if held[pos].sessions == 0 {
+            let tags = e.session_keys.remove(owner) ?? Set.new()
+            let _ = tags.insert((two_keys, key, shared))
+            e.session_keys.insert(owner, move tags)
+            let by_owner = (owner, two_keys, key, shared)
+            let roots = e.session_branches.remove(by_owner) ?? Set.new()
+            let _ = roots.insert(branch)
+            e.session_branches.insert(by_owner, move roots)
+        }
+        held[pos].sessions += 1
+    } else if held[pos].tx == 0 {
+        held[pos].tx = id
+        held[pos].depth = depth
+        let _ = e.active[i].advisory_keys.insert((two_keys, key))
     }
-    if session { e.advisory.push(.{ branch, owner, tag, sessions: 1 }) }
-    else { e.advisory.push(.{ branch, owner, tag, tx: id, depth }) }
+    e.advisory.insert(resource, move held)
     true
 }
 
@@ -60,7 +77,8 @@ priv struct MixedStep { tx: u64, target: str, parent: u64 }
 // Walk row, relation, deferrable-snapshot, and session/transaction advisory
 // waits together so cross-subsystem cycles abort with 40P01 instead of hanging.
 priv fn mixed_deadlock(mut e: Engine, start_tx: u64) -> bool {
-    let visited: std.BTreeSet<u64> = std.BTreeSet.new()
+    let visited: Set<u64> = Set.new()
+    let covered: Set<u64> = Set.new()
     let nodes: Vec<MixedStep> = [.{ tx: start_tx, target: "", parent: std.u64.MAX }]
     let next = 0u64
     while next < nodes.len() {
@@ -85,12 +103,11 @@ priv fn mixed_deadlock(mut e: Engine, start_tx: u64) -> bool {
             }
             return true
         }
-        if !visited.insert(cur.tx) { continue }
-        let blockers = e.manager.blockers(cur.tx)
+        let blockers = e.manager.walk_blockers(cur.tx, mut covered)
         if !blockers.is_empty() {
             let mode = e.manager.wait_mode(cur.tx) ?? .Update
             for blocker in blockers {
-                if blocker != cur.tx {
+                if blocker != cur.tx && visited.insert(blocker) {
                     nodes.push(.{ tx: blocker, target: lock_wait_target(mode, blocker), parent: cur_idx })
                 }
             }
@@ -103,14 +120,14 @@ priv fn mixed_deadlock(mut e: Engine, start_tx: u64) -> bool {
                 let target = "$mode on advisory lock (${tag.key})"
                 for other in e.active {
                     if other.branch == tx.branch && other.id != cur.tx &&
-                        (other.connection == owner || (other.connection == 0 && other.id == owner)) {
+                        (other.connection == owner || (other.connection == 0 && other.id == owner)) && visited.insert(other.id) {
                         nodes.push(.{ tx: other.id, target: target.clone(), parent: cur_idx })
                     }
                 }
             }
-            for other in e.active {
-                if other.id != cur.tx && waiting_for_writer(tx, other) {
-                    nodes.push(.{ tx: other.id, target: "ShareLock on transaction ${other.id}", parent: cur_idx })
+            for writer in tx.safe_wait {
+                if writer != cur.tx && e.slots.lookup(writer) is .Some(j) && serial_peer(e.active[j], tx.branch) && visited.insert(writer) {
+                    nodes.push(.{ tx: writer, target: "ShareLock on transaction $writer", parent: cur_idx })
                 }
             }
         }
@@ -121,8 +138,10 @@ priv fn mixed_deadlock(mut e: Engine, start_tx: u64) -> bool {
 priv fn advisory_blockers(e: Engine, tx: Transaction) -> Vec<u64> {
     let owners: Vec<u64> = []
     let .Some(tag) = tx.advisory_wait else { return owners }
-    for lock in e.advisory {
-        if advisory_conflict(lock, tx.branch, tx.connection, tag) && !owners.contains(lock.owner) {
+    let .Some(held) = e.advisory.get_view((tx.branch, tag.two_keys, tag.key)) else { return owners }
+    let seen: Set<u64> = Set.new()
+    for lock in held {
+        if advisory_conflict(lock, tx.branch, tx.connection, tag) && seen.insert(lock.owner) {
             owners.push(lock.owner)
         }
     }
@@ -131,31 +150,54 @@ priv fn advisory_blockers(e: Engine, tx: Transaction) -> Vec<u64> {
 
 priv fn advisory_blocked(e: Engine, tx: Transaction) -> bool {
     let .Some(tag) = tx.advisory_wait else { return false }
-    for lock in e.advisory { if advisory_conflict(lock, tx.branch, tx.connection, tag) { return true } }
+    let .Some(held) = e.advisory.get_view((tx.branch, tag.two_keys, tag.key)) else { return false }
+    for lock in held { if advisory_conflict(lock, tx.branch, tx.connection, tag) { return true } }
     false
 }
 
 pub fn Engine.advisory_unlock(mut e: Engine, owner: u64, target: Option<AdvisoryTag>) -> bool {
+    let .Some(tags) = e.session_keys.remove(owner) else { return false }
+    let selected: Vec<(bool, i64, bool)> = if target is .Some(tag) { [(tag.two_keys, tag.key, tag.shared)] } else { tags.items() }
     let released = false
-    for lock in mut e.advisory {
-        if lock.owner != owner || lock.sessions == 0 { continue }
-        if target is .Some(tag) {
-            if lock.tag != tag { continue }
-            lock.sessions -= 1
-        } else { lock.sessions = 0 }
-        released = true
+    for (two_keys, key, shared) in selected {
+        let by_owner = (owner, two_keys, key, shared)
+        let .Some(roots) = e.session_branches.remove(by_owner) else { continue }
+        for branch in roots.items() {
+            let resource = (branch, two_keys, key)
+            let held = e.advisory.remove(resource) ?? []
+            for lock in mut held {
+                if lock.owner != owner || lock.tag.shared != shared || lock.sessions == 0 { continue }
+                released = true
+                if target.is_some() { lock.sessions -= 1 } else { lock.sessions = 0 }
+                if lock.sessions == 0 { let _ = roots.remove(branch) }
+            }
+            held.retain { lock => lock.tx != 0 || lock.sessions != 0 }
+            if !held.is_empty() { e.advisory.insert(resource, move held) }
+        }
+        if roots.is_empty() { let _ = tags.remove((two_keys, key, shared)) }
+        else { e.session_branches.insert(by_owner, move roots) }
     }
-    e.advisory.retain { lock => lock.tx != 0 || lock.sessions != 0 }
+    if !tags.is_empty() { e.session_keys.insert(owner, move tags) }
     released
 }
 
-priv fn rollback_advisory(mut e: Engine, i: u64, depth: u64) {
-    e.active[i].advisory_wait = .None
+priv fn rollback_advisory(mut e: Engine, i: u64, depth: u64, release: bool = false) {
+    if !release { e.active[i].advisory_wait = .None }
     let id = e.active[i].id
-    for lock in mut e.advisory {
-        if lock.tx == id && lock.depth >= depth { lock.tx = 0 }
+    for (two_keys, key) in e.active[i].advisory_keys.items() {
+        let resource = (e.active[i].branch, two_keys, key)
+        let held = e.advisory.remove(resource) ?? []
+        let keep = false
+        for lock in mut held {
+            if lock.tx != id { continue }
+            if release { lock.depth = std.num.min(lock.depth, depth) }
+            else if lock.depth >= depth { lock.tx = 0 }
+            if lock.tx == id { keep = true }
+        }
+        if !keep { let _ = e.active[i].advisory_keys.remove((two_keys, key)) }
+        held.retain { lock => lock.tx != 0 || lock.sessions != 0 }
+        if !held.is_empty() { e.advisory.insert(resource, move held) }
     }
-    e.advisory.retain { lock => lock.tx != 0 || lock.sessions != 0 }
 }
 
 pub fn Engine.advisory_session(mut e: Engine, id: u64, owner: u64) fails { Error } {
