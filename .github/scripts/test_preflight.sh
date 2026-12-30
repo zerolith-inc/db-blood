@@ -154,3 +154,11 @@ if grep -Fq $'Python passed: a\t' log; then
     echo "published a pass for the failed probe" >&2
     exit 1
 fi
+
+# A long probe at the end of the registry must get a worker even when all
+# preceding probes depend on it starting. Keep reporting in registry order.
+cp probe.py formal/single_server.py
+printf 'a\tprobe.py %s long\n' one two three >formal/vectors/python_cases.tsv
+printf 'a\tformal/single_server.py long one\n' >>formal/vectors/python_cases.tsv
+python3 -I -m harness.cases a >log
+sed -n 's/^Python passed: //p' log | diff -u formal/vectors/python_cases.tsv -

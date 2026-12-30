@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -1409,12 +1410,36 @@ def validate_blood_execution(report):
     if not (report.get("ok") and report.get("picked") == report.get("executed") == report.get("passed")
             == len(choices) > 0 and report.get("skipped") == 0
             and report.get("refused") == 0 and report.get("omitted") == 0):
-        raise ValueError("incomplete Blood test run")
+        # Keep raw output and rerun details in the artifact.
+        failures = [(c["name"], (c.get("observation") or {}).get("stop")) for c in choices
+                    if (c.get("observation") or {}).get("stop") != "Complete"]
+        raise ValueError(f"incomplete Blood test run: passed={report.get('passed')} "
+                         f"picked={report.get('picked')} failed={report.get('failed')} "
+                         f"first incomplete tests={json.dumps(failures[:5])}")
     for choice in choices:
         observed = choice["observation"]
         if (choice.get("first", 0) != 0 or observed["stop"] != "Complete"
                 or observed["ran"] != choice["cases"] or observed["ran"] < 1):
             raise ValueError(f"incomplete Blood test: {choice['name']}")
+
+
+def compare_blood_catalogs(base, base_lanes, cand_lanes, blood_changed):
+    # The archived base and working tree have independent Blood workspaces.
+    # Keep each workspace's selector queries serial to bound compiler memory.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        previous = pool.submit(blood_catalog, base, base_lanes)
+        report = None
+        if blood_changed:
+            path = Path("target/evidence/blood-baseline.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as output:
+                result = subprocess.run(["blood", "test", "--json"], stdout=output,
+                                        env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"))
+            report = json.loads(path.read_bytes())
+            validate_blood_execution(report)
+            result.check_returncode()
+        current = blood_catalog(".", cand_lanes, report=report)
+        preserve_blood_catalog(previous.result(), current)
 
 
 def preserve_blood_catalog(base_entries, cand_entries):
@@ -1538,6 +1563,16 @@ def self_test():
         rejected(preserve_steps, {"run": steps}, {"run": broken})
     rejected(preserve_steps, {"run": steps}, {"another": steps})
     validate_blood_execution(sample_report())
+    failed = sample_report()
+    failed.update(ok=False, passed=0, failed=1)
+    failed["choices"][0]["observation"].update(stop="Failed", detail="private test output")
+    try:
+        validate_blood_execution(failed)
+    except ValueError as error:
+        if "pkg.read.db.v2" not in str(error) or "private test output" in str(error):
+            raise AssertionError("failure summary must identify the test without its output") from error
+    else:
+        raise AssertionError("accepted failed Blood test")
     rejected(validate_blood_execution, sample_report(skipped=1))
     rejected(validate_blood_execution, sample_report(cases=8, ran=1))
     rejected(validate_blood_execution, sample_report(first=1))
@@ -1800,15 +1835,7 @@ def baseline(base):
         if (blood_changed or lanes_changed) and Path(tmp, "package.blood").exists():
             if not Path("package.blood").is_file():
                 raise ValueError("missing root package.blood")
-            base_cat = blood_catalog(tmp, base_lanes)
-            if blood_changed:
-                report = json.loads(subprocess.check_output(
-                    ["blood", "test", "--json"], env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")))
-                validate_blood_execution(report)
-                cand_cat = blood_catalog(".", cand_lanes, report=report)
-            else:
-                cand_cat = blood_catalog(".", cand_lanes)
-            preserve_blood_catalog(base_cat, cand_cat)
+            compare_blood_catalogs(tmp, base_lanes, cand_lanes, blood_changed)
     inputs = {}
     protected = {".jsonl", ".tsv", ".hex", ".cfg"}
     for name in git("ls-tree", "-r", "-z", "--name-only", revision, "formal", "tools").split("\0")[:-1]:
