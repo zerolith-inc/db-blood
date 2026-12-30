@@ -131,6 +131,35 @@ priv fn catalog_join_with(mut effects: ScalarEffects, data: CatalogData, left: C
         heap.rows[..]
     } else { right.rows[..] }
     let reusable = !index.pairs.is_empty() && tests.args.is_empty() && static_loc.is_some()
+    let hash_left = !outer && !preserve_right && !reusable && !index.pairs.is_empty() && left.rows.len() < right_rows.len
+    if hash_left {
+        for l in 0..left.rows.len() {
+            add_candidate(mut index, l, left.rows[l], left.columns, false)?
+        }
+        let matched_pairs: Vec<(u64, u64)> = []
+        let remaining = 100000u64
+        if !index.buckets.is_empty() {
+            for i in 0..right_rows.len {
+                let row = right_rows[i]
+                if !tests.args.is_empty() && eval_target(mut effects, data, right.columns, row, tests)? != .Some("t") { continue }
+                let matches = candidates_for(index, row, right.columns, true)?
+                if matches.len > remaining { fail Diagnostic { code: "54000" } }
+                remaining -= matches.len
+                for l in matches { matched_pairs.push((l, i)) }
+            }
+            matched_pairs.sort_by { a, b =>
+                let first = a.0.cmp(b.0)
+                if !(first is .Equal) { first } else { a.1.cmp(b.1) }
+            }
+            for (l, i) in matched_pairs {
+                let row = left.rows[l].clone()
+                for x in right_rows[i] { row.push(x.clone()) }
+                if predicate is .Some(expr) && eval_target(mut effects, data, result.columns, row, expr)? != .Some("t") { continue }
+                result.rows.push(move row)
+            }
+        }
+        return result
+    }
     let matched_right: Set<u64> = Set.new()
     if reusable && static_loc is .Some(loc) && effects.static_joins.remove(loc) is .Some(saved) {
         index = move saved
@@ -423,33 +452,56 @@ priv fn connected_join(mut effects: ScalarEffects, data: CatalogData, mut input:
     let changed = false
     while order.len() < rest.len {
         let pick = std.u64.MAX
+        let best_tier = 3u64
+        let best_rows = std.u64.MAX
+        let best_edges = 0u64
         for j in 0..rest.len {
             if starts[j] == starts[j+1] { return false }
             if physical[starts[j]] != std.u64.MAX { continue }
-            if pick == std.u64.MAX { pick = j }
-            let connected = for (a,b) in edges {
+            let rows_len = rest[j].rows.len()
+            let conn_edges = 0u64
+            for (a,b) in edges {
                 if (physical[a] < width && b >= starts[j] && b < starts[j+1]) ||
-                    (physical[b] < width && a >= starts[j] && a < starts[j+1]) { break true }
-            } else { false }
-            if connected { pick = j; break }
+                    (physical[b] < width && a >= starts[j] && a < starts[j+1]) { conn_edges += 1 }
+            }
+            // Empty/single-row inputs never expand cardinality and expose extra join keys.
+            let tier = if rows_len <= 1 { 0u64 } else if conn_edges > 0 { 1u64 } else { 2u64 }
+            let better = pick == std.u64.MAX || tier < best_tier ||
+                (tier == best_tier && (rows_len < best_rows || (rows_len == best_rows && conn_edges > best_edges)))
+            if better {
+                pick = j
+                best_tier = tier
+                best_rows = rows_len
+                best_edges = conn_edges
+            }
         }
         if pick != order.len() { changed = true }
         order.push(pick)
         for k in starts[pick]..starts[pick+1] { physical[k] = width; width += 1 }
     }
     if !changed { return false }
+    let trial = input.clone()
+    let trial_effects = ScalarEffects {}
     let pending = filters.clone()
     remap_inputs(mut pending, physical)
-    for j in order {
-        catalog_prune(data, mut input, mut pending)?
-        input = catalog_join_with(mut effects, data, input, rest[j], .None, false, .Some(pending.clone()))?
+    let ok = try {
+        for j in order {
+            catalog_prune(data, mut trial, mut pending)?
+            trial = catalog_join_with(mut trial_effects, data, trial, rest[j], .None, false, .Some(pending.clone()))?
+        }
+        true
+    } catch {
+        Diagnostic { code: "54000", .. } => false,
+        _ => ?,
     }
-    input.columns = columns.to_vec()
-    for row in mut input.rows {
+    if !ok { return false }
+    trial.columns = columns.to_vec()
+    for row in mut trial.rows {
         let restored: Vec<Option<str>> = []
         for slot in physical { restored.push(std.mem.replace(mut row[slot], .None)) }
         row = move restored
     }
+    input = move trial
     true
 }
 

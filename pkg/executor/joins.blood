@@ -128,24 +128,12 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
     fetch.order.clear()
     fetch.sources = sources.clone()
     if join.excluded || slice.limit == 0 { return take_rows(mut fetch, fields)? }
-    let candidates: Vec<Record> = []
-    let sorted_right_ids: Vec<u64> = []
-    if at.update_lock.is_some() && fetch.lock_initialized {
-        candidates = fetch.candidates.clone()
-        sorted_right_ids = fetch.join_right_ids.clone()
-    } else {
+    if !(at.update_lock.is_some() && fetch.lock_initialized) {
+        fetch.candidates.clear()
+        fetch.join_right_ids.clear()
         let left = records(mut e, tx, tables[0], .All, .Heap, .Constant, permissions[0])?
         let right = records(mut e, tx, tables[1], .All, .Heap, .Constant, permissions[1])?
-        let by_key: Map<Vec<u8>, Vec<u64>> = Map.new()
         let key_columns: Vec<keys.Column> = [.{ kind: key_kind, desc: false }]
-        for i in 0..right.len() {
-            let values = right[i].values
-            if values[right_key] is .Null { continue }
-            let cell = reference_cast(key_cell(tables[1].columns[right_key], values[right_key])?,key_kind)?
-            let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
-            by_key.push_entry(key, i)
-        }
-        let unmatched: Vec<u64> = if join.outer { [right.len()] } else { [] }
         let tuples: Vec<Tuple> = []
         let right_ids: Vec<u64> = []
         // A portal quota can suspend a scan. Only SQL LIMIT bounds its complete result.
@@ -175,36 +163,97 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
             }
         }
         let nulls: Vec<keys.Value> = Vec.filled(tables[1].columns.len(), keys.Value.Null)
-        for l in 0..left.len() {
-            if order.is_none() && fetch.data.len() >= stop { break }
-            let row = left[l]
-            let cell = reference_cast(key_cell(tables[0].columns[left_key], row.values[left_key])?,key_kind)?
-            let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
-            let matches = if by_key.get_view(key) is .Some(bucket) { bucket[..] } else { unmatched[..] }
-            for i in matches {
-                if system_null is .Some((side, want_null)) && (side == 1 && i == right.len()) != want_null { continue }
-                if top != 0 && order is .Some(pos) {
-                    let suffix = if i == right.len() { nulls[..] } else { right[i].values[..] }
-                    if !accepts(pair_filter, if right_test { suffix } else { row.values[..] })? { continue }
-                    let value = if pos < width { key_cell(types[pos], row.values[pos])? }
-                        else { key_cell(types[pos], suffix[pos-width])? }
-                    let .Ok(sort) = try keys.encode([.{ kind: kinds[pos], desc: join.descending }], [value])
-                        else { fail catalog.Error.Corrupt }
-                    add_tuple(mut tuples, .{ key: sort, index: l*stride+i }, top)
-                    continue
+        if !join.outer && left.len() < right.len() {
+            let by_left: Map<Vec<u8>, Vec<u64>> = Map.new()
+            for l in 0..left.len() {
+                let values = left[l].values
+                if values[left_key] is .Null { continue }
+                let cell = reference_cast(key_cell(tables[0].columns[left_key], values[left_key])?, key_kind)?
+                let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
+                by_left.push_entry(key, l)
+            }
+            if !by_left.is_empty() {
+                let matched_pairs: Vec<(u64, u64)> = []
+                for i in 0..right.len() {
+                    let values = right[i].values
+                    if values[right_key] is .Null { continue }
+                    let cell = reference_cast(key_cell(tables[1].columns[right_key], values[right_key])?, key_kind)?
+                    let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
+                    if by_left.get_view(key) is .Some(bucket) {
+                        for l in bucket { matched_pairs.push((l, i)) }
+                    }
                 }
-                let values = row.values.clone()
-                if i == right.len() { for _ in tables[1].columns { values.push(.Null) } }
-                else { for value in right[i].values { values.push(value.clone()) } }
-                if !accepts(filter, values)? { continue }
-                if order is .Some(pos) {
-                    let .Ok(sort) = try keys.encode([.{ kind: kinds[pos], desc: join.descending }], [key_cell(types[pos], values[pos])?])
-                        else { fail catalog.Error.Corrupt }
-                    tuples.push(.{ key: sort, index: fetch.data.len() })
+                matched_pairs.sort_by { a, b =>
+                    let first = a.0.cmp(b.0)
+                    if !(first is .Equal) { first } else { a.1.cmp(b.1) }
                 }
-                if lock_range(at, join.right) { right_ids.push(right[i].id) }
-                fetch.data.push(.{ id: row.id, values })
+                for (l, i) in matched_pairs {
+                    if order.is_none() && fetch.data.len() >= stop { break }
+                    if system_null is .Some((side, want_null)) && (side == 1 && i == right.len()) != want_null { continue }
+                    let row = left[l]
+                    if top != 0 && order is .Some(pos) {
+                        let suffix = right[i].values[..]
+                        if !accepts(pair_filter, if right_test { suffix } else { row.values[..] })? { continue }
+                        let value = if pos < width { key_cell(types[pos], row.values[pos])? }
+                            else { key_cell(types[pos], suffix[pos-width])? }
+                        let .Ok(sort) = try keys.encode([.{ kind: kinds[pos], desc: join.descending }], [value])
+                            else { fail catalog.Error.Corrupt }
+                        add_tuple(mut tuples, .{ key: sort, index: l*stride+i }, top)
+                        continue
+                    }
+                    let values = row.values.clone()
+                    for value in right[i].values { values.push(value.clone()) }
+                    if !accepts(filter, values)? { continue }
+                    if order is .Some(pos) {
+                        let .Ok(sort) = try keys.encode([.{ kind: kinds[pos], desc: join.descending }], [key_cell(types[pos], values[pos])?])
+                            else { fail catalog.Error.Corrupt }
+                        tuples.push(.{ key: sort, index: fetch.data.len() })
+                    }
+                    if lock_range(at, join.right) { right_ids.push(right[i].id) }
+                    fetch.data.push(.{ id: row.id, values })
+                }
+            }
+        } else {
+            let by_key: Map<Vec<u8>, Vec<u64>> = Map.new()
+            for i in 0..right.len() {
+                let values = right[i].values
+                if values[right_key] is .Null { continue }
+                let cell = reference_cast(key_cell(tables[1].columns[right_key], values[right_key])?,key_kind)?
+                let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
+                by_key.push_entry(key, i)
+            }
+            let unmatched: Vec<u64> = if join.outer { [right.len()] } else { [] }
+            for l in 0..left.len() {
                 if order.is_none() && fetch.data.len() >= stop { break }
+                let row = left[l]
+                let cell = reference_cast(key_cell(tables[0].columns[left_key], row.values[left_key])?,key_kind)?
+                let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
+                let matches = if by_key.get_view(key) is .Some(bucket) { bucket[..] } else { unmatched[..] }
+                for i in matches {
+                    if system_null is .Some((side, want_null)) && (side == 1 && i == right.len()) != want_null { continue }
+                    if top != 0 && order is .Some(pos) {
+                        let suffix = if i == right.len() { nulls[..] } else { right[i].values[..] }
+                        if !accepts(pair_filter, if right_test { suffix } else { row.values[..] })? { continue }
+                        let value = if pos < width { key_cell(types[pos], row.values[pos])? }
+                            else { key_cell(types[pos], suffix[pos-width])? }
+                        let .Ok(sort) = try keys.encode([.{ kind: kinds[pos], desc: join.descending }], [value])
+                            else { fail catalog.Error.Corrupt }
+                        add_tuple(mut tuples, .{ key: sort, index: l*stride+i }, top)
+                        continue
+                    }
+                    let values = row.values.clone()
+                    if i == right.len() { for _ in tables[1].columns { values.push(.Null) } }
+                    else { for value in right[i].values { values.push(value.clone()) } }
+                    if !accepts(filter, values)? { continue }
+                    if order is .Some(pos) {
+                        let .Ok(sort) = try keys.encode([.{ kind: kinds[pos], desc: join.descending }], [key_cell(types[pos], values[pos])?])
+                            else { fail catalog.Error.Corrupt }
+                        tuples.push(.{ key: sort, index: fetch.data.len() })
+                    }
+                    if lock_range(at, join.right) { right_ids.push(right[i].id) }
+                    fetch.data.push(.{ id: row.id, values })
+                    if order.is_none() && fetch.data.len() >= stop { break }
+                }
             }
         }
         if top == 0 { tuples.sort_by { x, y => x.key.cmp(y.key) } }
@@ -219,10 +268,12 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
             fetch.data.push(.{ id: row.id, values })
         }
         if at.update_lock.is_some() {
+            fetch.candidates.reserve(fetch.data.len())
+            if lock_range(at, join.right) { fetch.join_right_ids.reserve(fetch.data.len()) }
             for idx in 0..fetch.data.len() {
                 let pos = if fetch.order.is_empty() { idx } else { fetch.order[idx] }
-                candidates.push(fetch.data[pos].clone())
-                if lock_range(at, join.right) { sorted_right_ids.push(right_ids[pos]) }
+                fetch.candidates.push(std.mem.replace(mut fetch.data[pos], .{ id: 0, values: [] }))
+                if lock_range(at, join.right) { fetch.join_right_ids.push(right_ids[pos]) }
             }
             fetch.data.clear()
             fetch.order.clear()
@@ -238,10 +289,10 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
         let sql_rem = if emitted >= slice.limit { 0u64 } else { slice.limit - emitted }
         let quota = if fetch.limit == 0 { sql_rem } else { std.num.min(fetch.limit, sql_rem) }
         let locked: Vec<Record> = []
-        while cursor < candidates.len() && locked.len() < quota {
-            let row = candidates[cursor].clone()
+        while cursor < fetch.candidates.len() && locked.len() < quota {
+            let row = fetch.candidates[cursor].clone()
             let orig_right_null = row.values[width + right_key] is .Null
-            let right_id = if lock_range(at, join.right) { sorted_right_ids[cursor] } else { 0u64 }
+            let right_id = if lock_range(at, join.right) { fetch.join_right_ids[cursor] } else { 0u64 }
             cursor += 1
             let matched = for j in 0..ranges.len() {
                 if !lock_range(at, ranges[j]) { continue }
@@ -264,7 +315,7 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
             emitted += 1
             locked.push(move row)
         }
-        let has_more = fetch.limit != 0 && locked.len() == fetch.limit && cursor < candidates.len() && emitted < slice.limit
+        let has_more = fetch.limit != 0 && locked.len() == fetch.limit && cursor < fetch.candidates.len() && emitted < slice.limit
         fetch = .{
             until: fetch.until,
             time_zone: fetch.time_zone.clone(),
@@ -275,8 +326,8 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
             scan_cursor: cursor,
             locked_skipped: skipped,
             locked_emitted: emitted,
-            candidates: if has_more { move candidates } else { [] },
-            join_right_ids: if has_more { move sorted_right_ids } else { [] },
+            candidates: if has_more { std.mem.replace(mut fetch.candidates, []) } else { [] },
+            join_right_ids: if has_more { std.mem.replace(mut fetch.join_right_ids, []) } else { [] },
             sources: move sources,
             data: move locked,
         }
