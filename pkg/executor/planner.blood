@@ -62,15 +62,9 @@ priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Tabl
     stmt: parser.Statement, forced: Option<Path>, binding: Binding, mut cache: SchemaCache) -> Plan
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let plan = Plan { forced: forced.is_some(), writes: [] }
-    if stmt is .Select { predicate, order, targets, page, .. } {
+    // Simple SELECT chooses its path after resolving every comparison.
+    if stmt is .Select { .. } {
         if forced is .Some(path) { plan.path = path.clone() }
-        else if predicate is .Some(eq) && (eq.op is .Equal || eq.op is .AtLeast || eq.op is .In) {
-            plan.path = read_path(mut e, tx, schema, eq.column, !(eq.op is .AtLeast), mut cache)?
-        }
-        else if predicate.is_none() && page.limit.is_some() && order is .Some(field) {
-            let alias = for item in targets { if item is .Column(col) && col.alias == field { break true } } else { false }
-            if !alias { plan.path = read_path(mut e, tx, schema, field, false, mut cache)? }
-        }
         return plan
     }
     if !(stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. }) { return plan }
@@ -185,11 +179,23 @@ priv fn generic_scan(mut history: PlanHistory, schema: catalog.Table, mut path: 
 // Only live portals need to retain resources against same-session DDL.
 // Historical sessions plan on their fixed cut when execution begins.
 priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
-    stmt: parser.Statement, filter: Option<Filter>, mut params: Parameters) -> Binding
+    stmt: parser.Statement, filter: PredicatePlan, mut params: Parameters) -> Binding
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if stmt is .Insert { .. } { return .Insert(schema.columns.len()) }
+    if stmt is .Select { predicate, conjuncts, excluded, .. } {
+        let parameter = (predicate is .Some(first) && parameterized(first)) ||
+            (for term in conjuncts { if parameterized(term) { break true } } else { false })
+        let empty = excluded || filter.scan is .Never
+        let path = if empty { Path.Heap }
+            else { select_path(mut e, tx, schema, select_terms(filter.scan), filter.sort, mut params.decoded)? }
+        if parameter {
+            let size = relation_size(mut e, tx, schema)?
+            let generic = generic_scan(mut params.history, schema, mut path, size, predicate, empty, false)
+            if !generic && empty { return .NoRows }
+        } else if empty { return .NoRows }
+        return .Scan { table: schema.name.clone(), path }
+    }
     let predicate = match stmt {
-        .Select { predicate, .. } => predicate,
         .Update { predicate, .. } => predicate,
         .Delete { predicate, .. } => predicate,
         _ => return .Deferred,
@@ -207,14 +213,9 @@ priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
             parameter = true
             null_value = params.values[n-1] is .Null
         }
-        if parameter || (comparable && !(eq.value is .Null) && filter is .Some(.Rows(.Column(_, _, _, _)))) {
+        if parameter || (comparable && !(eq.value is .Null) && filter.scan is .Column(_, _, _, _)) {
             path = read_path(mut e, tx, schema, eq.column, eq.op is .Equal, mut params.decoded)?
-        } else if stmt is .Select { .. } && eq.op is .In && filter is .Some(.Rows(.Any(_, _, _, _, widened))) && !widened {
-            path = read_path(mut e, tx, schema, eq.column, true, mut params.decoded)?
         }
-    } else if stmt is .Select { order: .Some(field), targets, .. } {
-        let alias = for item in targets { if item is .Column(col) && col.alias == field { break true } } else { false }
-        if !alias { path = read_path(mut e, tx, schema, field, false, mut params.decoded)? }
     }
     let narrow = !params.update_casts.is_empty()
     if parameter || narrow {
@@ -230,7 +231,6 @@ priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
         }
     }
     if predicate is .Some(eq) && (eq.op is .Equal || eq.op is .AtLeast) && eq.value is .Null { return .NoRows }
-    if stmt is .Select { .. } { return .Scan { table: schema.name.clone(), path } }
     if path is .Index(name) { return .Modify(object_id(mut e, tx, name)?) }
     .Deferred
 }
@@ -318,12 +318,55 @@ priv fn result_sources(table: catalog.Table, targets: [parser.ResultTarget], sel
     result
 }
 
+priv fn parameterized(term: parser.Comparison) -> bool {
+    if term.value is .Parameter(_) { return true }
+    for (item, _) in term.alternatives { if item is .Parameter(_) { return true } }
+    false
+}
+
+priv fn conjunct_location(at: parser.Locations, i: u64) -> parser.TermLocation {
+    if i < at.conjunct_locations.len() { at.conjunct_locations[i] } else { .{} }
+}
+
+priv struct PredicatePlan {
+    scan: RowFilter = .All, sort: SortKey = .Constant,
+    oid: Option<u32> = .None, overflow: bool = false, tuple_attribute: bool = false,
+}
+
+// Defer system-attribute execution errors until ORDER BY and lock targets
+// have resolved. An empty intersection does not short-circuit analysis.
+priv fn append_filter(mut plan: PredicatePlan, mut rows: Vec<RowFilter>, move filter: Filter) {
+    match move filter {
+        .TableOid(id) => {
+            if plan.oid is .Some(previous) && previous != id { plan.scan = .Never }
+            plan.oid = .Some(id)
+        },
+        .OidOverflow => plan.overflow = true,
+        .TupleAttribute => plan.tuple_attribute = true,
+        .Rows(row) => {
+            if row is .All || plan.scan is .Never { return }
+            if row is .Never || row is .Column(_, _, .Null, _) { plan.scan = .Never; return }
+            rows.push(move row)
+        },
+    }
+}
+
 // Resolve the same source positions for Describe and execution. Even after
 // exceeding the width limit, finish name resolution before reporting 54011.
 priv fn analyze_select(table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Comparison>,
-    order: Option<str>, at: parser.Locations, mut params: Parameters) -> (Projection, Filter, SortKey) fails { Diagnostic } {
+    conjuncts: [parser.Comparison], order: Option<str>, at: parser.Locations, mut params: Parameters) -> (Projection, PredicatePlan) fails { Diagnostic } {
     let projection = result_sources(table, targets, true)?
-    let filter = analyze_filter(table, predicate, at, mut params)?
+    let filter = PredicatePlan {}
+    let rows: Vec<RowFilter> = []
+    append_filter(mut filter, mut rows, analyze_filter(table, predicate, at, mut params)?)
+    for i in 0..conjuncts.len() {
+        let location = conjunct_location(at, i)
+        let term_at = parser.Locations { filter: location.filter, comparison: location.comparison, operand: location.operand, values: [] }
+        append_filter(mut filter, mut rows, analyze_filter(table, .Some(conjuncts[i].clone()), term_at, mut params)?)
+    }
+    if !(filter.scan is .Never) && !rows.is_empty() {
+        filter.scan = if rows.len() == 1 { rows.pop() ?? .All } else { .And(move rows) }
+    }
     let output: Option<u64> = .None
     if order is .Some(label) && at.order_qualifier.table.is_empty() && projection.width <= 1664 {
         output = output_order(row_fields(table, 0, projection.sources, targets), projection.sources, label, at.ordering)?
@@ -335,14 +378,15 @@ priv fn analyze_select(table: catalog.Table, targets: [parser.ResultTarget], pre
     // PostgreSQL adds a hidden result entry for an omitted ORDER BY key.
     let hidden = order.is_some() && !(sort is .Column(pos) && projection.sources.contains(pos))
     if projection.width > 1664 || (projection.width == 1664 && hidden) { fail Diagnostic { code: "54011" } }
-    (projection, filter, sort)
+    filter.sort = sort
+    (projection, move filter)
 }
 
 priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parser.Locations,
-    phase: Phase, mut params: Parameters, read_only_command: bool = false) -> (Option<Filter>, Projection) fails { Diagnostic } {
+    phase: Phase, mut params: Parameters, read_only_command: bool = false) -> (PredicatePlan, Projection) fails { Diagnostic } {
     // Fold numeric assignments and int8-to-oid casts only after resolving
     // unknown strings, operators, ORDER BY and every locking target.
-    let selected: Option<Filter> = .None
+    let selected = PredicatePlan {}
     let projection = Projection {}
     let overflow = false
     match stmt {
@@ -357,7 +401,7 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
         .Update { column: field, value, predicate, returning, extra, .. } => {
             if !at.condition.is_empty() { let _ = write_expression(table,at.condition,at.target_alias,mut params,false,true)? }
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
-            else { selected = .Some(.Rows(stored_filter(table, predicate, at, mut params)?)) }
+            else { selected.scan = stored_filter(table, predicate, at, mut params)? }
             let defer_casts = !read_only_command && phase is .Bind(_)
             let set = parser.Comparison { column: field.clone(), value: value.clone() }
             let resolved_first = resolve_assignment(table, .Some(set), at, mut params, defer_casts)?
@@ -375,15 +419,15 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
         .Delete { predicate, returning, .. } => {
             if !at.condition.is_empty() { let _ = write_expression(table,at.condition,at.target_alias,mut params,false,true)? }
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
-            else { selected = .Some(.Rows(stored_filter(table, predicate, at, mut params)?)) }
+            else { selected.scan = stored_filter(table, predicate, at, mut params)? }
             projection = result_sources(table, returning)?
         },
-        .Select { targets, predicate, order, page, .. } => {
-            let (positions, filter, _) = analyze_select(table, targets, predicate, order, at, mut params)?
+        .Select { targets, predicate, conjuncts, order, page, .. } => {
+            let (positions, filter) = analyze_select(table, targets, predicate, conjuncts, order, at, mut params)?
             let _ = resolve_page(page, at, mut params, false)?
             projection = move positions
-            overflow = filter is .OidOverflow
-            selected = .Some(move filter)
+            overflow = filter.overflow
+            selected = move filter
         },
         _ => {},
     }
