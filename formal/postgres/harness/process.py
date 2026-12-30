@@ -29,7 +29,7 @@ def wait_until(predicate, *, timeout=5.0, interval=0.01, failure="timed out", ex
         time.sleep(interval)
 
 
-def admin_api(method, path, status, body=None, token=None, *, socket_path=None, timeout=5):
+def admin_api(method, path, status, body=None, token=None, *, socket_path=None, timeout=5, observe=None):
     target = socket_path or os.environ["ZEROLITH_ADMIN_SOCKET"]
     with closing(http.client.HTTPConnection("localhost", timeout=timeout)) as conn:
         conn.sock = socket.socket(socket.AF_UNIX)
@@ -41,24 +41,30 @@ def admin_api(method, path, status, body=None, token=None, *, socket_path=None, 
             headers["Authorization"] = f"Bearer {token}"
         conn.request(method, path, payload, headers)
         with conn.sock.makefile("rb") as stream:
-            if stream.readline().split()[:2] != [b"HTTP/1.1", str(status).encode()]:
-                raise AssertionError((method, path, "unexpected HTTP status", status))
+            status_parts = stream.readline().split()[:2]
             parsed = http.client.parse_headers(stream)
-            if (parsed.get_all("Content-Type") != ["application/json"]
-                    or parsed.get_all("Connection") != ["close"]):
-                raise AssertionError((method, path, "unexpected headers", dict(parsed)))
             raw = stream.read()
-            if parsed.get_all("Content-Length") != [str(len(raw))]:
-                raise AssertionError((method, path, "content-length mismatch", len(raw)))
+        actual_status = int(status_parts[1]) if len(status_parts) == 2 and status_parts[1].isdigit() else -1
+        if observe is not None:
+            observe(actual_status, raw)
+        if status_parts != [b"HTTP/1.1", str(status).encode()]:
+            raise AssertionError((method, path, "unexpected HTTP status", status_parts, status))
+        if (parsed.get_all("Content-Type") != ["application/json"]
+                or parsed.get_all("Connection") != ["close"]):
+            raise AssertionError((method, path, "unexpected headers", dict(parsed)))
+        if parsed.get_all("Content-Length") != [str(len(raw))]:
+            raise AssertionError((method, path, "content-length mismatch", len(raw)))
         return json.loads(raw)
 
 
-def zerolith_cli(*args, error=None, token=None, executable=None, env=None, timeout=10):
+def zerolith_cli(*args, error=None, token=None, executable=None, env=None, timeout=10, observe=None):
     run_env = os.environ if env is None else env
     if token is not None:
         run_env = run_env | {"ZEROLITH_TOKEN": token}
     result = subprocess.run([executable or sys.argv[1], *args, "--json"],
                             env=run_env, capture_output=True, timeout=timeout)
+    if observe is not None:
+        observe(result.returncode, result.stdout)
     if (result.returncode == 0) != (error is None) or result.returncode < 0:
         raise AssertionError((args, result))
     body = json.loads(result.stdout)
