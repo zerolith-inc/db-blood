@@ -849,7 +849,7 @@ def script_workflow(name, root, binary):
     if not script.is_file():
         detail = f"{SCRIPTS[name]} is not in this revision"
         if name.startswith("tls/"):
-            from local_process import HOST, configure, free_port, running
+            from harness.local import HOST, configure, free_port, running
             configure(root)
             with running(binary, root / "data", free_port()) as (_, conn), \
                     socket.create_connection((HOST, conn.info.port), timeout=5) as peer:
