@@ -64,7 +64,7 @@ test "successor group is bounded, cancellable and cannot cross a failed predeces
             // A cancelled slot is not reusable until the next turn. This
             // bounds stale client identifiers even under repeated cancels.
             let cancelled = 0u64
-            for i in 0..31u32 {
+            for i in 0..30u32 {
                 let b = read_client(i+2, "UPDATE t SET v=v+1 WHERE k=1")
                 let accepted: Option<Option<bool>> = try try_service_client_frame(mut b, mut e, true)
                 if accepted == .Some(.Some(true)) && b.session.deferred_commit_item() is .Some((_, id)) &&
@@ -76,6 +76,8 @@ test "successor group is bounded, cancellable and cannot cross a failed predeces
                     }
                 }
             }
+            let waiter = read_client(49, "UPDATE t SET v=v+1 WHERE k=0")
+            let waiting: Option<Option<bool>> = try try_service_client_frame(mut waiter, mut e, true)
             let b = read_client(50, "UPDATE t SET v=v+1 WHERE k=1")
             let c = read_client(51, "UPDATE t SET v=v+1 WHERE k=2")
             let accepted: Option<Option<bool>> = try try_service_client_frame(mut b, mut e, true)
@@ -83,7 +85,7 @@ test "successor group is bounded, cancellable and cannot cross a failed predeces
             let failed = try { e.publish_queued(move log, .Err(.Unknown))?; false } catch {
                 commit.Error.Unknown => true, _ => ?
             }
-            assert cancelled == 31 && failed
+            assert cancelled == 30 && failed && waiting == .Some(.Some(true)) && waiter.query is .Waiting
             assert accepted == .Some(.Some(true)) && b.output.is_empty()
             assert full == .Some(.None) && !c.input.is_empty()
             let .Some((_, tx)) = b.session.deferred_commit_item() else { fail NotFound {} }
@@ -123,5 +125,98 @@ test "WAL overlap leaves effects, complex constraints and serializable work on t
         assert !s.wal_read_sql(sql) && s.wal_update(e, sql)
         let _ = s.query(mut e, 0, "BEGIN ISOLATION LEVEL SERIALIZABLE")?
         assert !s.wal_read_sql(sql) && !s.wal_update(e, sql)
+    }
+}
+
+@tag("native")
+test "a credential expiring during predecessor sync cannot publish the successor" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, std.sys.Clock.Test, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Clock.sleep(std.time.seconds(10))
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let first = executor.Session.new(0)
+        let _ = first.query(mut e, 10, "CREATE TABLE t(k int PRIMARY KEY, v int); INSERT INTO t VALUES (0,0),(1,0)")?
+        let operator = branches.Actor { principal: "admin" }
+        let grant = e.request(10, operator, "g", .Grant(.{
+            principal: "agent", role: "writer", target: .Branch(0),
+            rights: branches.CONNECT | branches.READ | branches.WRITE,
+        }))?
+        let issued = e.request(10, operator, "c", .Issue(.{
+            grant_id: grant.version, ttl: 5, run: .None, verifier: "scram-verifier",
+        }))?
+        let .Some(login) = e.login(10, issued.version)? else { fail NotFound {} }
+        let b = read_client(2, "UPDATE t SET v=v+1 WHERE k=1")
+        b.session.restrict(login)
+        first.set_defer_commit(true)
+        let _ = first.query_live(mut e, "UPDATE t SET v=v+1 WHERE k=0")?
+        let .Some((_, a)) = first.deferred_commit_item() else { fail NotFound {} }
+        let .Some((log, frames)) = e.prepare_queued(10)? else { fail NotFound {} }
+        let admitted: Option<Option<bool>> = try try_service_client_frame(mut b, mut e, true)
+        std.sys.Clock.sleep(std.time.seconds(5))
+        let synced: Option<()> = try log.append(frames[0])
+        e.publish_queued(move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+        assert admitted == .Some(.Some(true)) && b.output.is_empty()
+        let .Some((_, tx)) = b.session.deferred_commit_item() else { fail NotFound {} }
+        let _ = e.finish_queued_commits(15, [a])?
+        e.promote_updates()?
+        let clients: Vec<Client> = [move b]
+        flush_deferred_commits(mut clients, [.{ slot: 0, tx_id: tx }], 15, mut e)?
+        assert clients[0].closing && (try e.logical_cost(tx)).is_err()
+        let replies = decode_wire_frames(clients[0].output.view_of())?
+        assert sqlstate_of(replies) == .Some("57P01")
+        for (tag, _) in replies { assert tag != 'Z' }
+        let reader = executor.Session.new(0)
+        assert reader.query(mut e, 15, "SELECT v FROM t ORDER BY k")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("1")],[.Some("0")]]
+    }
+}
+
+@tag("native")
+test "successor abort refunds reservations even when only the predecessor survives" {
+    for cancel in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, executor.Pglz } {
+            std.sys.Fs.make_dir_all("data")?
+            let limits = transactions.WorkLimits { rows: .Some(1), write_bytes: .Some(512) }
+            {
+                let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [2; 16] })?)
+                defer transactions.Engine.close(move e)
+                let first = executor.Session.new(0)
+                let _ = first.query(mut e, 0, "CREATE TABLE t(k int PRIMARY KEY, v int); INSERT INTO t VALUES (0,0),(1,0)")?
+                let work = e.set_work_budget("agent", limits)?
+                let b = read_client(2, "UPDATE t SET v=v+1 WHERE k=1")
+                b.session = executor.Session.for_work(0, work)
+                first.set_defer_commit(true)
+                let _ = first.query_live(mut e, "UPDATE t SET v=v+1 WHERE k=0")?
+                let .Some((log, frames)) = e.prepare_queued(0)? else { fail NotFound {} }
+                // The reactor excludes metered sessions. Also exercise the
+                // queue directly with a real reservation at its lower boundary.
+                let blocked: Option<Option<bool>> = try try_service_client_frame(mut b, mut e, true)
+                b.session.set_defer_commit(true)
+                let staged: Option<executor.Reply> = try b.session.query_live(mut e, "UPDATE t SET v=v+1 WHERE k=1")
+                let reserved = try e.work_usage(work)
+                let queued = b.session.deferred_commit_item() is .Some((_, tx)) && e.staged_update(tx)
+                if cancel {
+                    let _: Option<executor.Reply> = try b.session.protocol_error(mut e, "57014", .CancelledQuery)
+                }
+                let after = try e.work_usage(work)
+                let synced: Option<()> = try log.append(frames[0])
+                let lost = try { e.publish_queued(move log, .Err(.Unknown))?; false } catch {
+                    commit.Error.Unknown => true, _ => ?
+                }
+                assert lost && synced.is_some() && blocked == .Some(.None) && staged.is_some() && queued
+                assert reserved is .Ok(cost) && cost.reserved.rows == 1 && cost.reserved.write_bytes > 0
+                if cancel { assert after == .Ok(transactions.WorkUsage { limits }) }
+                assert e.work_usage(work)? == transactions.WorkUsage { limits }
+            }
+            std.sim.Disk.crash(22)
+            let e = transactions.Engine.new(branches.Database.open("data", .Recover, .{ bytes: [2; 16] })?)
+            defer transactions.Engine.close(move e)
+            let work = e.set_work_budget("agent", limits)?
+            assert e.work_usage(work)? == transactions.WorkUsage { limits }
+            let reader = executor.Session.new(0)
+            assert reader.query(mut e, 0, "SELECT v FROM t ORDER BY k")?.results[0] is .Rows { rows, .. } &&
+                rows == [[.Some("1")],[.Some("0")]]
+        }
     }
 }
