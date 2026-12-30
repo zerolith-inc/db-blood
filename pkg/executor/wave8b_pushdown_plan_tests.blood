@@ -178,3 +178,49 @@ test "wave8b ordered page under RLS applies residual predicates before stopping 
         assert top_max == [[.Some("2")]]
     }
 }
+
+@tag("native")
+test "wave8b zero-row constant folding preserves conditional errors and retains exact 32-posting probes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(id int PRIMARY KEY, g int); CREATE INDEX tg ON t(g)")?
+        for i in 1..=64u64 {
+            let grp = if i <= 32 { 2u64 } else { 1u64 }
+            let _ = s.query(mut e, 1 + i, "INSERT INTO t VALUES($i, $grp)")?
+        }
+        for bad in [
+            "SELECT CASE WHEN true THEN 1/0 ELSE 0 END FROM t LIMIT 0",
+            "SELECT CASE WHEN false THEN 1/0 ELSE 1/0 END FROM t LIMIT 0",
+            "SELECT CASE WHEN id = 1 THEN 1/0 ELSE 0 END FROM t LIMIT 0",
+            "SELECT CASE 1 WHEN 1 THEN 1/0 ELSE 0 END FROM t LIMIT 0",
+            "SELECT COALESCE(NULL, 1/0) FROM t LIMIT 0",
+            "SELECT COALESCE(id, 1/0) FROM t LIMIT 0",
+            "SELECT ((1/0 = 1) AND false) FROM t LIMIT 0",
+            "SELECT CASE WHEN true THEN 1/0 ELSE 0 END FROM t WHERE false",
+        ] {
+            assert s.query(mut e, 100, bad)?.results[0] is .Failure(err) && err.code == "22012"
+        }
+        for ok_sql in [
+            "SELECT CASE WHEN false THEN 1/0 ELSE 0 END FROM t LIMIT 0",
+            "SELECT CASE WHEN true THEN 0 ELSE 1/0 END FROM t LIMIT 0",
+            "SELECT CASE 1 WHEN 2 THEN 1/0 ELSE 0 END FROM t LIMIT 0",
+            "SELECT COALESCE(1, 1/0) FROM t LIMIT 0",
+            "SELECT (false AND (1/0 = 1)) FROM t LIMIT 0",
+        ] {
+            assert s.query(mut e, 101, ok_sql)?.results[0] is .Rows { rows, .. } && rows.is_empty()
+        }
+        // Exactly 32 postings at the tail of t must retain the bounded posting probe
+        // without scanning the full primary-key index.
+        e.trace_scans()
+        let .Rows { rows: exact32, .. } = s.query(mut e, 102, "SELECT id FROM t WHERE g = 1 ORDER BY id LIMIT 5")?.results[0] else {
+            fail NotFound {}
+        }
+        assert exact32 == [[.Some("33")], [.Some("34")], [.Some("35")], [.Some("36")], [.Some("37")]]
+        let scans = e.take_scans()
+        let primary = catalog.primary_group("t")?.lower
+        for scan in scans { assert scan.lower != primary }
+    }
+}

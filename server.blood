@@ -16,6 +16,7 @@ priv struct Client {
     copy_policy: u64 = 0, copy_credit: u64 = 0,
     watch: Watch = .Read, notified: bool = false,
     queued: u64 = 0, active_index: Option<u64> = .None,
+    wal_frame_turn: u64 = 0, wal_frame_read: bool = false,
     conn_gen: u64 = 0, req_gen: u64 = 0,
     fd: i32, pid: u32, branch: Option<u64> = .None, login: pgwire.Handshake, session: executor.Session,
     read_box: Option<Box<executor.ReadQuery>> = .None,
@@ -657,6 +658,7 @@ priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenS
         if c.query is .Copying {
             if !pgwire.copy_ends(c.input.view_of()) { return c.input.len() != 0 }
             c.queued = turn
+            c.wal_frame_turn = 0
             return false
         }
         if !(c.query is .Waiting) {
@@ -666,6 +668,7 @@ priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenS
         let view = c.input.view_of()
         if c.query is .Waiting || pgwire.buffered_query_size(view).is_some() {
             c.queued = turn
+            c.wal_frame_turn = 0
         } else if c.input.len() != 0 {
             // Partial frames, Terminate and protocol errors need no SQL
             // grant. A saturated branch must still be able to disconnect.
@@ -718,11 +721,13 @@ priv fn earlier(clients: Vec<Client>, i: u64, j: u64) -> bool {
 priv fn next_client(mut clients: Vec<Client>, active: Vec<u64>, deferred: bool, last: u64, mut served_expired: bool,
     mut schedule: Schedule, mut e: transactions.Engine)
     -> Option<(u64, Option<u64>)> needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery } fails { branches.Error } {
+    let now = wall_seconds()
     let refreshed = false
     let wal_busy = e.publication_busy()
     let protected_wal = false
     if wal_busy {
-        refresh_schedule(mut schedule, mut e, wall_seconds())?
+        if !e.can_overlap_at(now) { return .None }
+        refresh_schedule(mut schedule, mut e, now)?
         refreshed = true
         for k in active {
             if clients[k].closing { continue }
@@ -744,11 +749,11 @@ priv fn next_client(mut clients: Vec<Client>, active: Vec<u64>, deferred: bool, 
                 let allowed = clients[i].session.branch_id() is .Some(bid) && schedule.live.lookup(bid) == .Some(true)
                 if !allowed { continue }
             }
-            if !can_dispatch_while_wal_busy(mut clients[i], e) { continue }
+            if !can_dispatch_while_wal_busy(mut clients[i], e, now) { continue }
         }
         let c = clients[i]
         if !refreshed {
-            schedule.refresh(mut e, wall_seconds())?
+            schedule.refresh(mut e, now)?
             refreshed = true
         }
         let branch = c.session.branch_id()
@@ -1129,7 +1134,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     !(clients[i].query is .Committing(_)) && clients[i].output.len() == 0
                 refresh_meter(mut clients[i], mut engine, done)?
                 if prepare(mut clients[i], turn) {
-                    if !engine.publication_busy() || can_dispatch_while_wal_busy(mut clients[i], engine) {
+                    if !engine.publication_busy() || can_dispatch_while_wal_busy(mut clients[i], engine, wall_seconds()) {
                         if service_frame(mut clients[i], mut engine, !replicated)? {
                             prepared = true
                             if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, tx_id)) {
@@ -1187,6 +1192,9 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             let current_expired = expired
             let first_client_branch = clients[first_j].session.branch_id()
             while current is .Some((j, branch)) {
+                if engine.publication_busy() && !can_dispatch_while_wal_busy(mut clients[j], engine, wall_seconds()) {
+                    break
+                }
                 clients[j].queued = 0
                 batched.push(j)
                 let tag: Option<u8> = if clients[j].query is .Idle { clients[j].cycle.buffered(clients[j].input.view_of()) } else { .None }
@@ -1206,7 +1214,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     clients[j].output.len() < 65536 && clients[j].meter.is_none() {
                     tag = clients[j].cycle.buffered(clients[j].input.view_of())
                     if tag.is_none() { break }
-                    if engine.publication_busy() && !can_dispatch_while_wal_busy(mut clients[j], engine) { break }
+                    if engine.publication_busy() && !can_dispatch_while_wal_busy(mut clients[j], engine, wall_seconds()) { break }
                     if steps == 0 {
                         let client_branch = clients[j].session.branch_id()
                         let blocked = for k in active {

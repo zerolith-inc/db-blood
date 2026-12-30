@@ -1,48 +1,298 @@
 namespace branches
 
-// Immutable point-in-time read snapshot shared across parallel read-only
-// worker tasks. Workers never mutate Catalog or share mutable BlockCache state.
-pub struct ReadImage {
+// Share an immutable base Catalog plus dyadically merged sealed ReadChunks across
+// publications so worker snapshots allocate O(1) delta state without re-cloning
+// retained history. Workers never mutate Catalog or share mutable BlockCache state.
+pub struct ReadBase {
     priv database: types.DatabaseId,
-    priv runs: commit.ReadRuns,
     priv catalog: Catalog,
 }
 
-pub fn release_read_image(move image: std.sync.Shared<ReadImage>) {
-    std.sync.Shared.release(move image)
+priv struct ChunkBranch {
+    cuts: Vec<u64> = [],
+    revs: Vec<Vec<Revision>> = [],
 }
 
-priv fn release_optional_read_cache(move cache: Option<(u64, u64, std.sync.Shared<ReadImage>)>) {
+pub struct ReadChunk {
+    priv min_id: u64,
+    priv max_id: u64,
+    priv nodes: Vec<Node>,
+    priv branches: Map<u64, ChunkBranch>,
+}
+
+pub linear struct ReadChunkSlot {
+    priv level: u64,
+    priv chunk: std.sync.Shared<ReadChunk>,
+}
+
+pub struct ReadDelta {
+    priv runs: commit.ReadRuns,
+    priv nodes: Vec<Node>,
+}
+
+pub linear struct ReadImage {
+    priv base: std.sync.Shared<ReadBase>,
+    priv chunks: Vec<std.sync.Shared<ReadChunk>>,
+    priv delta: std.sync.Shared<ReadDelta>,
+}
+
+pub fn ReadImage.share(image: ReadImage) -> ReadImage {
+    let shared_chunks: Vec<std.sync.Shared<ReadChunk>> = Vec.new_linear()
+    for i in 0..image.chunks.len() {
+        shared_chunks.push_linear(image.chunks[i].share())
+    }
+    .{
+        base: image.base.share(),
+        chunks: move shared_chunks,
+        delta: image.delta.share(),
+    }
+}
+
+pub fn ReadImage.base_version(image: ReadImage) -> u64 {
+    image.base.with { b => b.catalog.version }
+}
+
+pub fn release_read_image(move image: ReadImage) {
+    let ReadImage { base, chunks, delta } = move image
+    std.sync.Shared.release(move base)
+    chunks.drain_with { move ch => std.sync.Shared.release(move ch) }
+    std.sync.Shared.release(move delta)
+}
+
+priv fn release_read_chunks(move chunks: Vec<ReadChunkSlot>) {
+    chunks.drain_with { move slot =>
+        let ReadChunkSlot { chunk, .. } = move slot
+        std.sync.Shared.release(move chunk)
+    }
+}
+
+priv fn clear_read_chunks(mut chunks: Vec<ReadChunkSlot>, mut covered: u64) {
+    release_read_chunks(std.mem.replace(mut chunks, Vec.new_linear()))
+    covered = 0
+}
+
+priv fn release_optional_read_base(move base: Option<(u64, u64, u64, std.sync.Shared<ReadBase>)>) {
+    if move base is .Some((_, _, _, shared)) {
+        std.sync.Shared.release(move shared)
+    }
+}
+
+priv fn clear_read_base(mut base: Option<(u64, u64, u64, std.sync.Shared<ReadBase>)>) {
+    release_optional_read_base(std.mem.replace(mut base, .None))
+}
+
+priv fn release_optional_read_cache(move cache: Option<(u64, u64, ReadImage)>) {
     if move cache is .Some((_, _, shared)) {
         release_read_image(move shared)
     }
 }
 
-priv fn clear_read_cache(mut cache: Option<(u64, u64, std.sync.Shared<ReadImage>)>) {
+priv fn clear_read_cache(mut cache: Option<(u64, u64, ReadImage)>) {
     release_optional_read_cache(std.mem.replace(mut cache, .None))
 }
 
-pub fn Database.shared_read_image(mut db: Database, reader: u64) -> (u64, std.sync.Shared<ReadImage>)
+priv fn build_read_chunk(move nodes: Vec<Node>) -> ReadChunk {
+    let min_id = nodes[0].id
+    let max_id = nodes[nodes.len() - 1].id
+    let per_branch: Map<u64, (Vec<u64>, std.BTreeMap<Vec<u8>, Vec<Revision>>)> = Map.new()
+    for ni in 0..nodes.len() {
+        let b = nodes[ni].branch
+        let (cuts, tree) = per_branch.remove(b) ?? (Vec<u64>.new(), std.BTreeMap.new<Vec<u8>, Vec<Revision>>())
+        cuts.push(ni)
+        for ri in 0..nodes[ni].changes.len() {
+            let key = nodes[ni].changes[ri].key
+            let list = tree.remove(key) ?? Vec<Revision>.new()
+            list.push(.{ node: ni, row: ri })
+            tree.insert(key.clone(), move list)
+        }
+        per_branch.insert(b, (move cuts, move tree))
+    }
+    let branches: Map<u64, ChunkBranch> = Map.new()
+    for b in per_branch.keys_view().to_vec() {
+        let .Some((cuts, tree)) = per_branch.remove(b) else { continue }
+        let revs: Vec<Vec<Revision>> = []
+        tree.for_each { _, v =>
+            revs.push(v.clone())
+        }
+        branches.insert(b, .{ cuts: move cuts, revs: move revs })
+    }
+    .{ min_id, max_id, nodes: move nodes, branches: move branches }
+}
+
+priv fn chunk_slot_key(nodes: [Node], revs: [Revision]) -> [u8] from { nodes } {
+    let first = revs[0]
+    nodes[first.node].changes[first.row].key.view_of()
+}
+
+priv fn shift_revs(revs: [Revision], offset: u64) -> Vec<Revision> {
+    let out: Vec<Revision> = Vec.with_capacity(revs.len())
+    for r in revs {
+        out.push(.{ node: r.node + offset, row: r.row })
+    }
+    move out
+}
+
+priv fn merge_chunk_branch(lnodes: [Node], left: ChunkBranch, rnodes: [Node], right: ChunkBranch, offset: u64) -> ChunkBranch {
+    let cuts: Vec<u64> = Vec.with_capacity(left.cuts.len() + right.cuts.len())
+    for c in left.cuts { cuts.push(c) }
+    for c in right.cuts { cuts.push(c + offset) }
+    let revs: Vec<Vec<Revision>> = Vec.with_capacity(left.revs.len() + right.revs.len())
+    let i = 0u64
+    let j = 0u64
+    while i < left.revs.len() && j < right.revs.len() {
+        match std.bytes.cmp(chunk_slot_key(lnodes, left.revs[i]), chunk_slot_key(rnodes, right.revs[j])) {
+            .Less => {
+                revs.push(left.revs[i].clone())
+                i += 1
+            },
+            .Greater => {
+                revs.push(shift_revs(right.revs[j], offset))
+                j += 1
+            },
+            .Equal => {
+                let combined: Vec<Revision> = Vec.with_capacity(left.revs[i].len() + right.revs[j].len())
+                for r in left.revs[i] { combined.push(r) }
+                for r in right.revs[j] { combined.push(.{ node: r.node + offset, row: r.row }) }
+                revs.push(move combined)
+                i += 1
+                j += 1
+            },
+        }
+    }
+    while i < left.revs.len() {
+        revs.push(left.revs[i].clone())
+        i += 1
+    }
+    while j < right.revs.len() {
+        revs.push(shift_revs(right.revs[j], offset))
+        j += 1
+    }
+    .{ cuts: move cuts, revs: move revs }
+}
+
+priv fn merge_read_chunks(left: ReadChunk, right: ReadChunk) -> ReadChunk {
+    let offset = left.nodes.len()
+    let nodes: Vec<Node> = Vec.with_capacity(offset + right.nodes.len())
+    for n in left.nodes { nodes.push(n.clone()) }
+    for n in right.nodes { nodes.push(n.clone()) }
+    let branches: Map<u64, ChunkBranch> = Map.new()
+    for b in left.branches.keys_view() {
+        let .Some(lcb) = left.branches.get_view(b) else { continue }
+        if right.branches.get_view(b) is .Some(rcb) {
+            branches.insert(b, merge_chunk_branch(left.nodes, lcb, right.nodes, rcb, offset))
+        } else {
+            branches.insert(b, lcb.to_owned())
+        }
+    }
+    for b in right.branches.keys_view() {
+        if branches.contains(b) { continue }
+        let .Some(rcb) = right.branches.get_view(b) else { continue }
+        branches.insert(b, merge_chunk_branch([], .{}, right.nodes, rcb, offset))
+    }
+    .{ min_id: left.min_id, max_id: right.max_id, nodes: move nodes, branches: move branches }
+}
+
+priv fn push_sealed_chunk(mut chunks: Vec<ReadChunkSlot>, move built: ReadChunk) {
+    let lvl = 0u64
+    let cur = std.sync.Shared.new(move built)
+    // Cap dyadic merges at level 5 (2,048 nodes) so transient merge allocations stay small.
+    while lvl < 5 && !chunks.is_empty() && chunks[chunks.len() - 1].level == lvl {
+        let .Ok(prev_slot) = try chunks.pop_linear() else { break }
+        let ReadChunkSlot { chunk: prev_chunk, .. } = move prev_slot
+        let merged = prev_chunk.with { l => cur.with { r => merge_read_chunks(l, r) } }
+        std.sync.Shared.release(move prev_chunk)
+        std.sync.Shared.release(move cur)
+        cur = std.sync.Shared.new(move merged)
+        lvl += 1
+    }
+    chunks.push_linear(.{ level: lvl, chunk: move cur })
+}
+
+pub fn Database.shared_read_image(mut db: Database, reader: u64) -> (u64, ReadImage)
     fails { Error } {
     let cut = db.cut(reader)?
     let ver = db.catalog.version
     let gen = db.live_generation
-    if std.mem.replace(mut db.read_cache, .None) is .Some((cached_ver, cached_gen, shared)) {
+    if std.mem.replace(mut db.read_cache, .None) is .Some((cached_ver, cached_gen, cached)) {
         if cached_ver == ver && cached_gen == gen {
-            let out = shared.share()
-            let prev = std.mem.replace(mut db.read_cache, .Some((cached_ver, cached_gen, move shared)))
+            let out = cached.share()
+            let prev = std.mem.replace(mut db.read_cache, .Some((cached_ver, cached_gen, move cached)))
             release_optional_read_cache(move prev)
             return (cut, move out)
         }
-        release_read_image(move shared)
+        release_read_image(move cached)
     }
     let .Local(log) = db.journal else { fail Error.Invalid }
     let runs = log.checked_read_runs() ?? fail Error.Unavailable
-    let built = std.sync.Shared.new(ReadImage {
-        database: db.database,
-        runs: move runs,
-        catalog: db.catalog.clone(),
-    })
+    let total = db.catalog.nodes.len()
+    let base_shared: Option<std.sync.Shared<ReadBase>> = if std.mem.replace(mut db.read_base, .None) is .Some((base_len, base_floor, base_dir, shared_base)) {
+        let ok = base_floor == db.catalog.floor && base_dir == db.catalog.directory.len() &&
+            base_len <= db.read_covered && db.read_covered <= total
+        if ok {
+            for k in db.read_covered..total {
+                let n = db.catalog.nodes[k]
+                if n.id == n.branch || !n.payload.ends.is_empty() {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            let out_base = shared_base.share()
+            let prev_base = std.mem.replace(mut db.read_base, .Some((base_len, base_floor, base_dir, move shared_base)))
+            release_optional_read_base(move prev_base)
+            .Some(move out_base)
+        } else {
+            std.sync.Shared.release(move shared_base)
+            clear_read_chunks(mut db.read_chunks, mut db.read_covered)
+            .None
+        }
+    } else {
+        clear_read_chunks(mut db.read_chunks, mut db.read_covered)
+        .None
+    }
+    let active_base = if move base_shared is .Some(existing) {
+        move existing
+    } else {
+        let built_base = std.sync.Shared.new(ReadBase {
+            database: db.database,
+            catalog: db.catalog.clone(),
+        })
+        let out_base = built_base.share()
+        db.read_covered = total
+        let prev_base = std.mem.replace(mut db.read_base, .Some((
+            total, db.catalog.floor, db.catalog.directory.len(), move built_base,
+        )))
+        release_optional_read_base(move prev_base)
+        move out_base
+    }
+    while total - db.read_covered >= 64 {
+        let end = db.read_covered + 64
+        let slice = db.catalog.nodes.slice(db.read_covered, end)
+        push_sealed_chunk(mut db.read_chunks, build_read_chunk(move slice))
+        db.read_covered = end
+    }
+    let tail_rows = 0u64
+    for k in db.read_covered..total {
+        tail_rows += db.catalog.nodes[k].changes.len()
+    }
+    if tail_rows > 2048 && total > db.read_covered {
+        let slice = db.catalog.nodes.slice(db.read_covered, total)
+        push_sealed_chunk(mut db.read_chunks, build_read_chunk(move slice))
+        db.read_covered = total
+    }
+    let snap_chunks: Vec<std.sync.Shared<ReadChunk>> = Vec.new_linear()
+    for i in 0..db.read_chunks.len() {
+        snap_chunks.push_linear(db.read_chunks[i].chunk.share())
+    }
+    let delta_nodes = if db.read_covered < total {
+        db.catalog.nodes.slice(db.read_covered, total)
+    } else { Vec<Node>.new() }
+    let built = ReadImage {
+        base: move active_base,
+        chunks: move snap_chunks,
+        delta: std.sync.Shared.new(ReadDelta { runs: move runs, nodes: move delta_nodes }),
+    }
     let out = built.share()
     let prev = std.mem.replace(mut db.read_cache, .Some((ver, gen, move built)))
     release_optional_read_cache(move prev)
@@ -64,37 +314,138 @@ pub struct ReadCache {
     priv blocks: storage.BlockCache,
 }
 
-priv fn remember_cold(image: ReadImage, mut checks: ReadChecks, hit: Revision) {
-    if !image.runs.is_empty() && image.runs.contains(image.catalog.nodes[hit.node].id) {
+@derive(Copy)
+priv struct DeltaLayer {
+    node: u64,
+    row: u64,
+    remaining: u64,
+}
+
+priv struct ChunkLayer {
+    chunk_idx: u64,
+    branch: u64,
+    cut: u64,
+    lo: u64,
+    hi: u64,
+    pos: u64,
+    head: Option<Revision>,
+}
+
+priv enum ChunkLookup {
+    Hit(Option<Vec<u8>>),
+    Next(u64),
+}
+
+priv fn find_delta_node(nodes: [Node], id: u64) -> Option<u64> {
+    let i = nodes.partition_point { n => n.id < id }
+    if i < nodes.len() && nodes[i].id == id { .Some(i) } else { .None }
+}
+
+priv fn branch_at_chunks(chunks: [std.sync.Shared<ReadChunk>], at: u64) -> Option<u64> {
+    let ci = chunks.len()
+    while ci > 0 {
+        ci -= 1
+        let found: Option<u64> = chunks[ci].with { ch =>
+            if at < ch.min_id || at > ch.max_id { return .None }
+            let i = find_delta_node(ch.nodes, at)?
+            .Some(ch.nodes[i].branch)
+        }
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+priv fn chunk_point_lookup(ch: ReadChunk, branch: u64, at: u64, key: Vec<u8>) -> ChunkLookup {
+    if at < ch.min_id { return .Next(at) }
+    let .Some(cb) = ch.branches.get_view(branch) else { return .Next(at) }
+    let cut_end = cb.cuts.view_of().partition_point { idx => ch.nodes[idx].id <= at }
+    if cut_end == 0 { return .Next(at) }
+    let prior_at = ch.nodes[cb.cuts[0]].prior
+    let kpos = cb.revs.view_of().partition_point { r => std.bytes.cmp(chunk_slot_key(ch.nodes, r), key) == .Less }
+    if kpos < cb.revs.len() && std.bytes.eq(chunk_slot_key(ch.nodes, cb.revs[kpos]), key) {
+        let revs = cb.revs[kpos]
+        let rend = revs.view_of().partition_point { rev => ch.nodes[rev.node].id <= at }
+        if rend > 0 {
+            let hit = revs[rend - 1]
+            return .Hit(ch.nodes[hit.node].changes[hit.row].value.clone())
+        }
+    }
+    .Next(prior_at)
+}
+
+priv fn remember_cold(c: Catalog, runs: commit.ReadRuns, mut checks: ReadChecks, hit: Revision) {
+    if !runs.is_empty() && runs.contains(c.nodes[hit.node].id) {
         checks.hits.push(hit)
     }
 }
 
-pub fn ReadImage.origin_at(image: ReadImage, cut: u64, key: Vec<u8>, mut checks: ReadChecks) -> Option<(u64, Vec<u8>)> {
-    let found = revision(image.catalog, cut, key)
+priv fn origin_in_base(c: Catalog, runs: commit.ReadRuns, cut: u64, key: Vec<u8>,
+    mut checks: ReadChecks) -> Option<(u64, Vec<u8>)> {
+    let found = revision(c, cut, key)
     // Even an absent point must authenticate the run's fences and Bloom
     // filter. Visit only candidates preceding the winning revision.
-    if !image.runs.is_empty() {
+    if !runs.is_empty() {
         let at = cut
         while at != 0 {
-            let branch = image.catalog.nodes[node_index(image.catalog, at)].branch
-            let line = image.catalog.index.branches.get_view(branch)?
+            let branch = c.nodes[node_index(c, at)].branch
+            let line = c.index.branches.get_view(branch)?
             let i = line.frozen.len()
             while i > 0 {
                 i -= 1
                 let slot = line.frozen[i].node
-                let id = image.catalog.nodes[slot].id
-                if found is .Some(hit) && id <= image.catalog.nodes[hit.node].id { break }
-                if id <= at && image.runs.contains(id) { checks.misses.push((slot, key.clone())) }
+                let id = c.nodes[slot].id
+                if found is .Some(hit) && id <= c.nodes[hit.node].id { break }
+                if id <= at && runs.contains(id) { checks.misses.push((slot, key.clone())) }
             }
-            if found is .Some(hit) && image.catalog.nodes[hit.node].branch == branch { break }
-            at = parent_cut(image.catalog, branch)
+            if found is .Some(hit) && c.nodes[hit.node].branch == branch { break }
+            at = parent_cut(c, branch)
         }
     }
     let hit = found?
-    remember_cold(image, mut checks, hit)
-    let node = image.catalog.nodes[hit.node]
+    remember_cold(c, runs, mut checks, hit)
+    let node = c.nodes[hit.node]
     .Some((node.branch, row_value(node, hit.row)?))
+}
+
+priv fn origin_with(base: ReadBase, chunks: [std.sync.Shared<ReadChunk>], delta: ReadDelta,
+    cut: u64, key: Vec<u8>, mut checks: ReadChecks) -> Option<(u64, Vec<u8>)> {
+    let at = cut
+    let base_ver = base.catalog.version
+    if !delta.nodes.is_empty() {
+        let min_delta = delta.nodes[0].id
+        while at >= min_delta {
+            let i = find_delta_node(delta.nodes, at)?
+            let dnode = delta.nodes[i]
+            let pos = dnode.changes.view_of().partition_point { row => std.bytes.cmp(row.key, key) == .Less }
+            if pos < dnode.changes.len() && dnode.changes[pos].key == key {
+                let val = dnode.changes[pos].value.clone()?
+                return .Some((dnode.branch, move val))
+            }
+            at = dnode.prior
+        }
+    }
+    if at > base_ver {
+        let branch = branch_at_chunks(chunks, at)?
+        let ci = chunks.len()
+        while ci > 0 && at > base_ver {
+            ci -= 1
+            match chunks[ci].with({ ch => chunk_point_lookup(ch, branch, at, key) }) {
+                .Hit(val) => {
+                    let v = move val?
+                    return .Some((branch, move v))
+                },
+                .Next(next_at) => at = next_at,
+            }
+        }
+    }
+    origin_in_base(base.catalog, delta.runs, at, key, mut checks)
+}
+
+pub fn ReadImage.origin_at(image: ReadImage, cut: u64, key: Vec<u8>, mut checks: ReadChecks) -> Option<(u64, Vec<u8>)> {
+    let chunks_view = image.chunks.view_of()
+    image.base.with { base =>
+        image.delta.with { delta => origin_with(base, chunks_view, delta, cut, key, mut checks) }
+    }
 }
 
 pub fn ReadImage.get_at(image: ReadImage, cut: u64, key: Vec<u8>, mut checks: ReadChecks) -> Option<Vec<u8>> {
@@ -107,50 +458,244 @@ pub fn ReadImage.scan_at(image: ReadImage, cut: u64, lower: Vec<u8>, upper: Opti
     image.scan_bounded_at(cut, lower, upper, std.u64.MAX, false, mut checks, cancelled)?
 }
 
-pub fn ReadImage.scan_bounded_at(image: ReadImage, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
-    limit: u64, reverse: bool, mut checks: ReadChecks, cancelled: std.sync.Atomic<bool>)
-    -> Vec<types.Change> fails { Error } {
+priv fn seek_chunk_layer(ch: ReadChunk, mut layer: ChunkLayer, reverse: bool) {
+    let .Some(cb) = ch.branches.get_view(layer.branch) else {
+        layer.head = .None
+        return
+    }
+    while layer.pos >= layer.lo && layer.pos < layer.hi {
+        let revs = cb.revs[layer.pos]
+        let rend = revs.view_of().partition_point { rev => ch.nodes[rev.node].id <= layer.cut }
+        if rend > 0 {
+            layer.head = .Some(revs[rend - 1])
+            return
+        }
+        if reverse {
+            if layer.pos == layer.lo { break }
+            layer.pos -= 1
+        } else {
+            layer.pos += 1
+        }
+    }
+    layer.head = .None
+}
+
+priv fn advance_chunk_layer(ch: ReadChunk, mut layer: ChunkLayer, reverse: bool) {
+    if layer.head.is_none() { return }
+    if reverse {
+        if layer.pos == layer.lo {
+            layer.head = .None
+            return
+        }
+        layer.pos -= 1
+    } else {
+        layer.pos += 1
+    }
+    seek_chunk_layer(ch, mut layer, reverse)
+}
+
+priv fn init_chunk_layer(ch: ReadChunk, chunk_idx: u64, branch: u64, at: u64,
+    lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) -> (u64, Option<ChunkLayer>) {
+    if at < ch.min_id { return (at, .None) }
+    let .Some(cb) = ch.branches.get_view(branch) else { return (at, .None) }
+    let cut_end = cb.cuts.view_of().partition_point { idx => ch.nodes[idx].id <= at }
+    if cut_end == 0 { return (at, .None) }
+    let prior_at = ch.nodes[cb.cuts[0]].prior
+    let lo = if lower.is_empty() { 0u64 } else {
+        cb.revs.view_of().partition_point { r => std.bytes.cmp(chunk_slot_key(ch.nodes, r), lower) == .Less }
+    }
+    let hi = if upper is .Some(end) {
+        cb.revs.view_of().partition_point { r => std.bytes.cmp(chunk_slot_key(ch.nodes, r), end) == .Less }
+    } else { cb.revs.len() }
+    if hi <= lo { return (prior_at, .None) }
+    let pos = if reverse { hi - 1 } else { lo }
+    let layer = ChunkLayer { chunk_idx, branch, cut: at, lo, hi, pos, head: .None }
+    seek_chunk_layer(ch, mut layer, reverse)
+    if layer.head.is_none() { return (prior_at, .None) }
+    (prior_at, .Some(move layer))
+}
+
+priv fn chunk_head_key(chunks: [std.sync.Shared<ReadChunk>], layer: ChunkLayer) -> Option<Vec<u8>> {
+    let hit = layer.head?
+    chunks[layer.chunk_idx].with { ch => .Some(ch.nodes[hit.node].changes[hit.row].key.clone()) }
+}
+
+priv fn chunk_head_entry(chunks: [std.sync.Shared<ReadChunk>], layer: ChunkLayer) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let hit = layer.head?
+    chunks[layer.chunk_idx].with { ch =>
+        let entry = ch.nodes[hit.node].changes[hit.row]
+        .Some((entry.key.clone(), entry.value.clone()))
+    }
+}
+
+priv fn scan_bounded_with(base: ReadBase, chunks: [std.sync.Shared<ReadChunk>], delta: ReadDelta,
+    cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>, limit: u64, reverse: bool,
+    mut checks: ReadChecks, cancelled: std.sync.Atomic<bool>) -> Vec<types.Change> fails { Error } {
     if limit == 0 { return [] }
-    let c = image.catalog
+    let at = cut
+    let base_ver = base.catalog.version
+    let dlayers: Vec<DeltaLayer> = []
+    if !delta.nodes.is_empty() {
+        let min_delta = delta.nodes[0].id
+        while at >= min_delta {
+            let .Some(i) = find_delta_node(delta.nodes, at) else { fail Error.Corrupt }
+            let dnode = delta.nodes[i]
+            let lo = if lower.is_empty() { 0u64 } else {
+                dnode.changes.view_of().partition_point { r => std.bytes.cmp(r.key, lower) == .Less }
+            }
+            let hi = if upper is .Some(end) {
+                dnode.changes.view_of().partition_point { r => std.bytes.cmp(r.key, end) == .Less }
+            } else { dnode.changes.len() }
+            if hi > lo {
+                let row = if reverse { hi - 1 } else { lo }
+                dlayers.push(.{ node: i, row, remaining: hi - lo })
+            }
+            at = dnode.prior
+        }
+    }
+    let clayers: Vec<ChunkLayer> = []
+    if at > base_ver {
+        let .Some(branch) = branch_at_chunks(chunks, at) else { fail Error.Corrupt }
+        let ci = chunks.len()
+        while ci > 0 && at > base_ver {
+            ci -= 1
+            let (next_at, maybe_layer) = chunks[ci].with { ch =>
+                init_chunk_layer(ch, ci, branch, at, lower, upper, reverse)
+            }
+            if move maybe_layer is .Some(cl) { clayers.push(move cl) }
+            at = next_at
+        }
+    }
+    let c = base.catalog
     let inspected = 0u64
-    let layers = scan_layers(c, cut, lower, upper, [], reverse, mut inspected)
-    if !image.runs.is_empty() {
+    let layers = scan_layers(c, at, lower, upper, [], reverse, mut inspected)
+    if !delta.runs.is_empty() {
         for layer in layers {
-            if layer.source is .Frozen { node, .. } && image.runs.contains(c.nodes[node].id) {
+            if layer.source is .Frozen { node, .. } && delta.runs.contains(c.nodes[node].id) {
                 let _ = checks.headers.insert(node)
             }
         }
     }
     let rows: Vec<types.Change> = []
-    while scan_winner(c, [], layers, reverse) is .Some((_, hit)) {
+    loop {
+        let best_delta: Option<u64> = .None
+        for di in 0..dlayers.len() {
+            if dlayers[di].remaining == 0 { continue }
+            let key = delta.nodes[dlayers[di].node].changes[dlayers[di].row].key.view_of()
+            if best_delta is .Some(prev_di) {
+                let prev_key = delta.nodes[dlayers[prev_di].node].changes[dlayers[prev_di].row].key.view_of()
+                let ord = std.bytes.cmp(key, prev_key)
+                if (reverse && ord != .Greater) || (!reverse && ord != .Less) { continue }
+            }
+            best_delta = .Some(di)
+        }
+        let best_chunk: Option<(u64, Vec<u8>)> = .None
+        for ci in 0..clayers.len() {
+            let .Some(ckey) = chunk_head_key(chunks, clayers[ci]) else { continue }
+            if best_chunk is .Some((_, prev_ckey)) {
+                let ord = std.bytes.cmp(ckey, prev_ckey)
+                if (reverse && ord != .Greater) || (!reverse && ord != .Less) { continue }
+            }
+            best_chunk = .Some((ci, move ckey))
+        }
+        let best_base = scan_winner(c, [], layers, reverse)
+        if best_delta.is_none() && best_chunk.is_none() && best_base.is_none() { break }
         if cancelled.load(.Relaxed) { fail Error.Invalid }
-        remember_cold(image, mut checks, hit)
-        let node = c.nodes[hit.node]
-        if row_value(node, hit.row) is .Some(value) {
-            rows.push(.{ key: node.changes[hit.row].key.clone(), value: .Some(move value) })
+        // Pick the newest winner among delta (0), chunk (1), and base (2).
+        let source = 2u64
+        let cand_key: Option<Vec<u8>> = if best_base is .Some((_, bhit)) {
+            .Some(scan_key(c, [], bhit).to_vec())
+        } else { .None }
+        if best_chunk is .Some((_, ckey)) {
+            let take = if cand_key is .Some(cur) {
+                let ord = std.bytes.cmp(ckey, cur)
+                if reverse { ord != .Less } else { ord != .Greater }
+            } else { true }
+            if take {
+                source = 1
+                cand_key = .Some(ckey.clone())
+            }
+        }
+        if best_delta is .Some(di) {
+            let dkey = delta.nodes[dlayers[di].node].changes[dlayers[di].row].key
+            let take = if cand_key is .Some(cur) {
+                let ord = std.bytes.cmp(dkey, cur)
+                if reverse { ord != .Less } else { ord != .Greater }
+            } else { true }
+            if take {
+                source = 0
+                cand_key = .Some(dkey.clone())
+            }
+        }
+        let (win_key, win_val) = if source == 0 {
+            let .Some(di) = best_delta else { break }
+            let entry = delta.nodes[dlayers[di].node].changes[dlayers[di].row]
+            (entry.key.clone(), entry.value.clone())
+        } else if source == 1 {
+            let .Some((ci, _)) = best_chunk else { break }
+            let .Some(pair) = chunk_head_entry(chunks, clayers[ci]) else { break }
+            move pair
+        } else {
+            let .Some((_, bhit)) = best_base else { break }
+            remember_cold(c, delta.runs, mut checks, bhit)
+            let node = c.nodes[bhit.node]
+            (node.changes[bhit.row].key.clone(), row_value(node, bhit.row))
+        }
+        for di in 0..dlayers.len() {
+            if dlayers[di].remaining == 0 { continue }
+            if std.bytes.eq(delta.nodes[dlayers[di].node].changes[dlayers[di].row].key, win_key) {
+                dlayers[di].remaining -= 1
+                if dlayers[di].remaining != 0 {
+                    dlayers[di].row = if reverse { dlayers[di].row - 1 } else { dlayers[di].row + 1 }
+                }
+            }
+        }
+        for ci in 0..clayers.len() {
+            if chunk_head_key(chunks, clayers[ci]) is .Some(ckey) && std.bytes.eq(ckey, win_key) {
+                chunks[clayers[ci].chunk_idx].with { ch =>
+                    advance_chunk_layer(ch, mut clayers[ci], reverse)
+                }
+            }
+        }
+        if best_base is .Some((_, bhit)) && std.bytes.eq(scan_key(c, [], bhit), win_key) {
+            advance_layers(mut layers, c, [], bhit, lower, upper, reverse, mut inspected)
+        }
+        if move win_val is .Some(value) {
+            rows.push(.{ key: move win_key, value: .Some(move value) })
             if rows.len() == limit { break }
         }
-        advance_layers(mut layers, c, [], hit, lower, upper, reverse, mut inspected)
     }
     move rows
 }
 
-priv fn read_image_slice(image: ReadImage, id: u64, offset: u64, length: u64)
+pub fn ReadImage.scan_bounded_at(image: ReadImage, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool, mut checks: ReadChecks, cancelled: std.sync.Atomic<bool>)
+    -> Vec<types.Change> fails { Error } {
+    let chunks_view = image.chunks.view_of()
+    let result = image.base.with { base =>
+        image.delta.with { delta =>
+            try scan_bounded_with(base, chunks_view, delta, cut, lower, upper, limit, reverse, mut checks, cancelled)
+        }
+    }
+    result?
+}
+
+priv fn read_image_slice(runs: commit.ReadRuns, id: u64, offset: u64, length: u64)
     -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    try { image.runs.read_run_range(id, offset, length)? } catch {
+    try { runs.read_run_range(id, offset, length)? } catch {
         commit.Error.Corrupt => fail Error.Corrupt,
         _ => fail Error.Unavailable,
     }
 }
 
-priv fn image_header(image: ReadImage, mut cache: ReadCache, slot: u64) -> (u64, u64)
+priv fn image_header(base: ReadBase, runs: commit.ReadRuns, mut cache: ReadCache, slot: u64) -> (u64, u64)
     needs { std.sys.Fs } fails { Error } {
-    let node = image.catalog.nodes[slot]
-    let .Some((origin, size)) = image.runs.run_meta(node.id) else { fail Error.Corrupt }
+    let node = base.catalog.nodes[slot]
+    let .Some((origin, size)) = runs.run_meta(node.id) else { fail Error.Corrupt }
     let header = (origin, node.id)
     if !cache.headers.contains(header) {
-        let run = open_cold_run(node.id, size) { off, len => read_image_slice(image, node.id, off, len)? }?
-        let .Some(line) = image.catalog.index.branches.get_view(node.branch) else { fail Error.Corrupt }
+        let run = open_cold_run(node.id, size) { off, len => read_image_slice(runs, node.id, off, len)? }?
+        let .Some(line) = base.catalog.index.branches.get_view(node.branch) else { fail Error.Corrupt }
         let matches = for frozen in line.frozen {
             if frozen.node == slot { break matches_authenticated_run(run, node, frozen.index) }
         } else { matches_authenticated_run(run, node, build_frozen_index(node)) }
@@ -161,35 +706,43 @@ priv fn image_header(image: ReadImage, mut cache: ReadCache, slot: u64) -> (u64,
     header
 }
 
-priv fn check_image_row(image: ReadImage, mut cache: ReadCache, mut window: ColdWindow, hit: Revision)
-    needs { std.sys.Fs } fails { Error } {
-    let node = image.catalog.nodes[hit.node]
-    let header = image_header(image, mut cache, hit.node)?
+priv fn check_image_row(base: ReadBase, runs: commit.ReadRuns, mut cache: ReadCache,
+    mut window: ColdWindow, hit: Revision) needs { std.sys.Fs } fails { Error } {
+    let node = base.catalog.nodes[hit.node]
+    let header = image_header(base, runs, mut cache, hit.node)?
     let .Some(run) = cache.headers.get_view(header) else { fail Error.Corrupt }
     let .Indexed(idx) = run else { return }
-    let _ = read_cold_indexed_row(image.database, header, node, hit.row, idx, mut cache.blocks, mut window, false) { off, len =>
-        read_image_slice(image, node.id, off, len)?
+    let _ = read_cold_indexed_row(base.database, header, node, hit.row, idx, mut cache.blocks, mut window, false) { off, len =>
+        read_image_slice(runs, node.id, off, len)?
     }?
 }
 
-pub fn ReadImage.verify(image: ReadImage, checks: ReadChecks, mut cache: ReadCache, cancelled: std.sync.Atomic<bool>)
-    needs { std.sys.Fs } fails { Error } {
-    if image.runs.is_empty() { return }
-    for slot in checks.headers.items_view() { let _ = image_header(image, mut cache, slot)? }
+priv fn verify_with(base: ReadBase, runs: commit.ReadRuns, checks: ReadChecks,
+    mut cache: ReadCache, cancelled: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { Error } {
+    if runs.is_empty() { return }
+    for slot in checks.headers.items_view() { let _ = image_header(base, runs, mut cache, slot)? }
     for (slot, key) in checks.misses {
         if cancelled.load(.Relaxed) { fail Error.Invalid }
-        let header = image_header(image, mut cache, slot)?
+        let header = image_header(base, runs, mut cache, slot)?
         let .Some(run) = cache.headers.get_view(header) else { fail Error.Corrupt }
-        let found = get_cold_run(image.database, header.0, run, key, mut cache.blocks) { off, len =>
-            read_image_slice(image, header.1, off, len)?
+        let found = get_cold_run(base.database, header.0, run, key, mut cache.blocks) { off, len =>
+            read_image_slice(runs, header.1, off, len)?
         }?
         if found.is_some() { fail Error.Corrupt }
     }
     let window = ColdWindow {}
     for hit in checks.hits {
         if cancelled.load(.Relaxed) { fail Error.Invalid }
-        check_image_row(image, mut cache, mut window, hit)?
+        check_image_row(base, runs, mut cache, mut window, hit)?
     }
+}
+
+pub fn ReadImage.verify(image: ReadImage, checks: ReadChecks, mut cache: ReadCache, cancelled: std.sync.Atomic<bool>)
+    needs { std.sys.Fs } fails { Error } {
+    let verified = image.base.with { base =>
+        image.delta.with { delta => try verify_with(base, delta.runs, checks, mut cache, cancelled) }
+    }
+    verified?
 }
 
 pub fn Database.live_stamp(db: Database, branch: u64) -> (u64, u64, u64) fails { Error } {

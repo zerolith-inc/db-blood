@@ -100,23 +100,22 @@ test "parallel reads verify checkpoint blocks, reverse limits and external paylo
         let cache = branches.ReadCache.new()
         let checks = branches.ReadChecks.new()
         let flag = std.sync.Atomic.new(false)
-        assert (image.with { im => im.get_at(cut, [1], mut checks) }) == .Some(Vec.filled(1024, 1u8))
+        assert image.get_at(cut, [1], mut checks) == .Some(Vec.filled(1024, 1u8))
         for reverse in [false, true] {
             let expected = db.scan_cold_bounded(reader, [1], .Some([99]), 5, reverse)?
-            let result = image.with { im => try im.scan_bounded_at(cut, [1], .Some([99]), 5, reverse, mut checks, flag) }
-            assert result? == expected
+            let result = image.scan_bounded_at(cut, [1], .Some([99]), 5, reverse, mut checks, flag)?
+            assert result == expected
         }
-        let valid = image.with { im => try im.verify(checks, mut cache, flag) }
-        valid?
+        image.verify(checks, mut cache, flag)?
         let file = "data/run2-1-1"
         let bytes = std.sys.Fs.read(file)?
         assert std.bytes.eq(bytes[8..12], "ZBS1")
         bytes[bytes.len()-5] ^= 1
         std.sys.Fs.write(file, bytes)?
         let fresh = branches.ReadCache.new()
-        assert (image.with { im => try im.verify(checks, mut fresh, flag) }) is .Err(.Corrupt)
+        assert (try image.verify(checks, mut fresh, flag)) is .Err(.Corrupt)
         flag.store(true, .Release)
-        assert (image.with { im => try im.scan_at(cut, [], .None, mut checks, flag) }) is .Err(.Invalid)
+        assert (try image.scan_at(cut, [], .None, mut checks, flag)) is .Err(.Invalid)
         db.finish(reader)?
     }
 }
@@ -166,15 +165,19 @@ test "reserved worker returns a point reply while a scan remains queued" {
         stop_read_lane(fast, scans)
         run_read_worker(read_worker_context(lane, 0), waker, fast, scans, replies)
         let .Ok(r) = replies.try_recv() else { fail NotFound {} }
-        assert !r.scan && r.id.pid == b.pid && forget_read(mut lane, r.id, false)
-        let frames = decode_wire_frames(r.bytes)?
+        let ReadReply { id: rid, scan: rscan, image: rimage, query: rquery, bytes: rbytes } = move r
+        branches.release_read_image(move rimage)
+        assert !rscan && rid.pid == b.pid && forget_read(mut lane, rid, false)
+        let frames = decode_wire_frames(rbytes)?
         assert frames.len() == 4 && frames[1] == ('D', [0,1,0,0,0,1,'1']) && frames[3] == ('Z', ['I'])
-        let rq = r.query.take()
+        let rq = rquery.take()
         b.session.finish_read(mut e, mut rq)?
         assert a.query is .Reading(1) && cancel_inflight_read(mut lane, mut a, mut e, 1)?
         run_read_worker(read_worker_context(lane, 1), waker, fast, scans, replies)
         let .Ok(stale) = replies.try_recv() else { fail NotFound {} }
-        assert stale.bytes.is_empty() && !forget_read(mut lane, stale.id, false)
+        let ReadReply { id: sid, image: simage, bytes: sbytes, .. } = move stale
+        branches.release_read_image(move simage)
+        assert sbytes.is_empty() && !forget_read(mut lane, sid, false)
     }
 }
 
@@ -192,21 +195,20 @@ test "cold inline runs authenticate absent keys and empty ranges" {
         let cache = branches.ReadCache.new()
         let checks = branches.ReadChecks.new()
         let flag = std.sync.Atomic.new(false)
-        assert (image.with { im => im.origin_at(cut, [1], mut checks) }) == .Some((0u64, [2u8]))
-        let valid = image.with { im => try im.verify(checks, mut cache, flag) }
-        valid?
+        assert image.origin_at(cut, [1], mut checks) == .Some((0u64, [2u8]))
+        image.verify(checks, mut cache, flag)?
         let bytes = std.sys.Fs.read("data/run2-1-1")?
         assert std.bytes.eq(bytes[8..12], "ZBS0")
         bytes[8] ^= 1
         std.sys.Fs.write("data/run2-1-1", bytes)?
         let fresh = branches.ReadCache.new()
         let miss = branches.ReadChecks.new()
-        assert (image.with { im => im.get_at(cut, [99], mut miss) }).is_none()
-        assert (image.with { im => try im.verify(miss, mut fresh, flag) }) is .Err(.Corrupt)
+        assert image.get_at(cut, [99], mut miss).is_none()
+        assert (try image.verify(miss, mut fresh, flag)) is .Err(.Corrupt)
         let empty = branches.ReadChecks.new()
-        let rows = image.with { im => try im.scan_at(cut, [99], .None, mut empty, flag) }
-        assert rows?.is_empty()
-        assert (image.with { im => try im.verify(empty, mut fresh, flag) }) is .Err(.Corrupt)
+        let rows = image.scan_at(cut, [99], .None, mut empty, flag)?
+        assert rows.is_empty()
+        assert (try image.verify(empty, mut fresh, flag)) is .Err(.Corrupt)
         db.finish(reader)?
     }
 }
@@ -292,21 +294,80 @@ test "live read workers execute concurrent scan and point requests across thread
             let seen_point = false
             for _ in 0..2 {
                 let r = replies.recv()?
-                assert forget_read(mut lane, r.id, false)
-                let frames = decode_wire_frames(r.bytes)?
-                if r.scan {
+                let ReadReply { id: rid, scan: rscan, image: rimage, query: rquery, bytes: rbytes } = move r
+                branches.release_read_image(move rimage)
+                assert forget_read(mut lane, rid, false)
+                let frames = decode_wire_frames(rbytes)?
+                if rscan {
                     seen_scan = true
-                    assert r.id.pid == a.pid && frames[1] == ('D', [0,1,0,0,0,2,'1','0'])
-                    let rq = r.query.take()
+                    assert rid.pid == a.pid && frames[1] == ('D', [0,1,0,0,0,2,'1','0'])
+                    let rq = rquery.take()
                     a.session.finish_read(mut e, mut rq)?
                 } else {
                     seen_point = true
-                    assert r.id.pid == b.pid && frames[1] == ('D', [0,1,0,0,0,1,'2'])
-                    let rq = r.query.take()
+                    assert rid.pid == b.pid && frames[1] == ('D', [0,1,0,0,0,1,'2'])
+                    let rq = rquery.take()
                     b.session.finish_read(mut e, mut rq)?
                 }
             }
             assert seen_scan && seen_point
+        }
+    }
+}
+
+@tag("native")
+test "parallel read images share base catalog across delta writes and honor index scan GUCs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [4; 16] })?)
+        defer transactions.Engine.close(move e)
+        let owner = executor.Session.new(0)
+        let reader = executor.Session.new(0)
+        let _ = owner.query(mut e, 0, "CREATE TABLE t(id int PRIMARY KEY, g int, v int); CREATE INDEX tg ON t(g); INSERT INTO t VALUES(1,1,10),(2,1,20),(4,2,40)")?
+        let _ = reader.query(mut e, 0, "SET enable_indexscan = off; SET enable_bitmapscan = off")?
+        let worker = transactions.Engine.read_worker()
+        defer transactions.Engine.close(move worker)
+        let cache = branches.ReadCache.new()
+        let q = executor.ReadQuery.empty()
+        let _ = reader.plan_read("SELECT id, v FROM t WHERE g = 1") ?? fail NotFound {}
+        let .Ready { cut: cut0, image: img0, stamp: st0, .. } = reader.pin_read(mut e)? else { fail NotFound {} }
+        defer branches.release_read_image(move img0)
+        let base_v0 = img0.base_version()
+        reader.fill_read(mut q, st0)?
+        let out0 = worker.run_read(0, cut0, img0.share(), std.sync.Shared.new_atomic(false), mut cache) { mut w, tx =>
+            q.execute(mut w, 0, tx)
+        }?
+        reader.finish_read(mut e, mut q)?
+        assert out0.results[0] is .Rows { path: .Heap, rows: r0, .. } && r0 == [[.Some("1"), .Some("10")], [.Some("2"), .Some("20")]]
+        // Interleave INSERT, UPDATE and DELETE commits without rebasing ReadBase.
+        let _ = owner.query(mut e, 0, "INSERT INTO t VALUES(3,1,30)")?
+        let _ = owner.query(mut e, 0, "UPDATE t SET v = 25 WHERE id = 2")?
+        let _ = owner.query(mut e, 0, "DELETE FROM t WHERE id = 1")?
+        for extra in 10..150u64 {
+            let _ = owner.query(mut e, 0, "INSERT INTO t VALUES($extra, 3, ${extra * 10})")?
+        }
+        let _ = owner.query(mut e, 0, "UPDATE t SET v = 999 WHERE id = 75")?
+        let _ = owner.query(mut e, 0, "DELETE FROM t WHERE id = 149")?
+        let cases: Vec<(str, Vec<Vec<Option<str>>>)> = [
+            ("SELECT id, v FROM t WHERE id < 10 ORDER BY id", [[.Some("2"), .Some("25")], [.Some("3"), .Some("30")], [.Some("4"), .Some("40")]]),
+            ("SELECT id, v FROM t ORDER BY id DESC LIMIT 2", [[.Some("148"), .Some("1480")], [.Some("147"), .Some("1470")]]),
+            ("SELECT v FROM t WHERE id = 1", []),
+            ("SELECT v FROM t WHERE id = 149", []),
+            ("SELECT v FROM t WHERE id = 75", [[.Some("999")]]),
+            ("SELECT v FROM t WHERE id = 2", [[.Some("25")]]),
+        ]
+        for (sql, expected) in cases {
+            let _ = reader.plan_read(sql) ?? fail NotFound {}
+            let .Ready { cut, image, stamp, .. } = reader.pin_read(mut e)? else { fail NotFound {} }
+            defer branches.release_read_image(move image)
+            assert image.base_version() == base_v0
+            reader.fill_read(mut q, stamp)?
+            let out = worker.run_read(0, cut, image.share(), std.sync.Shared.new_atomic(false), mut cache) { mut w, tx =>
+                q.execute(mut w, 0, tx)
+            }?
+            reader.finish_read(mut e, mut q)?
+            let .Rows { rows, .. } = out.results[0] else { fail NotFound {} }
+            assert rows == expected
         }
     }
 }

@@ -184,3 +184,50 @@ test "WAL read admission excludes locking reads, side effects and mixed batches"
         ] { assert !s.wal_read_sql(sql) }
     }
 }
+
+@tag("native")
+test "deadline crossing during in-flight WAL sync defers admission without failing the scheduler" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Clock.sleep(std.time.seconds(10))
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [3; 16] })?)
+        defer transactions.Engine.close(move e)
+        let writer = executor.Session.new(0)
+        let _ = writer.query(mut e, 10, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT INTO t VALUES(1, 10)")?
+        let receipt = e.request(10, .{ principal: "postgres" }, "ttl-fork", .Fork {
+            branch: 0, at: .Head, name: "ephemeral", ttl: .Some(5),
+        })?
+        assert receipt.outcome is .Created { expires_at: .Some(15), .. }
+        std.sys.Clock.sleep(std.time.seconds(2))
+        writer.set_defer_commit(true)
+        let _ = writer.query_live(mut e, "UPDATE t SET v = 20 WHERE id = 1")?
+        writer.set_defer_commit(false)
+        let .Some((_, tx_id)) = writer.deferred_commit_item() else { fail NotFound {} }
+        let .Some((log, frames)) = e.prepare_queued(12)? else { fail NotFound {} }
+        assert e.publication_busy()
+        let c = read_client(1, "SELECT v FROM t WHERE id = 1")
+        c.queued = 1
+        let clients: Vec<Client> = [move c]
+        let active: Vec<u64> = [0]
+        let schedule = Schedule {}
+        let served_expired = false
+        // Before the TTL deadline (14 < 15), overlap reads remain admissible.
+        std.sys.Clock.sleep(std.time.seconds(2))
+        let before = try next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)
+        // Once the deadline crosses (15 >= 15) while WAL sync is still in flight,
+        // next_client must defer admission (.None) instead of failing with Unavailable.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let during = try next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)
+        let synced: Option<()> = try {
+            if frames.len() == 1 { log.append(frames[0])? } else { let _ = log.append_batch(frames)? }
+            ()
+        }
+        e.publish_queued(move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+        assert before == .Ok(.Some((0u64, .Some(0u64))))
+        assert during == .Ok(.None)
+        let outcomes = e.finish_queued_commits(15, [tx_id])?
+        assert outcomes.len() == 1 && outcomes[0] is .Ok(.Published(_))
+        let _ = writer.complete_deferred_commit(mut e, .Published(3))?
+        assert next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)? == .Some((0u64, .Some(0u64)))
+    }
+}

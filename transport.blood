@@ -107,14 +107,14 @@ priv struct ReadId { pid: u32, connection: u64, request: u64 }
 
 priv linear struct ReadWork {
     id: ReadId, branch: u64, cut: u64, scan: bool,
-    image: std.sync.Shared<branches.ReadImage>,
+    image: branches.ReadImage,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>,
     wake: std.sync.Shared<std.sync.Atomic<bool>>,
     query: Box<executor.ReadQuery>,
 }
 
-priv struct ReadReply {
-    id: ReadId, scan: bool, query: Box<executor.ReadQuery>, bytes: Vec<u8>,
+priv linear struct ReadReply {
+    id: ReadId, scan: bool, image: branches.ReadImage, query: Box<executor.ReadQuery>, bytes: Vec<u8>,
 }
 
 @derive(Copy)
@@ -148,6 +148,7 @@ priv fn read_response(move work: ReadWork, mut worker: transactions.Engine, mut 
     waker: std.sys.Waker, replies: std.sync.Channel<ReadReply>) needs { std.sys.Clock, std.sys.Fs } {
     let ReadWork { id, branch, cut, scan, image, cancel, wake, query } = move work
     defer std.sync.Shared.release_atomic(move wake)
+    let hold = image.share()
     let bytes = if (cancel.with { flag => flag.load(.Acquire) }) {
         branches.release_read_image(move image)
         std.sync.Shared.release_atomic(move cancel)
@@ -158,7 +159,14 @@ priv fn read_response(move work: ReadWork, mut worker: transactions.Engine, mut 
             pgwire.encode_read(slot[0].execute(mut e, branch, tx)) ?? []
         } ?? []
     }
-    let _ = replies.send(.{ id, scan, query: move query, bytes: move bytes })
+    if move replies.send(.{ id, scan, image: move hold, query: move query, bytes: move bytes }) is .Err(err) {
+        match move err {
+            .Full { item } | .Closed { item } => {
+                let ReadReply { image: dropped, .. } = move item
+                branches.release_read_image(move dropped)
+            },
+        }
+    }
     if !(wake.with { flag => flag.swap(true, .AcqRel) }) { waker.wake() }
 }
 
@@ -213,7 +221,10 @@ priv fn release_read_lane(move lane: ReadLane, move fast: std.sync.Channel<ReadW
     std.sync.Shared.release_atomic(move wake)
     std.sync.Channel.close_drain(move fast) { move item => discard_read(move item) }
     std.sync.Channel.close_drain(move scans) { move item => discard_read(move item) }
-    std.sync.Channel.close_drain(move replies) { move _item => () }
+    std.sync.Channel.close_drain(move replies) { move item =>
+        let ReadReply { image, .. } = move item
+        branches.release_read_image(move image)
+    }
 }
 
 priv fn forget_read(mut lane: ReadLane, id: ReadId, cancel: bool) -> bool {
@@ -262,22 +273,23 @@ priv fn drain_read_lane(mut lane: ReadLane, replies: std.sync.Channel<ReadReply>
         }
     }
     while replies.try_recv() is .Ok(reply) {
+        let ReadReply { id, scan, image, query, bytes } = move reply
+        branches.release_read_image(move image)
         lane.outstanding -= 1
-        if reply.scan { lane.scans -= 1 }
-        let id = reply.id
+        if scan { lane.scans -= 1 }
         if !forget_read(mut lane, id, false) { continue }
         let .Some(i) = slots.lookup(id.pid.to_u64()) else { continue }
         if clients[i].conn_gen != id.connection ||
             !(clients[i].query is .Reading(req) && req == id.request) { continue }
         if !e.publication_busy() { e.observe(wall_seconds())? }
-        let box_q = move reply.query
+        let box_q = move query
         let slot = box_q.view_of_mut()
         clients[i].session.finish_read(mut e, mut slot[0]) ?? fail branches.Error.Corrupt
         clients[i].read_box = .Some(move box_q)
         clients[i].query = .Complete
-        if reply.bytes.is_empty() {
+        if bytes.is_empty() {
             send_reply(mut clients[i], .{ results: [.Failure(.{ code: "XX000" })], state: .Idle })?
-        } else { clients[i].output = std.bytes.Bytes.from_vec(move reply.bytes) }
+        } else { clients[i].output = std.bytes.Bytes.from_vec(move bytes) }
         if !transfer(mut clients[i], true) { clients[i].closing = true; clients[i].output.clear(); discard(mut clients[i].stream) }
         update_watch(mut clients[i], mut poll)?
         activate(mut active, mut clients[i], i)

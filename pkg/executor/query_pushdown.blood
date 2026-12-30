@@ -36,23 +36,84 @@ priv fn page_references(query: std.json.Value, params: Parameters) fails { NotFo
     }
 }
 
-// Even a zero-row plan folds immutable arithmetic in targets and quals.
-// Do not descend unconditionally into branches that may never be taken.
-priv fn check_constant_math(data: CatalogData, value: Scalar) fails { NotFound, Diagnostic } {
-    if value.op is .Math(_) && !catalog_variable(value) && local_projection(value) {
-        let _ = catalog_eval(data, [], [], value)?
+priv fn constant_foldable(value: Scalar, has_subject: bool = false) -> bool {
+    if value.op is .Subject { return has_subject }
+    if value.op is .Input(_) { return false }
+    if !local_projection(value) { return false }
+    for child in value.args {
+        if !constant_foldable(child, has_subject) { return false }
+    }
+    true
+}
+
+// Even a zero-row plan folds immutable constant expressions in targets and quals.
+// Prune branches skipped by constant CASE, COALESCE, AND, or OR conditions.
+priv fn check_constant_math(data: CatalogData, value: Scalar, subject: Option<Option<str>> = .None)
+    fails { NotFound, Diagnostic } {
+    if constant_foldable(value, subject.is_some()) {
+        let _ = match subject {
+            .Some(sub) => catalog_eval(data, [], [], value, sub)?,
+            .None => catalog_eval(data, [], [], value)?,
+        }
         return
     }
     match value.op {
-        .Math(_) | .Convert | .Compare(_) | .IsNull(_) | .BooleanTest(_) | .Not | .Aggregate(_,_) => {},
-        .And | .Or => {},
+        .Case(simple) => {
+            let sub: Option<Option<str>> = if simple {
+                check_constant_math(data, value.args[0])?
+                if constant_foldable(value.args[0]) { .Some(catalog_eval(data, [], [], value.args[0])?) }
+                else { .None }
+            } else { .None }
+            let i = if simple { 1u64 } else { 0u64 }
+            while i + 1 < value.args.len() {
+                let cond = value.args[i]
+                let arm = value.args[i + 1]
+                if constant_foldable(cond, sub.is_some()) {
+                    let truth = match sub {
+                        .Some(s) => catalog_eval(data, [], [], cond, s)?,
+                        .None => catalog_eval(data, [], [], cond)?,
+                    }
+                    if truth == .Some("t") {
+                        check_constant_math(data, arm)?
+                        return
+                    }
+                } else {
+                    check_constant_math(data, cond, sub)?
+                    check_constant_math(data, arm)?
+                }
+                i += 2
+            }
+            check_constant_math(data, value.args[i])?
+            return
+        },
+        .Choose(name) => {
+            for arg in value.args {
+                if name == "coalesce" && constant_foldable(arg) {
+                    if catalog_eval(data, [], [], arg)?.is_some() { return }
+                } else {
+                    check_constant_math(data, arg)?
+                }
+            }
+            return
+        },
+        .And | .Or => {
+            for arg in value.args {
+                if constant_foldable(arg) {
+                    let truth = catalog_eval(data, [], [], arg)?
+                    if (value.op is .And && truth == .Some("f")) ||
+                        (value.op is .Or && truth == .Some("t")) { return }
+                } else {
+                    check_constant_math(data, arg)?
+                }
+            }
+            return
+        },
+        .Math(_) | .Bitwise(_) | .Convert | .Collate | .Concat | .NullIf | .Compare(_) | .Distinct(_) |
+        .RowOrder(_) | .BooleanTest(_) | .IsNull(_) | .Not | .In(_, _) | .Quantified(_, _) | .ArrayOp(_) |
+        .Subscript | .KeySet(_) | .KeyPart(_) | .Call(_) | .Aggregate(_, _) => {},
         _ => return,
     }
-    for arg in value.args {
-        check_constant_math(data, arg)?
-        if arg.op is .Literal && ((value.op is .And && arg.value == .Some("f")) ||
-            (value.op is .Or && arg.value == .Some("t"))) { break }
-    }
+    for arg in value.args { check_constant_math(data, arg, subject)? }
 }
 
 // Speculative decisions never replace analysis. The ordinary catalog
