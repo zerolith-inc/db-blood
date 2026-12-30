@@ -99,6 +99,12 @@ priv fn right_filter(expr: Scalar, split: u64, width: u64, mut tests: Scalar) {
     }
 }
 
+priv fn same_right_pairs(a: [(u64, u64)], b: [(u64, u64)]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i].1 != b[i].1 { return false } }
+    true
+}
+
 priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, on: Option<std.json.Value>,
     outer: bool, where_terms: Option<Scalar> = .None, preserve_right: bool = false, using_pairs: Vec<(u64, u64)> = []) -> CatalogRows fails { NotFound, Diagnostic } {
     let effects = ScalarEffects {}
@@ -130,6 +136,7 @@ priv fn catalog_join_with(mut effects: ScalarEffects, data: CatalogData, left: C
     let right_rows = if static_loc is .Some(loc) && data.heaps.get_view(loc) is .Some(heap) {
         heap.rows[..]
     } else { right.rows[..] }
+    if !outer && !preserve_right && left.rows.is_empty() { return result }
     let reusable = !index.pairs.is_empty() && tests.args.is_empty() && static_loc.is_some()
     let hash_left = !outer && !preserve_right && !reusable && !index.pairs.is_empty() && left.rows.len() < right_rows.len
     if hash_left {
@@ -161,9 +168,15 @@ priv fn catalog_join_with(mut effects: ScalarEffects, data: CatalogData, left: C
         return result
     }
     let matched_right: Set<u64> = Set.new()
+    let reused = false
     if reusable && static_loc is .Some(loc) && effects.static_joins.remove(loc) is .Some(saved) {
-        index = move saved
-    } else {
+        if same_right_pairs(saved.pairs, index.pairs) {
+            saved.pairs = move index.pairs
+            index = move saved
+            reused = true
+        }
+    }
+    if !reused {
         for i in 0..right_rows.len {
             let row = right_rows[i]
             if !tests.args.is_empty() && eval_target(mut effects, data, right.columns, row, tests)? != .Some("t") { continue }
@@ -391,11 +404,11 @@ priv fn join_range(mut effects: ScalarEffects, data: CatalogData, join: std.json
     let keep_right = kind == "JOIN_RIGHT" || kind == "JOIN_FULL"
     if !keep_left && !keep_right && kind != "JOIN_INNER" { fail NotFound {} }
     let child_demand: Option<u64> = if demand == .Some(0) { .Some(0) } else { .None }
-    if !keep_left && !keep_right && outer.is_empty() && child_demand.is_none() &&
+    if !keep_left && !keep_right && child_demand.is_none() &&
         ((try { join.get("larg")?.get("JoinExpr")? }) is .Ok(_) || (try { join.get("rarg")?.get("JoinExpr")? }) is .Ok(_)) &&
         !json_mentions_set_config(join,true) && !json_mentions_set_config(restriction,true) {
         let names = aliases.clone()
-        let planned: Option<CatalogRows> = try inner_component(mut effects,data,join,mut names,implicit,restriction)
+        let planned: Option<CatalogRows> = try inner_component(mut effects,data,join,mut names,implicit,outer,row,restriction)
         if planned is .Some(result) { aliases = move names; return result }
     }
     let left = catalog_range_with(mut effects, data, join.get("larg")?, mut aliases, implicit, outer, row,
@@ -441,8 +454,31 @@ priv fn plain_ranges(query: std.json.Value, count: u64) -> bool {
     true
 }
 
+priv fn leaf_row_count(data: CatalogData, input: CatalogRows, rest: [CatalogRows], leaf_locs: [Option<i32>], r: u64) -> u64 {
+    if r < leaf_locs.len && leaf_locs[r] is .Some(loc) && data.heaps.get_view(loc) is .Some(h) {
+        return h.rows.len()
+    }
+    if r == 0 { input.rows.len() } else { rest[r - 1].rows.len() }
+}
+
+priv fn first_join_tier(rows: u64, degree: u64, is_static: bool) -> u64 {
+    if rows == 0 || (rows == 1 && degree > 0) { 0 }
+    else if degree > 0 && !is_static { 1 }
+    else if degree > 0 { 2 }
+    else if rows == 1 { 3 }
+    else { 4 }
+}
+
+priv fn step_join_tier(rows: u64, conn_edges: u64) -> u64 {
+    if rows == 0 || (rows == 1 && conn_edges > 0) { 0 }
+    else if conn_edges > 0 { 1 }
+    else if rows == 1 { 2 }
+    else { 3 }
+}
+
 priv fn connected_join(mut effects: ScalarEffects, data: CatalogData, mut input: CatalogRows,
-    rest: [CatalogRows], columns: [CatalogColumn], filters: Scalar, force_left_deep: bool = false) -> bool fails { NotFound, Diagnostic } {
+    rest: [CatalogRows], columns: [CatalogColumn], filters: Scalar, force_left_deep: bool = false,
+    leaf_locs: [Option<i32>] = []) -> bool fails { NotFound, Diagnostic } {
     let total_rel = 1 + rest.len
     let edges: Vec<(u64,u64)> = []
     let starts: Vec<u64> = [0, input.columns.len()]
@@ -467,11 +503,13 @@ priv fn connected_join(mut effects: ScalarEffects, data: CatalogData, mut input:
         }
     }
     let first = 0u64
-    let first_rows = input.rows.len()
-    let first_tier = if first_rows <= 1 { 0u64 } else if degrees[0] > 0 { 1u64 } else { 2u64 }
+    let first_rows = leaf_row_count(data, input, rest, leaf_locs, 0)
+    let first_static = !leaf_locs.is_empty() && leaf_locs[0].is_some()
+    let first_tier = first_join_tier(first_rows, degrees[0], first_static)
     for r in 1..total_rel {
-        let r_rows = rest[r - 1].rows.len()
-        let r_tier = if r_rows <= 1 { 0u64 } else if degrees[r] > 0 { 1u64 } else { 2u64 }
+        let r_rows = leaf_row_count(data, input, rest, leaf_locs, r)
+        let r_static = r < leaf_locs.len && leaf_locs[r].is_some()
+        let r_tier = first_join_tier(r_rows, degrees[r], r_static)
         if r_tier < first_tier || (r_tier == first_tier && r_rows < first_rows) {
             first = r
             first_tier = r_tier
@@ -485,19 +523,18 @@ priv fn connected_join(mut effects: ScalarEffects, data: CatalogData, mut input:
     let changed = first != 0 || force_left_deep
     while order.len() < total_rel {
         let pick = std.u64.MAX
-        let best_tier = 3u64
+        let best_tier = 4u64
         let best_rows = std.u64.MAX
         let best_edges = 0u64
         for r in 0..total_rel {
             if physical[starts[r]] != std.u64.MAX { continue }
-            let rows_len = if r == 0 { input.rows.len() } else { rest[r - 1].rows.len() }
+            let rows_len = leaf_row_count(data, input, rest, leaf_locs, r)
             let conn_edges = 0u64
             for (a,b) in edges {
                 if (physical[a] < width && b >= starts[r] && b < starts[r+1]) ||
                     (physical[b] < width && a >= starts[r] && a < starts[r+1]) { conn_edges += 1 }
             }
-            // Empty/single-row inputs never expand cardinality and expose extra join keys.
-            let tier = if rows_len <= 1 { 0u64 } else if conn_edges > 0 { 1u64 } else { 2u64 }
+            let tier = step_join_tier(rows_len, conn_edges)
             let better = pick == std.u64.MAX || tier < best_tier ||
                 (tier == best_tier && (rows_len < best_rows || (rows_len == best_rows && conn_edges > best_edges)))
             if better {
@@ -512,25 +549,37 @@ priv fn connected_join(mut effects: ScalarEffects, data: CatalogData, mut input:
         for k in starts[pick]..starts[pick+1] { physical[k] = width; width += 1 }
     }
     if !changed { return false }
-    let trial = if order[0] == 0 { input.clone() } else { rest[order[0] - 1].clone() }
-    let trial_effects = ScalarEffects {}
+    let r0 = order[0]
+    let trial = if r0 == 0 { input.clone() } else { rest[r0 - 1].clone() }
+    if r0 < leaf_locs.len && leaf_locs[r0] is .Some(loc0) && data.heaps.get_view(loc0) is .Some(h0) {
+        trial.rows = h0.rows.clone()
+    }
+    let trial_effects = ScalarEffects {
+        recursive_depth: effects.recursive_depth,
+        static_joins: std.mem.replace(mut effects.static_joins, Map.new()),
+    }
     let pending = filters.clone()
     remap_inputs(mut pending, physical)
     let ok = try {
         for step in 1..order.len() {
             let r = order[step]
+            let step_loc: Option<i32> = if r < leaf_locs.len { leaf_locs[r] } else { .None }
             catalog_prune(data, mut trial, mut pending)?
             if r == 0 {
-                trial = catalog_join_with(mut trial_effects, data, trial, input, .None, false, .Some(pending.clone()))?
+                trial = catalog_join_with(mut trial_effects, data, trial, input, .None, false, .Some(pending.clone()), false, [], step_loc)?
             } else {
-                trial = catalog_join_with(mut trial_effects, data, trial, rest[r - 1], .None, false, .Some(pending.clone()))?
+                trial = catalog_join_with(mut trial_effects, data, trial, rest[r - 1], .None, false, .Some(pending.clone()), false, [], step_loc)?
             }
         }
         true
     } catch {
         Diagnostic { code: "54000", .. } => false,
-        _ => ?,
+        err => {
+            effects.static_joins = std.mem.replace(mut trial_effects.static_joins, Map.new())
+            fail err
+        },
     }
+    effects.static_joins = std.mem.replace(mut trial_effects.static_joins, Map.new())
     if !ok { return false }
     trial.columns = columns.to_vec()
     for row in mut trial.rows {
@@ -554,33 +603,53 @@ priv fn shift_inputs(mut expr: Scalar, delta: u64) {
 }
 
 priv fn collect_inner_node(mut effects: ScalarEffects, data: CatalogData, node: std.json.Value,
-    mut aliases: Set<str>, implicit: bool, restriction: std.json.Value,
-    mut leaves: Vec<CatalogRows>, mut columns: Vec<CatalogColumn>, mut tests: Scalar,
+    mut aliases: Set<str>, implicit: bool, outer: [CatalogColumn], row: [Option<str>], restriction: std.json.Value,
+    mut leaves: Vec<CatalogRows>, mut leaf_locs: Vec<Option<i32>>, mut columns: Vec<CatalogColumn>, mut tests: Scalar,
     mut right_nested: bool) -> (u64, u64) fails { NotFound, Diagnostic } {
-    if (try node.get("RangeVar")) is .Ok(_) {
-        let source = catalog_range_with(mut effects, data, node, mut aliases, implicit, [], [], restriction)?
+    if (try node.get("RangeVar")) is .Ok(var) {
+        let loc = parser.value_location(var)
+        if effects.recursive_depth > 0 && outer.is_empty() && data.heaps.contains(loc) {
+            let trial_aliases = aliases.clone()
+            let empty_src = catalog_range_with(mut effects, data, node, mut trial_aliases, implicit, outer, row, std.json.Value.Null, .Some(0))?
+            let local_tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
+            if !(restriction is .Null) { scan_terms(data, empty_src.columns, restriction, mut local_tests) }
+            if local_tests.args.is_empty() {
+                aliases = move trial_aliases
+                let start = columns.len()
+                for col in empty_src.columns { columns.push(col.clone()) }
+                let end = columns.len()
+                leaves.push(move empty_src)
+                leaf_locs.push(.Some(loc))
+                return (start, end)
+            }
+        }
+        let source = catalog_range_with(mut effects, data, node, mut aliases, implicit, outer, row, restriction)?
         let start = columns.len()
         for col in source.columns { columns.push(col.clone()) }
         let end = columns.len()
         leaves.push(move source)
+        leaf_locs.push(.None)
         return (start, end)
     }
-    collect_inner_join(mut effects, data, node.get("JoinExpr")?, mut aliases, implicit, restriction,
-        mut leaves, mut columns, mut tests, mut right_nested)?
+    collect_inner_join(mut effects, data, node.get("JoinExpr")?, mut aliases, implicit, outer, row, restriction,
+        mut leaves, mut leaf_locs, mut columns, mut tests, mut right_nested, true)?
 }
 
 priv fn collect_inner_join(mut effects: ScalarEffects, data: CatalogData, join: std.json.Value,
-    mut aliases: Set<str>, implicit: bool, restriction: std.json.Value,
-    mut leaves: Vec<CatalogRows>, mut columns: Vec<CatalogColumn>, mut tests: Scalar,
-    mut right_nested: bool) -> (u64, u64) fails { NotFound, Diagnostic } {
-    parser.value_fields(join, ["jointype", "larg", "rarg", "quals"])?
+    mut aliases: Set<str>, implicit: bool, outer: [CatalogColumn], row: [Option<str>], restriction: std.json.Value,
+    mut leaves: Vec<CatalogRows>, mut leaf_locs: Vec<Option<i32>>, mut columns: Vec<CatalogColumn>, mut tests: Scalar,
+    mut right_nested: bool, apply_self_alias: bool) -> (u64, u64) fails { NotFound, Diagnostic } {
+    parser.value_fields(join, ["jointype", "larg", "rarg", "quals", "alias"])?
     if attribute(join, "jointype")? != "JOIN_INNER" { fail NotFound {} }
+    let has_self_alias = apply_self_alias && (try join.get("alias")) is .Ok(_)
+    let child_restriction = if has_self_alias { std.json.Value.Null } else { restriction }
+    let child_aliases: Set<str> = if has_self_alias { Set.new() } else { std.mem.replace(mut aliases, Set.new()) }
     let rhs = join.get("rarg")?
     if (try rhs.get("JoinExpr")) is .Ok(_) { right_nested = true }
-    let (start, _) = collect_inner_node(mut effects, data, join.get("larg")?, mut aliases, implicit, restriction,
-        mut leaves, mut columns, mut tests, mut right_nested)?
-    let (_, end) = collect_inner_node(mut effects, data, rhs, mut aliases, implicit, restriction,
-        mut leaves, mut columns, mut tests, mut right_nested)?
+    let (start, _) = collect_inner_node(mut effects, data, join.get("larg")?, mut child_aliases, implicit, outer, row, child_restriction,
+        mut leaves, mut leaf_locs, mut columns, mut tests, mut right_nested)?
+    let (_, end) = collect_inner_node(mut effects, data, rhs, mut child_aliases, implicit, outer, row, child_restriction,
+        mut leaves, mut leaf_locs, mut columns, mut tests, mut right_nested)?
     let condition = join.get("quals") ?? std.json.Value.Null
     if !(condition is .Null) {
         let local = columns[start..end]
@@ -590,19 +659,44 @@ priv fn collect_inner_join(mut effects: ScalarEffects, data: CatalogData, join: 
         tests.args.push(move term)
     }
     for idx in start..end { columns[idx].joined = true }
+    if has_self_alias && (try join.get("alias")) is .Ok(spec) {
+        right_nested = true
+        let alias_name = attribute(spec, "aliasname")?
+        let sub = CatalogRows { columns: columns[start..end].to_vec() }
+        alias_columns(mut sub, spec, alias_name, true)?
+        for idx in start..end { columns[idx] = sub.columns[idx - start].clone() }
+        let leaf_offset = 0u64
+        for l_idx in 0..leaves.len() {
+            let l_len = leaves[l_idx].columns.len()
+            if leaf_offset + l_len > start && leaf_offset < end {
+                for c_idx in 0..l_len {
+                    let g_idx = leaf_offset + c_idx
+                    if g_idx >= start && g_idx < end {
+                        leaves[l_idx].columns[c_idx] = columns[g_idx].clone()
+                    }
+                }
+            }
+            leaf_offset += l_len
+        }
+        if !aliases.insert(alias_name) { fail Diagnostic { code: "42712" } }
+    } else {
+        aliases = move child_aliases
+    }
     (start, end)
 }
 
 // Bind each ON at its own subtree scope before considering a new order.
 // A merged row type, outer join, derived range or non-total test is a barrier.
 priv fn inner_component(mut effects: ScalarEffects, data: CatalogData, join: std.json.Value,
-    mut aliases: Set<str>, implicit: bool, restriction: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
+    mut aliases: Set<str>, implicit: bool, outer: [CatalogColumn], row: [Option<str>],
+    restriction: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
     let leaves: Vec<CatalogRows> = []
+    let leaf_locs: Vec<Option<i32>> = []
     let columns: Vec<CatalogColumn> = []
     let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
     let right_nested = false
-    let _ = collect_inner_join(mut effects, data, join, mut aliases, implicit, restriction,
-        mut leaves, mut columns, mut tests, mut right_nested)?
+    let _ = collect_inner_join(mut effects, data, join, mut aliases, implicit, outer, row, restriction,
+        mut leaves, mut leaf_locs, mut columns, mut tests, mut right_nested, false)?
     if leaves.len() < 3 { fail NotFound {} }
     let first: Option<CatalogRows> = .None
     let rest: Vec<CatalogRows> = []
@@ -612,12 +706,13 @@ priv fn inner_component(mut effects: ScalarEffects, data: CatalogData, join: std
     }
     let input = move first ?? fail NotFound {}
     if !(restriction is .Null) {
-        let term = catalog_truth(catalog_expr(data,columns,restriction)?)?
-        if !catalog_ready(term,columns.len()) { fail NotFound {} }
-        tests.args.push(move term)
+        let scope = columns.clone()
+        for col in outer { scope.push(col.clone()) }
+        let bound_where = catalog_truth(catalog_expr(data, scope, restriction)?)?
+        collect_ready_conjuncts(move bound_where, columns.len(), mut tests)
     }
-    if !connected_join(mut effects,data,mut input,rest,columns,tests,right_nested)? { fail NotFound {} }
-    catalog_prune(data,mut input,mut tests)?
+    if !connected_join(mut effects, data, mut input, rest, columns, tests, right_nested, leaf_locs)? { fail NotFound {} }
+    catalog_prune(data, mut input, mut tests)?
     input
 }
 
@@ -632,20 +727,19 @@ priv fn collect_ready_conjuncts(move expr: Scalar, width: u64, mut tests: Scalar
 // Reorder mixed FROM lists combining JoinExpr (INNER / CROSS) and comma-separated
 // RangeVars as one connected component while preserving each ON subtree's scope.
 priv fn from_inner_component(mut effects: ScalarEffects, data: CatalogData, from: std.json.Value,
-    where_clause: std.json.Value, mut aliases: Set<str>, implicit: bool) -> CatalogRows fails { NotFound, Diagnostic } {
+    where_clause: std.json.Value, mut aliases: Set<str>, implicit: bool,
+    outer: [CatalogColumn], row: [Option<str>]) -> CatalogRows fails { NotFound, Diagnostic } {
     let leaves: Vec<CatalogRows> = []
+    let leaf_locs: Vec<Option<i32>> = []
     let columns: Vec<CatalogColumn> = []
     let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
     let has_join = false
     for i in 0..from.len() {
         let item = from.at(i)?
-        if (try item.get("JoinExpr")) is .Ok(j) {
-            if (try j.get("alias")) is .Ok(_) { fail NotFound {} }
-            has_join = true
-        }
+        if (try item.get("JoinExpr")) is .Ok(_) { has_join = true }
         let right_nested = false
-        let _ = collect_inner_node(mut effects, data, item, mut aliases, implicit, where_clause,
-            mut leaves, mut columns, mut tests, mut right_nested)?
+        let _ = collect_inner_node(mut effects, data, item, mut aliases, implicit, outer, row, where_clause,
+            mut leaves, mut leaf_locs, mut columns, mut tests, mut right_nested)?
     }
     if !has_join || leaves.len() < 3 { fail NotFound {} }
     let first: Option<CatalogRows> = .None
@@ -656,10 +750,12 @@ priv fn from_inner_component(mut effects: ScalarEffects, data: CatalogData, from
     }
     let input = move first ?? fail NotFound {}
     if !(where_clause is .Null) {
-        let bound_where = catalog_truth(catalog_expr(data, columns, where_clause)?)?
+        let scope = columns.clone()
+        for col in outer { scope.push(col.clone()) }
+        let bound_where = catalog_truth(catalog_expr(data, scope, where_clause)?)?
         collect_ready_conjuncts(move bound_where, columns.len(), mut tests)
     }
-    if !connected_join(mut effects, data, mut input, rest, columns, tests, true)? { fail NotFound {} }
+    if !connected_join(mut effects, data, mut input, rest, columns, tests, true, leaf_locs)? { fail NotFound {} }
     catalog_prune(data, mut input, mut tests)?
     input
 }
