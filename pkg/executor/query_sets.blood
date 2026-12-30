@@ -283,6 +283,7 @@ priv fn recursive_rows(mut effects: ScalarEffects, mut data: CatalogData, name: 
     let validated_step = false
     let deduped = false
     if cap == .Some(0) { seed.rows.clear() }
+    effects.recursive_depth += 1
     while !seed.rows.is_empty() {
         if !all && !deduped { filter_seen(mut seed, mut seen)? }
         deduped = false
@@ -326,6 +327,7 @@ priv fn recursive_rows(mut effects: ScalarEffects, mut data: CatalogData, name: 
             seed.columns = result.columns.clone()
         }
     }
+    effects.recursive_depth -= 1
     if !validated_step {
         data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone() })
         let check_effects = ScalarEffects {}
@@ -343,27 +345,36 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
     let cte_names: Vec<str> = []
     let seen_ctes: Set<str> = Set.new()
     let needed: Vec<bool> = []
+    let names_by_slot: Map<str,u64> = Map.new()
+    let roots: Set<str> = Set.new()
+    collect_cte_refs(query,true,[],mut roots)?
     for i in 0..list.len() {
         let cte = list.at(i)?.get("CommonTableExpr")?
         parser.value_fields(cte, ["ctename", "aliascolnames", "ctequery", "ctematerialized", "location"])?
         let cname = attribute(cte, "ctename")?
         if !seen_ctes.insert(cname.clone()) { fail Diagnostic { code: "42712" } }
         cte_names.push(cname.clone())
-        needed.push(scoped.changes.contains(cname) || references_cte(query, cname, true)?)
+        names_by_slot.insert(cname.clone(),i)
+        needed.push(scoped.changes.contains(cname) || roots.contains(cname))
     }
-    let progress = true
-    while progress {
-        progress = false
-        for i in 0..list.len() {
-            if !needed[i] { continue }
-            let body = list.at(i)?.get("CommonTableExpr")?.get("ctequery")?
-            let limit = if recursive { list.len() } else { i }
-            for j in 0..limit {
-                if !needed[j] && references_cte(body, cte_names[j], false)? {
-                    needed[j] = true
-                    progress = true
-                }
-            }
+    let deps: Vec<Vec<u64>> = []
+    let self_refs: Vec<bool> = []
+    let pending: Vec<u64> = []
+    for i in 0..list.len() {
+        let refs: Set<str> = Set.new()
+        collect_cte_refs(list.at(i)?.get("CommonTableExpr")?.get("ctequery")?,false,[],mut refs)?
+        self_refs.push(recursive && refs.contains(cte_names[i]))
+        let edges: Vec<u64> = []
+        for name in refs.items_view() {
+            if names_by_slot.get_cloned(name) is .Some(j) && i != j && (recursive || j < i) { edges.push(j) }
+        }
+        deps.push(move edges)
+        if needed[i] { pending.push(i) }
+    }
+    while !pending.is_empty() {
+        let i = pending.pop()?
+        for j in deps[i] {
+            if !needed[j] { needed[j] = true; pending.push(j) }
         }
     }
     let order: Vec<u64> = []
@@ -371,16 +382,8 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
         for cname in cte_names {
             if !scoped.changes.contains(cname) { let _ = scoped.ctes.remove(cname) }
         }
-        let deps: Vec<Vec<u64>> = []
         for i in 0..list.len() {
-            let row_deps: Vec<u64> = []
-            if !scoped.changes.contains(cte_names[i]) {
-                let body = list.at(i)?.get("CommonTableExpr")?.get("ctequery")?
-                for j in 0..list.len() {
-                    if i != j && references_cte(body, cte_names[j], false)? { row_deps.push(j) }
-                }
-            }
-            deps.push(move row_deps)
+            if scoped.changes.contains(cte_names[i]) { deps[i].clear() }
         }
         let scheduled = Vec.filled(list.len(), false)
         while order.len() < list.len() {
@@ -410,7 +413,7 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
             continue
         }
         let child = cte.get("ctequery")?.get("SelectStmt")?
-        let self_recursive = recursive && references_cte(child, name, false)?
+        let self_recursive = self_refs[i]
         if !needed[i] {
             let scratch = ScalarEffects {}
             let source = if self_recursive {
@@ -443,4 +446,23 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
         for ch in move tail_lead { out.lead_settings.push(move ch) }
     }
     out
+}
+
+priv fn distinct_union(query: std.json.Value) -> bool {
+    (attribute(query,"op") ?? "") == "SETOP_UNION" && (try query.get("withClause")) is .Err(_) &&
+        !((try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true))
+}
+
+// Reuse the left prefix's keys only across compatible DISTINCT nodes.
+// catalog_set rebuilds them when common-type resolution widens a column.
+priv fn union_chain(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, outer: [CatalogColumn],
+    row: [Option<str>], demand: Option<u64>, mut seen: Set<Vec<u8>>) -> CatalogRows fails { NotFound, Diagnostic } {
+    parser.value_fields(query, ["op","limitOption","larg","rarg","sortClause","all"])?
+    let arm: Option<u64> = if demand == .Some(0) { .Some(0) } else { .None }
+    let lhs = query.get_view("larg") ?? fail NotFound {}
+    let left = if distinct_union(lhs) && (try lhs.get("sortClause")) is .Err(_) {
+        union_chain(mut effects,data,lhs,outer,row,arm,mut seen)?
+    } else { catalog_select_with(mut effects,data,lhs,outer,row,false,false,false,arm)? }
+    let right = catalog_select_with(mut effects,data,query.get("rarg")?,outer,row,false,false,false,arm)?
+    catalog_set(mut seen,data,query,move left,move right)?
 }

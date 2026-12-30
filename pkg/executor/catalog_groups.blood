@@ -101,6 +101,8 @@ priv fn aggregate_group_with(mut effects: ScalarEffects, data: CatalogData, inpu
     }
     let source = expr.args[0].field.oid
     let numbers: Vec<str> = []
+    let exact = !expr.distinct && (catalog_integer(source) || source == 1700)
+    let total = ExactTotal {}
     let count = 0i64
     let result: Option<str> = .None
     let items: Vec<str> = []
@@ -122,7 +124,11 @@ priv fn aggregate_group_with(mut effects: ScalarEffects, data: CatalogData, inpu
         } else if value is .Some(current) {
             count += 1
             if name == "count" { continue }
-            if name == "sum" || name == "avg" { numbers.push(current.clone()); continue }
+            if name == "sum" || name == "avg" {
+                if exact { let _ = transition(mut total,current,catalog_integer(source))? }
+                else { numbers.push(current.clone()) }
+                continue
+            }
             if result is .Some(prior) {
                 if name == "bool_and" && prior == "f" { continue }
                 if name == "min" || name == "max" {
@@ -135,6 +141,7 @@ priv fn aggregate_group_with(mut effects: ScalarEffects, data: CatalogData, inpu
     }
     if name == "count" { return .Some("$count") }
     if name == "sum" || name == "avg" {
+        if exact { return exact_result(total,count,name == "avg")? }
         if numbers.is_empty() { return .None }
         if expr.distinct { sort_values(source, mut numbers)? }
         return .Some(sum_values(source, numbers, name == "avg")?)
@@ -255,11 +262,45 @@ priv fn catalog_groups_with(mut effects: ScalarEffects, data: CatalogData, input
     effects.settings.truncate(prior_settings)
 }
 
+priv struct GroupTransition { total: ExactTotal = .{}, count: i64 = 0, best: Option<str> = .None }
+
+// Only simple, total arguments can move into the grouping scan. Leave
+// ordered, distinct, floating and filtered inputs in their original order.
+priv fn direct_group(values: [Scalar]) -> bool {
+    let found = false
+    for expr in values {
+        if expr.op is .Input(_) { continue }
+        let .Aggregate(_,order) = expr.op else { return false }
+        if !order.is_empty() || !prefix_aggregate(expr) { return false }
+        found = true
+    }
+    found
+}
+
+priv fn group_step(mut state: GroupTransition, expr: Scalar, value: Option<str>) fails { NotFound, Diagnostic } {
+    let .Some(text) = value else { return }
+    let name = expr.field.name
+    let oid = expr.args[0].field.oid
+    state.count += 1
+    if name == "sum" || name == "avg" { let _ = transition(mut state.total,text,catalog_integer(oid))? }
+    else if name == "min" || name == "max" {
+        if state.best.is_none() || better_extreme(oid,name,text,state.best.clone() ?? "")? { state.best = .Some(text.clone()) }
+    }
+}
+
+priv fn group_result(state: GroupTransition, name: str) -> Option<str> fails { Diagnostic } {
+    if name == "count" { return .Some("${state.count}") }
+    if name == "min" || name == "max" { return state.best.clone() }
+    exact_result(state.total,state.count,name == "avg")?
+}
+
 priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar, keys: [Scalar],
     active: [Scalar], having: Option<Scalar>, prior_settings: u64, mut output: CatalogRows) fails { NotFound, Diagnostic } {
     let slots: Map<Vec<u8>, u64> = Map.new()
     let groups: Vec<Vec<u64>> = []
     let group_cells: Vec<Vec<Option<str>>> = []
+    let direct = having.is_none() && direct_group(values)
+    let states: Vec<Vec<GroupTransition>> = []
     let consumed = prior_settings
     for i in 0..input.rows.len() {
         effects.row += 1
@@ -281,7 +322,14 @@ priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: Catalo
             groups.push([])
             group_cells.push(move active_vals)
         }
-        groups[slot].push(i)
+        if direct {
+            if slot == states.len() { states.push(Vec.filled(values.len, GroupTransition {})) }
+            for j in 0..values.len {
+                if !(values[j].op is .Aggregate(_,_)) { continue }
+                let value = eval_target(mut effects,data,input.columns,row,values[j].args[0])?
+                group_step(mut states[slot][j],values[j],value)?
+            }
+        } else { groups[slot].push(i) }
     }
     while consumed < effects.settings.len() {
         output.lead_settings.push(effects.settings[consumed].clone())
@@ -290,6 +338,7 @@ priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: Catalo
     if active.len == 0 && groups.is_empty() {
         groups.push([])
         group_cells.push([])
+        if direct { states.push(Vec.filled(values.len, GroupTransition {})) }
     }
     for g_idx in 0..groups.len() {
         let group = groups[g_idx]
@@ -307,6 +356,10 @@ priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: Catalo
         }
         let row: Vec<Option<str>> = []
         for expr in values {
+            if direct && expr.op is .Aggregate(name,_) {
+                row.push(group_result(states[g_idx][row.len()],name)?)
+                continue
+            }
             let bound = group_expression_with(mut effects, data, input, group, keys, active, cells, expr)?
             row.push(eval_target(mut effects, data, [], [], bound)?)
         }
@@ -398,10 +451,9 @@ priv fn sum_values(oid: u64, values: [str], average: bool) -> str fails { Diagno
         }
         return float_output(if average { total / values.len.to_f64() } else { total }, if single { 700 } else { 701 })?
     }
-    let total = Decimal {}
-    for text in values { total = decimal_add(move total, decimal_input(text)?) }
-    let sum = decimal_output(total)?
-    if average { decimal_math(sum, "${values.len}", "/")? } else { sum }
+    let total = ExactTotal {}
+    for text in values { let _ = transition(mut total,text,catalog_integer(oid))? }
+    exact_result(total,values.len.to_i64(),average)? ?? "0"
 }
 
 // The aggregate belongs to the nearest scope which supplies a variable.

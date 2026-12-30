@@ -252,19 +252,22 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
                 for i in 0..targets.len() { let _ = targets.at(i)?.get("ResTarget")?.get("val")?.get("A_Const")? }
             }
             let output = catalog_nested(data, query, columns, [])?
-            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            let (cacheable, outer_slots) = nested_slots(output)
             return .{ field: .{ name: "exists", oid: 16 }, op: .Exists(query.clone()), args: move output.bindings, sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind == "ANY_SUBLINK" {
             let arg = catalog_expr(data, columns, link.get("testexpr")?)?
-            if attribute(query,"op")? == "SETOP_UNION" { return partition_member(data, columns, query, move arg)? }
+            if attribute(query,"op")? == "SETOP_UNION" {
+                let special: Option<Scalar> = try partition_member(data, columns, query, arg.clone())
+                if special is .Some(partition) { return partition }
+            }
             let output = catalog_nested(data,query,columns,[])?
             if output.columns.len() != 1 { fail Diagnostic { code: "42601" } }
             // Convert each candidate like the operand of an ordinary "=".
             let right = output.columns[0].field.oid
             let (a, b) = catalog_operator(arg.field.oid, right, "=", parser.value_location(link))?
             let item = Scalar { field: .{ name: "", oid: right }, op: .Subject }
-            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            let (cacheable, outer_slots) = nested_slots(output)
             return .{ field: .{ name: "?column?", oid: 16 }, op: .Membership(query.clone()),
                 args: [catalog_coerce(move arg, a, data.time_zone)?, catalog_coerce(move item, b, data.time_zone)?],
                 sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
@@ -272,7 +275,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         if kind == "ARRAY_SUBLINK" {
             let output = catalog_nested(data, query, columns, [])?
             if output.columns.len() != 1 || output.columns[0].field.oid != 19 { fail NotFound {} }
-            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            let (cacheable, outer_slots) = nested_slots(output)
             return .{ field: .{ name: "array", oid: 1003 }, op: .Subquery(query.clone(), move output.sort), args: move output.bindings, sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind != "EXPR_SUBLINK" { fail NotFound {} }
@@ -289,7 +292,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             result.args = [catalog_expr(data,columns,raw)?]
             return result
         }
-        let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+        let (cacheable, outer_slots) = nested_slots(output)
         result.op = .Subquery(query.clone(), move output.sort)
         result.args = move output.bindings
         result.sublink_id = std.sync.next_unique_id()
@@ -433,7 +436,7 @@ priv fn collect_outer_refs(expr: Scalar, inner_width: u64, mut slots: Vec<u64>) 
     if expr.op is .Call(name) && volatile_call(name) {
         return false
     }
-    if expr.op is .OuterAggregate(_) || expr.op is .Unavailable {
+    if expr.op is .OuterAggregate(_) || expr.op is .Window(_) || expr.op is .Unavailable {
         return false
     }
     if expr.op is .Exists(_) || expr.op is .Subquery(_, _) {
@@ -461,6 +464,11 @@ priv fn collect_outer_refs(expr: Scalar, inner_width: u64, mut slots: Vec<u64>) 
     true
 }
 
+priv fn nested_slots(output: CatalogRows) -> (bool, Vec<u64>) {
+    if output.independent_set { return (true, []) }
+    sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+}
+
 priv fn sublink_outer_slots(enabled: bool, bindings: [Scalar], inner_width: u64) -> (bool, Vec<u64>) {
     let slots: Vec<u64> = []
     if !enabled { return (false, move slots) }
@@ -481,12 +489,12 @@ priv fn catalog_nested(data: CatalogData, query: std.json.Value, columns: [Catal
     catalog_nested_with(mut changes, data, query, columns, row)?
 }
 
-priv fn catalog_nested_with(mut changes: ScalarEffects, data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>])
+priv fn catalog_nested_with(mut changes: ScalarEffects, data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>], demand: Option<u64> = .None)
     -> CatalogRows fails { NotFound, Diagnostic } {
     let outer: Vec<CatalogColumn> = []
     catalog_add_outer(mut outer, columns)
     if (try query.get("fromClause")) is .Ok(_) || (try query.get("valuesLists")) is .Ok(_) || attribute(query, "op")? != "SETOP_NONE" {
-        return catalog_select_with(mut changes, data, query, outer, row, true)?
+        return catalog_select_with(mut changes, data, query, outer, row, true, false, false, demand)?
     }
     parser.value_fields(query, ["targetList", "whereClause", "sortClause", "limitOption", "op"])?
     let input = CatalogRows { columns: move outer }
@@ -928,6 +936,10 @@ priv fn catalog_in(data: CatalogData, columns: [CatalogColumn], move lhs: Scalar
             result.args.push(catalog_compare(move subject, move arg, "=", parser.value_location(op), data.time_zone)?)
         }
     }
+    if grouped && constants == args.len() && (for i in 1..result.args.len() {
+        let comparison = result.args[i]
+        if !(comparison.op is .Compare(_)) || !constant_list(comparison.args[1]) { break false }
+    } else { true }) { result.sublink_id = std.sync.next_unique_id() }
     // Share the resolved left operand when every operator uses the same
     // input type. Mixed signatures retain their independent conversions.
     let first = result.args[1]

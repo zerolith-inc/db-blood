@@ -1,0 +1,114 @@
+namespace executor
+
+@tag("native")
+test "wave5 connected ranges preserve original slots across a large disconnected prefix" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        for name in ["a","b","c"] {
+            let setup = s.query(mut e, 1, "CREATE TABLE $name AS SELECT n AS k, '$name'::text AS marker FROM generate_series(1,321) g(n)")?
+            assert setup.results == [.Command("SELECT 321")]
+        }
+        let reply = s.query(mut e, 2, "SELECT count(*) FROM a,b,c WHERE a.k=c.k AND b.k=c.k")?
+        assert reply.results[0] is .Rows { rows, .. } && rows == [[.Some("321")]]
+        let explicit = s.query(mut e,3,"SELECT a.k,b.marker,c.marker FROM a CROSS JOIN b INNER JOIN c ON a.k=c.k AND b.k=c.k ORDER BY b.k DESC LIMIT 1")?
+        assert explicit.results[0] is .Rows { rows, .. } && rows == [[.Some("321"),.Some("b"),.Some("c")]]
+        let grouped = s.query(mut e,4,"SELECT b.marker,c.marker,count(*) FROM a,b,c WHERE a.k=c.k AND b.k=c.k GROUP BY b.marker,c.marker ORDER BY c.marker")?
+        assert grouped.results[0] is .Rows { rows, .. } && rows == [[.Some("b"),.Some("c"),.Some("321")]]
+    }
+}
+
+@tag("native")
+test "wave5 sliding frame advances beyond a million overlapping members" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let reply = s.query(mut e, 1, "SELECT sum(n) OVER (ORDER BY n ROWS BETWEEN 999 PRECEDING AND CURRENT ROW) FROM generate_series(1,2500) g(n) ORDER BY n DESC LIMIT 2")?
+        assert reply.results[0] is .Rows { rows, .. } && rows == [[.Some("2000500")],[.Some("1999500")]]
+    }
+}
+
+@tag("native")
+test "wave5 bounded join pages and simple projection views retain source attributes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = s.query(mut e,1,"CREATE TABLE l(k int, v int); CREATE TABLE r(k int, v int); INSERT INTO l VALUES(1,10),(2,20),(3,30); INSERT INTO r VALUES(1,4),(2,1),(2,2),(1,3),(1,5),(2,6),(2,7),(1,8); CREATE VIEW projected AS SELECT v AS n,k FROM r")?
+        assert setup.results == [.Command("CREATE TABLE"),.Command("CREATE TABLE"),.Command("INSERT 0 3"),.Command("INSERT 0 8"),.Command("CREATE VIEW")]
+        let page = s.query(mut e,2,"SELECT l.v,r.v FROM l JOIN r ON l.k=r.k WHERE r.v>1 ORDER BY r.v DESC LIMIT 2 OFFSET 1")?
+        assert page.results[0] is .Rows { rows, .. } && rows == [[.Some("20"),.Some("7")],[.Some("20"),.Some("6")]]
+        let bounded = s.query(mut e,3,"SELECT l.v,r.v FROM l JOIN r ON l.k=r.k LIMIT 2 OFFSET 2")?
+        assert bounded.results[0] is .Rows { rows, .. } && rows.len() == 2
+        let view = s.query(mut e,4,"SELECT k,n FROM projected WHERE n>=7 ORDER BY n")?
+        assert view.results[0] is .Rows { rows, .. } && rows == [[.Some("2"),.Some("7")],[.Some("1"),.Some("8")]]
+        let grouped = s.query(mut e,5,"SELECT v FROM l WHERE k IN (SELECT k FROM r GROUP BY k HAVING count(*)>1) ORDER BY v")?
+        assert grouped.results[0] is .Rows { rows, .. } && rows == [[.Some("10")],[.Some("20")]]
+        let correlated = s.query(mut e,6,"SELECT k,(SELECT count(*) FROM r WHERE r.k=l.k) FROM l ORDER BY k")?
+        assert correlated.results[0] is .Rows { rows, .. } && rows == [[.Some("1"),.Some("4")],[.Some("2"),.Some("4")],[.Some("3"),.Some("0")]]
+        let many = s.query(mut e,7,"SELECT (SELECT v FROM r OFFSET 1) FROM l")?
+        assert many.results[0] is .Failure(err) && err.code == "21000"
+        let sets = s.query(mut e,8,"SELECT k IN (SELECT k FROM r UNION SELECT 3) FROM l ORDER BY k")?
+        assert sets.results[0] is .Rows { rows, .. } && rows == [[.Some("t")],[.Some("t")],[.Some("t")]]
+        let single = s.query(mut e,9,"SELECT (SELECT v FROM r OFFSET 7), EXISTS(SELECT 1 FROM r OFFSET 8) FROM l LIMIT 1")?
+        assert single.results[0] is .Rows { rows, .. } && rows.len() == 1 && rows[0][0].is_some() && rows[0][1] == .Some("f")
+    }
+}
+
+@tag("native")
+test "wave5 scalar sets preserve unknowns and numeric JSON equality" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let set = s.query(mut e,1,"SELECT n IN (1,3,NULL), n=ANY(ARRAY[2,3,NULL]),(n+2)*3-1 FROM generate_series(1,3) g(n) ORDER BY n")?
+        assert set.results[0] is .Rows { rows, .. } && rows == [[.Some("t"),.None,.Some("8")],[.None,.Some("t"),.Some("11")],[.Some("t"),.Some("t"),.Some("14")]]
+        let json = s.query(mut e,2,"SELECT '[1.00,null,true,[2,3]]'::jsonb @> '[1,1,null,[2]]'::jsonb, '[1,2]'::jsonb @> '[1,\"2\"]'::jsonb")?
+        assert json.results[0] is .Rows { rows, .. } && rows == [[.Some("t"),.Some("f")]]
+        let zones = s.query(mut e,3,"SELECT timestamptz '2024-07-01 00:00:00+00' AT TIME ZONE 'Asia/Tokyo', timestamptz '2024-07-01 00:00:00+00' AT TIME ZONE 'America/New_York' FROM generate_series(1,3)")?
+        assert zones.results[0] is .Rows { rows, .. } && rows.len() == 3 && rows[2] == [.Some("2024-07-01 09:00:00"),.Some("2024-06-30 20:00:00")]
+        let wide = s.query(mut e,4,"SELECT sum(n) FROM (VALUES (9223372036854775807::bigint),(1::bigint)) t(n)")?
+        assert wide.results[0] is .Rows { rows, .. } && rows == [[.Some("9223372036854775808")]]
+    }
+}
+
+@tag("native")
+test "wave5 sliding exclusions preserve peers nulls and extrema" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let exact = s.query(mut e,1,"SELECT sum(n) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1,1.000),(2,2.1),(3,3.2)) g(k,n) ORDER BY k")?
+        assert exact.results[0] is .Rows { rows, .. } && rows == [[.Some("1.000")],[.Some("3.100")],[.Some("5.3")]]
+        let result = s.query(mut e,2,"SELECT sum(n) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES), min(n) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), max(n) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP), count(n) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM (VALUES (1,5),(2,2),(2,NULL),(3,9)) g(k,n) ORDER BY k,n")?
+        assert result.results[0] is .Rows { rows, .. } && rows == [
+            [.Some("5"),.Some("5"),.None,.Some("0")],
+            [.Some("7"),.Some("2"),.Some("5"),.Some("1")],
+            [.Some("5"),.Some("2"),.Some("5"),.Some("2")],
+            [.Some("11"),.Some("2"),.Some("2"),.Some("1")],
+        ]
+    }
+}
+
+@tag("native")
+test "wave5 recursive joins and distinct union chains retain working rows and types" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = s.query(mut e,1,"CREATE TABLE edge(src int,dst int); INSERT INTO edge VALUES (1,2),(2,3),(2,4),(3,5),(4,5)")?
+        assert setup.results == [.Command("CREATE TABLE"),.Command("INSERT 0 5")]
+        let paths = s.query(mut e,2,"WITH RECURSIVE reach(k) AS (SELECT 1 UNION SELECT edge.dst FROM reach JOIN edge ON reach.k=edge.src) SELECT k FROM reach ORDER BY k")?
+        assert paths.results[0] is .Rows { rows, .. } && rows == [[.Some("1")],[.Some("2")],[.Some("3")],[.Some("4")],[.Some("5")]]
+        let union = s.query(mut e,3,"SELECT 2 AS k UNION SELECT 2 UNION SELECT 1 UNION SELECT 3::bigint UNION SELECT 2 ORDER BY k")?
+        assert union.results[0] is .Rows { fields, rows, .. } && fields[0].oid == 20 && rows == [[.Some("1")],[.Some("2")],[.Some("3")]]
+    }
+}

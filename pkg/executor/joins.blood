@@ -148,12 +148,51 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
         let unmatched: Vec<u64> = if join.outer { [right.len()] } else { [] }
         let tuples: Vec<Tuple> = []
         let right_ids: Vec<u64> = []
-        for row in left {
+        // A portal quota can suspend a scan. Only SQL LIMIT bounds its complete result.
+        let bounded = at.update_lock.is_none() && slice.limit < std.u64.MAX - slice.offset
+        let stop = if bounded { slice.offset + slice.limit } else { std.u64.MAX }
+        // The packed pair index also preserves scan order across equal keys.
+        let stride = right.len()+1
+        let top = if bounded && order.is_some() && left.len() <= std.u64.MAX / stride {
+            sort_bound(slice, left.len()*stride)
+        } else { 0u64 }
+        let right_test = false
+        let pair_filter = if top == 0 { RowFilter.All } else {
+            match filter {
+                .Column(pos, oid, target, op) if pos >= width => {
+                    right_test = true
+                    RowFilter.Column(pos-width, oid, target.clone(), op)
+                },
+                .NullTest(pos, nulls) if pos >= width => {
+                    right_test = true
+                    RowFilter.NullTest(pos-width, nulls)
+                },
+                .Any(pos, oid, items, lookup, neg) if pos >= width => {
+                    right_test = true
+                    RowFilter.Any(pos-width, oid, items.clone(), lookup.clone(), neg)
+                },
+                _ => filter.clone(),
+            }
+        }
+        let nulls: Vec<keys.Value> = Vec.filled(tables[1].columns.len(), keys.Value.Null)
+        for l in 0..left.len() {
+            if order.is_none() && fetch.data.len() >= stop { break }
+            let row = left[l]
             let cell = reference_cast(key_cell(tables[0].columns[left_key], row.values[left_key])?,key_kind)?
             let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
             let matches = if by_key.get_view(key) is .Some(bucket) { bucket[..] } else { unmatched[..] }
             for i in matches {
                 if system_null is .Some((side, want_null)) && (side == 1 && i == right.len()) != want_null { continue }
+                if top != 0 && order is .Some(pos) {
+                    let suffix = if i == right.len() { nulls[..] } else { right[i].values[..] }
+                    if !accepts(pair_filter, if right_test { suffix } else { row.values[..] })? { continue }
+                    let value = if pos < width { key_cell(types[pos], row.values[pos])? }
+                        else { key_cell(types[pos], suffix[pos-width])? }
+                    let .Ok(sort) = try keys.encode([.{ kind: kinds[pos], desc: join.descending }], [value])
+                        else { fail catalog.Error.Corrupt }
+                    add_tuple(mut tuples, .{ key: sort, index: l*stride+i }, top)
+                    continue
+                }
                 let values = row.values.clone()
                 if i == right.len() { for _ in tables[1].columns { values.push(.Null) } }
                 else { for value in right[i].values { values.push(value.clone()) } }
@@ -165,10 +204,20 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
                 }
                 if lock_range(at, join.right) { right_ids.push(right[i].id) }
                 fetch.data.push(.{ id: row.id, values })
+                if order.is_none() && fetch.data.len() >= stop { break }
             }
         }
-        tuples.sort_by { x, y => x.key.cmp(y.key) }
-        for tuple in tuples { fetch.order.push(tuple.index) }
+        if top == 0 { tuples.sort_by { x, y => x.key.cmp(y.key) } }
+        else { tuples.sort_by { x, y => tuple_order(x,y) } }
+        for tuple in tuples {
+            if top == 0 { fetch.order.push(tuple.index); continue }
+            let row = left[tuple.index/stride]
+            let i = tuple.index%stride
+            let values = row.values.clone()
+            if i == right.len() { for _ in tables[1].columns { values.push(.Null) } }
+            else { for value in right[i].values { values.push(value.clone()) } }
+            fetch.data.push(.{ id: row.id, values })
+        }
         if at.update_lock.is_some() {
             for idx in 0..fetch.data.len() {
                 let pos = if fetch.order.is_empty() { idx } else { fetch.order[idx] }
