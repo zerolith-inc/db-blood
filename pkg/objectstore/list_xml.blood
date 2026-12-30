@@ -1,6 +1,7 @@
 namespace objectstore
 
 priv const LIST_BODY_LIMIT: u64 = 262144
+priv const MAX_XML_DEPTH: u64 = 64
 
 @derive(Copy, Eq, Show)
 priv enum ListField {
@@ -17,103 +18,141 @@ priv enum ListField {
 @derive(Copy, Eq, Show)
 priv enum ListXmlError { Invalid }
 
-priv fn is_xml_space_byte(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-priv fn is_all_xml_space(bytes: [u8]) -> bool {
-    for b in bytes {
-        if !is_xml_space_byte(b) { return false }
-    }
-    true
-}
-
-priv fn is_xml_char_scalar(cp: u64) -> bool {
-    cp == 0x09 || cp == 0x0A || cp == 0x0D
-        || (cp >= 0x20 && cp <= 0xD7FF)
-        || (cp >= 0xE000 && cp <= 0xFFFD)
-        || (cp >= 0x10000 && cp <= 0x10FFFF)
-}
-
-// Validate that every '&' in raw XML text is a well-formed predefined entity
-// or valid XML 1.0 numeric character reference before calling xml.decode.
+// Validate that every '&' in raw XML text or attribute value is a well-formed
+// predefined entity or valid XML 1.0 numeric character reference. xml.decode_into
+// leaves unknown or malformed references verbatim, while every valid reference
+// decodes to strictly fewer bytes than its source span.
 priv fn validate_entities(raw: [u8]) -> bool {
     let n = raw.len()
     let i = 0u64
+    let scratch = std.bytes.Bytes.new()
     while i < n {
-        if raw[i] != '&' {
-            i += 1
-            continue
-        }
-        let end = i + 1
+        let hit = std.bytes.find_byte(raw, i, n, '&')
+        if hit == n { return true }
+        let end = hit + 1
         while end < n && raw[end] != ';' {
             if raw[end] == '&' { return false }
             end += 1
         }
         if end >= n { return false }
-        let body = raw[i + 1..end]
-        if body.is_empty() { return false }
-        if body[0] == '#' {
-            if body.len() < 2 { return false }
-            let cp = 0u64
-            if body[1] == 'x' {
-                if body.len() < 3 { return false }
-                for b in body[2..body.len()] {
-                    let d = std.enc.HEX_VALUES[b.to_u64()]
-                    if d > 15u8 { return false }
-                    cp = cp * 16 + d.to_u64()
-                    if cp > 0x10FFFF { return false }
-                }
-            } else {
-                for b in body[1..body.len()] {
-                    if b < '0' || b > '9' { return false }
-                    cp = cp * 10 + (b - '0').to_u64()
-                    if cp > 0x10FFFF { return false }
-                }
-            }
-            if !is_xml_char_scalar(cp) { return false }
-        } else if !std.bytes.eq(body, "amp") && !std.bytes.eq(body, "lt")
-            && !std.bytes.eq(body, "gt") && !std.bytes.eq(body, "quot")
-            && !std.bytes.eq(body, "apos") {
-            return false
-        }
+        let span = raw[hit..end + 1]
+        scratch.clear()
+        xml.decode_into(span, mut scratch)
+        if scratch.len() >= span.len() { return false }
         i = end + 1
     }
     true
 }
 
-priv fn decode_scalar_text(raw: [u8]) -> str fails { ListXmlError } {
-    if !validate_entities(raw) { fail .Invalid }
-    let text = xml.decode(raw)
+// XML 1.0 §2.11: normalize literal CRLF and standalone CR to LF before entity
+// decoding so numeric character references such as &#13; stay intact.
+priv fn normalize_line_endings(raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    let first = std.bytes.find_byte(raw, 0, raw.len(), '\r')
+    if first == raw.len() { return false }
+    out.clear()
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw[i] == '\r' {
+            out.push_byte('\n')
+            if i + 1 < n && raw[i + 1] == '\n' { i += 2 } else { i += 1 }
+        } else {
+            out.push_byte(raw[i])
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn decode_scalar_text(raw: [u8], mut scratch: std.bytes.Bytes) -> str fails { ListXmlError } {
+    let normalized = normalize_line_endings(raw, mut scratch)
+    let src = if normalized { scratch.view_of() } else { raw }
+    if !validate_entities(src) { fail .Invalid }
+    let text = xml.decode(src)
     if text.is_empty() { fail .Invalid }
     text
 }
 
-priv fn compare_str_bytes(a: str, b: str) -> i64 {
-    let ab = std.bytes.of_str(a)
-    let bb = std.bytes.of_str(b)
-    let limit = if ab.len() < bb.len() { ab.len() } else { bb.len() }
-    for i in 0..limit {
-        if ab[i] != bb[i] {
-            return if ab[i] < bb[i] { -1 } else { 1 }
+priv fn contains_prefix(list: [str], prefix: [u8]) -> bool {
+    for bound in list {
+        if std.bytes.eq(std.bytes.of_str(bound), prefix) { return true }
+    }
+    false
+}
+
+priv fn has_prefix(scopes: [Vec<str>], prefix: [u8]) -> bool {
+    if prefix.is_empty() || std.bytes.eq(prefix, "xml") { return true }
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        if contains_prefix(scopes[i].view_of(), prefix) { return true }
+    }
+    false
+}
+
+// Validate attribute entities and XML Namespaces 1.0 prefix bindings for one
+// StartTag or EmptyTag, returning prefixes newly bound by xmlns:* attributes.
+priv fn check_tag_namespaces(tok: xml.Token, buf: [u8], scopes: [Vec<str>])
+    -> Vec<str> fails { ListXmlError } {
+    let bound: Vec<str> = []
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(attr) {
+        let raw = attr.raw_value(buf)
+        if std.bytes.find_byte(raw, 0, raw.len(), '<') < raw.len() { fail .Invalid }
+        if !validate_entities(raw) { fail .Invalid }
+        let aprefix = attr.prefix(buf)
+        if std.bytes.eq(aprefix, "xmlns") {
+            let local = attr.local(buf)
+            if local.is_empty() || std.bytes.eq(local, "xmlns") { fail .Invalid }
+            let uri = attr.value(buf)
+            if uri.is_empty() { fail .Invalid }
+            if std.bytes.eq(local, "xml") && uri != "http://www.w3.org/XML/1998/namespace" {
+                fail .Invalid
+            }
+            let name = std.text.from_utf8_slice(local) ?? fail .Invalid
+            bound.push(name)
         }
     }
-    if ab.len() < bb.len() { -1 } else if ab.len() > bb.len() { 1 } else { 0 }
+    let tag_prefix = tok.prefix(buf)
+    if !tag_prefix.is_empty() {
+        if std.bytes.eq(tag_prefix, "xmlns") { fail .Invalid }
+        if !has_prefix(scopes, tag_prefix) && !contains_prefix(bound.view_of(), tag_prefix) {
+            fail .Invalid
+        }
+    }
+    let check = tok.attrs(buf)
+    while check.next(buf) is .Some(attr) {
+        let aprefix = attr.prefix(buf)
+        if !aprefix.is_empty() && !std.bytes.eq(aprefix, "xmlns") {
+            if !has_prefix(scopes, aprefix) && !contains_prefix(bound.view_of(), aprefix) {
+                fail .Invalid
+            }
+        }
+    }
+    bound
 }
 
 priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_keys: u64)
     -> (Vec<str>, str) fails { ListXmlError } {
     if max_keys == 0 || max_keys > 64 || body.len() > LIST_BODY_LIMIT { fail .Invalid }
+    // Strip a single optional UTF-8 BOM before feeding XML 1.0 markup.
+    let input = if body.len() >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF {
+        body[3..body.len()]
+    } else {
+        body
+    }
     let scanner = xml.Scanner.with_options(.{
         max_token_bytes: LIST_BODY_LIMIT,
         max_attributes: 64,
         max_buffer_bytes: LIST_BODY_LIMIT,
         reject_duplicate_attrs: true,
     })
-    scanner.try_push(body) ?? fail .Invalid
+    scanner.try_push(input) ?? fail .Invalid
     scanner.finish()
 
     let stack: Vec<str> = []
+    let scopes: Vec<Vec<str>> = []
+    let eol_scratch = std.bytes.Bytes.new()
     let saw_root = false
     let finished_root = false
     let in_contents = false
@@ -128,7 +167,6 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
     let next: Option<str> = .None
     let echo: Option<str> = .None
     let current_key: Option<str> = .None
-    let last_key: Option<str> = .None
     let keys: Vec<str> = []
 
     loop {
@@ -152,34 +190,35 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
                         let content = tok.content(buf)
                         if active_field.is_some() {
                             if pending_text.is_some() { fail .Invalid }
-                            pending_text = .Some(decode_scalar_text(content)?)
-                        } else if !saw_root || finished_root {
-                            if !is_all_xml_space(content) { fail .Invalid }
-                        } else if !(in_contents && stack.len() >= 3) {
-                            if !is_all_xml_space(content) { fail .Invalid }
+                            pending_text = .Some(decode_scalar_text(content, mut eol_scratch)?)
+                        } else if in_contents && stack.len() >= 3 {
+                            if !validate_entities(content) { fail .Invalid }
+                        } else if !std.bytes.trim_ascii(content).is_empty() {
+                            fail .Invalid
                         }
                     },
                     .EmptyTag => {
                         if finished_root || active_field.is_some() { fail .Invalid }
+                        let _ = check_tag_namespaces(tok, buf, scopes.view_of())?
                         if !saw_root {
                             if !tok.named(buf, "ListBucketResult") { fail .Invalid }
                             saw_root = true
                             finished_root = true
                         } else if stack.len() == 1 {
-                            // Empty child elements at <ListBucketResult> level either lack
-                            // required scalar text or are unsupported elements.
                             fail .Invalid
                         } else if in_contents && stack.len() == 2 {
                             if tok.named(buf, "Key") { fail .Invalid }
                         }
                     },
                     .StartTag => {
-                        if finished_root || active_field.is_some() || stack.len() >= 64 { fail .Invalid }
+                        if finished_root || active_field.is_some() || stack.len() >= MAX_XML_DEPTH {
+                            fail .Invalid
+                        }
+                        let bound = check_tag_namespaces(tok, buf, scopes.view_of())?
                         let qname = std.text.from_utf8_slice(tok.qualified(buf)) ?? fail .Invalid
                         if !saw_root {
                             if !tok.named(buf, "ListBucketResult") { fail .Invalid }
                             saw_root = true
-                            stack.push(qname)
                         } else if stack.len() == 1 {
                             if tok.named(buf, "Contents") {
                                 in_contents = true
@@ -209,21 +248,17 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
                                 // No delimiter, common prefixes or encoded names requested.
                                 fail .Invalid
                             }
-                            stack.push(qname)
-                        } else if in_contents && stack.len() == 2 {
-                            if tok.named(buf, "Key") {
-                                if current_key.is_some() { fail .Invalid }
-                                active_field = .Some(.Key)
-                            }
-                            stack.push(qname)
-                        } else {
-                            stack.push(qname)
+                        } else if in_contents && stack.len() == 2 && tok.named(buf, "Key") {
+                            if current_key.is_some() { fail .Invalid }
+                            active_field = .Some(.Key)
                         }
+                        stack.push(qname)
+                        scopes.push(bound)
                     },
                     .EndTag => {
-                        let qname = std.text.from_utf8_slice(tok.qualified(buf)) ?? fail .Invalid
                         let expected = stack.pop() ?? fail .Invalid
-                        if expected != qname { fail .Invalid }
+                        let _ = scopes.pop() ?? fail .Invalid
+                        if !std.bytes.eq(std.bytes.of_str(expected), tok.qualified(buf)) { fail .Invalid }
                         if active_field is .Some(kind) {
                             let .Some(value) = std.mem.replace(mut pending_text, .None) else { fail .Invalid }
                             active_field = .None
@@ -243,10 +278,9 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
                             if keys.len() >= max_keys || key.len() > 1024 || !key.starts_with(prefix) {
                                 fail .Invalid
                             }
-                            if last_key is .Some(prev) && compare_str_bytes(key, prev) <= 0 {
+                            if !keys.is_empty() && keys[keys.len() - 1].cmp(key) != .Less {
                                 fail .Invalid
                             }
-                            last_key = .Some(key.clone())
                             keys.push(key)
                         } else if stack.is_empty() {
                             finished_root = true

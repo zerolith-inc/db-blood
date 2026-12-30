@@ -134,9 +134,25 @@
             '';
             dontInstall = true;
           };
-          bloodPkgShare = pkgs.runCommand "zerolith-blood-pkg-share" { } ''
-            mkdir -p "$out/share"
-            ln -s "${bloodPkgCache}" "$out/share/blood-pkgs"
+          bloodPkgShellHook = ''
+            if [ -z "''${BLOOD_PKG_CACHE:-}" ]; then
+              _zdb_cache_root="''${XDG_CACHE_HOME:-$HOME/.cache}/zerolith-db/blood-pkgs"
+              _zdb_cache="$_zdb_cache_root/$(basename "${bloodPkgCache}")"
+              if [ ! -f "$_zdb_cache/.ready" ]; then
+                mkdir -p "$_zdb_cache_root"
+                _zdb_stage="$(mktemp -d "$_zdb_cache_root/.stage.XXXXXX")"
+                cp -r "${bloodPkgCache}/." "$_zdb_stage/"
+                chmod -R u+w "$_zdb_stage"
+                : > "$_zdb_stage/.ready"
+                if [ ! -e "$_zdb_cache" ] && mv "$_zdb_stage" "$_zdb_cache" 2>/dev/null; then
+                  rm -rf "$_zdb_cache"/.stage.* 2>/dev/null || true
+                else
+                  rm -rf "$_zdb_stage"
+                fi
+              fi
+              export BLOOD_PKG_CACHE="$_zdb_cache"
+              unset _zdb_cache_root _zdb_cache _zdb_stage
+            fi
           '';
           zerolith = pkgs.stdenv.mkDerivation {
             pname = "zerolith";
@@ -173,11 +189,15 @@
           # libcurl and OpenSSL.
           releaseDeps = pkgs.symlinkJoin {
             name = "zerolith-release-deps";
-            paths = [ blood bloodPkgShare pgQuery pgPglz llhttpStatic ];
+            paths = [ blood pgQuery pgPglz llhttpStatic ];
+            postBuild = ''
+              mkdir -p "$out/share"
+              ln -s "${bloodPkgCache}" "$out/share/blood-pkgs"
+            '';
           };
         in
         {
-          inherit ael blood bloodDev bloodPkgCache harness pgQuery pgPglz bloodCC zerolith releaseDeps;
+          inherit ael blood bloodDev bloodPkgCache bloodPkgShellHook harness pgQuery pgPglz bloodCC zerolith releaseDeps;
         };
 
       mkContainer = pkgs: zerolith:
@@ -272,13 +292,7 @@
                   git curl openssl rclone cacert patchelf shellcheck actionlint
                 ];
                 BLOOD_CC = "${common.bloodCC}/bin/clang";
-                shellHook = ''
-                  _zdb_blood_cache="''${BLOOD_PKG_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}"
-                  mkdir -p "$_zdb_blood_cache"
-                  cp -rn "${common.bloodPkgCache}/." "$_zdb_blood_cache/" 2>/dev/null || true
-                  chmod -R u+w "$_zdb_blood_cache" 2>/dev/null || true
-                  unset _zdb_blood_cache
-                '';
+                shellHook = common.bloodPkgShellHook;
                 ZDB_DJANGO_TESTS = "${pkgs.python3Packages.django.src}/tests";
                 ZDB_PSYCOPG_TESTS = "${pkgs.python3Packages.psycopg.src}";
                 ZDB_PG_TEST_BIN = "${pkgs.postgresql_18.dev}/lib/pgxs/src/test";
@@ -303,11 +317,7 @@
                 ];
                 BLOOD_CC = "${common.bloodCC}/bin/clang";
                 shellHook = ''
-                  _zdb_blood_cache="''${BLOOD_PKG_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}"
-                  mkdir -p "$_zdb_blood_cache"
-                  cp -rn "${common.bloodPkgCache}/." "$_zdb_blood_cache/" 2>/dev/null || true
-                  chmod -R u+w "$_zdb_blood_cache" 2>/dev/null || true
-                  unset _zdb_blood_cache
+                  ${common.bloodPkgShellHook}
                   export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
                 '';
               };
@@ -320,13 +330,7 @@
                 (python3.withPackages (p: [ common.harness p.psycopg ]))
               ];
               BLOOD_CC = "${common.bloodCC}/bin/clang";
-              shellHook = ''
-                _zdb_blood_cache="''${BLOOD_PKG_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}"
-                mkdir -p "$_zdb_blood_cache"
-                cp -rn "${common.bloodPkgCache}/." "$_zdb_blood_cache/" 2>/dev/null || true
-                chmod -R u+w "$_zdb_blood_cache" 2>/dev/null || true
-                unset _zdb_blood_cache
-              '';
+              shellHook = common.bloodPkgShellHook;
               AEL_NO_DAEMON = "1";
             };
             review = reviewShell pkgs;
