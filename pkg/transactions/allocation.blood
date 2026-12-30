@@ -107,7 +107,8 @@ priv enum Cleanup { None, End, Reject, Abort }
 priv struct PendingCounters {
     owner: u64 = 0, now: u64 = 0,
     ends: Map<Vec<u8>, u64> = Map.new(),
-    cost: LogicalCost = .{}, exempt: bool = true,
+    charges: Map<Vec<u8>, u64> = Map.new(),
+    exempt_keys: Set<Vec<u8>> = Set.new(),
     cleanup: Cleanup = .None,
 }
 
@@ -129,21 +130,39 @@ priv fn flush_counters(mut e: Engine) needs { std.sys.Fs, commit.Events }
     let batch = std.mem.replace(mut e.pending, .{})
     let id = batch.owner
     let i = index(e, id)?
-    let changes: Vec<types.Change> = Vec.with_capacity(batch.ends.len())
+    let exempt_changes: Vec<types.Change> = []
+    let shared_changes: Vec<types.Change> = []
+    let exempt_bytes = 0u64
+    let shared_bytes = 0u64
     for key in batch.ends.keys_view() {
         let value = Vec.with_capacity_u8(8)
         value.push_u64_be(batch.ends.lookup(key) ?? fail Error.Invalid)
-        changes.push(.{ key: key.clone(), value: .Some(move value) })
+        let bytes = batch.charges.lookup(key) ?? 0u64
+        let change = types.Change { key: key.clone(), value: .Some(move value) }
+        if batch.exempt_keys.contains(key) {
+            exempt_changes.push(move change)
+            exempt_bytes += bytes
+        } else {
+            shared_changes.push(move change)
+            shared_bytes += bytes
+        }
     }
     let account = e.active[i].account
     let branch = e.active[i].branch
-    let version = try { publish_charged(mut e, account, batch.cost, branch, move changes, batch.now)? } catch {
+    try {
+        if !exempt_changes.is_empty() {
+            let version = publish_charged(mut e, account, .{ write_bytes: exempt_bytes }, branch, move exempt_changes, batch.now)?
+            let _ = e.active[i].own_allocations.insert(version)
+        }
+        if !shared_changes.is_empty() {
+            let _ = publish_charged(mut e, account, .{ write_bytes: shared_bytes }, branch, move shared_changes, batch.now)?
+        }
+    } catch {
         err => {
             if batch.cleanup is .Abort { e.abort(id)? } else { e.reject(id)? }
             fail err
         },
     }
-    if batch.exempt { let _ = e.active[i].own_allocations.insert(version) }
     match batch.cleanup {
         .End => finish_statement(mut e, i)?,
         .Abort => e.abort(id)?,
@@ -178,21 +197,22 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
     // publish it again, even if another owner has advanced the sequence.
     if e.active[i].ranges.len() == before { return .Some(start) }
     let end = start + count
-    let exempt = e.pending.exempt
-    if !e.pending.ends.contains(key) {
+    let new_key = !e.pending.ends.contains(key)
+    let key_exempt = if new_key {
         // A version can be masked from SSI only when it covers no foreign
         // change since this transaction's fixed snapshot.
-        exempt = exempt && e.active[i].level is .Serializable &&
+        e.active[i].level is .Serializable &&
             !e.db.changed_admitted(e.active[i].access, e.active[i].reader, key, successor(key), e.active[i].own_allocations)?
-    }
+    } else { e.pending.exempt_keys.contains(key) }
     if e.active[i].account is .Some(account) {
         let bytes = sequence_record(branch, key, end)?.len()
         try { reserve_cost(mut e.accounts[account].usage, .{ write_bytes: bytes })? } catch {
             err => { e.reject(id)?; fail err },
         }
-        e.pending.cost.write_bytes += bytes
+        let prior = e.pending.charges.lookup(key) ?? 0u64
+        e.pending.charges.insert(key.clone(), prior + bytes)
     }
-    e.pending.exempt = exempt
+    if new_key && key_exempt { let _ = e.pending.exempt_keys.insert(key.clone()) }
     e.pending.owner = id
     e.pending.now = now
     e.pending.ends.insert(key.clone(), end)
