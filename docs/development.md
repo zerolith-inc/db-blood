@@ -62,7 +62,7 @@ creates a private directory and refuses to reuse an existing one. The client
 password stays in `pgpass`. The server reads only `operator`.
 
 ```sh
-nix develop -c python3 -I - <<'PYTHON'
+nix develop -c python3 -I -B - <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, "formal/postgres")

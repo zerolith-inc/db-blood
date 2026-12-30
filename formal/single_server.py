@@ -23,6 +23,7 @@ if str(HERE) not in sys.path:
 from client_history import History
 from harness.local import free_port
 from harness.process import compare
+from harness.sql import local_dsn
 
 workspace = runpy.run_path(str(HERE / "local_workspace.py"))
 local = workspace["local"]
@@ -85,7 +86,7 @@ def command(data, port, remote):
 @contextmanager
 def running(data, remote, *, stderr=None, **extra_env):
     port = free_port()
-    dsn = local["client"]["local_dsn"](local["HOST"], port)
+    dsn = local_dsn(local["HOST"], port)
     with subprocess.Popen(command(data, port, remote), env=local["server_env"]() | extra_env, stderr=stderr) as proc:
         watchdog = Timer(25, proc.kill)
         watchdog.start()

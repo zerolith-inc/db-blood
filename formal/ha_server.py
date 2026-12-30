@@ -19,12 +19,15 @@ import time
 
 import psycopg
 
+from harness.process import compare
+from harness.sql import local_dsn
+
 HERE = Path(__file__).resolve().parent
 tcp = runpy.run_path(str(HERE / "quorum_tcp.py"))
 if __name__ == "__main__":
     binary, probe = sys.argv[1:]
 single = runpy.run_path(str(HERE / "single_server.py"), init_globals=dict(binary=binary))
-local, s3, compare, api, cli = (single[k] for k in ("local", "s3", "compare", "api", "cli"))
+local, s3, api, cli = (single[k] for k in ("local", "s3", "api", "cli"))
 database, stop, voter = (tcp[k] for k in ("DATABASE", "stop", "voter"))
 voter = partial(voter, executable=binary)
 HISTORY = single["HISTORY"]
@@ -94,7 +97,7 @@ def run(root, port, stack, *, slow=False):
             for unavailable in ([*command[:-1], "missing"], [*command[:-4], *single["endpoint"](local["free_port"]())]):
                 with untouched(directory):
                     single["reject"](unavailable)
-        dsn = local["client"]["local_dsn"](local["HOST"], sql_port)
+        dsn = local_dsn(local["HOST"], sql_port)
         if recovered is not None:
             # Freeze election with the candidate waiting on the real voter.
             witness.send_signal(signal.SIGSTOP)
@@ -392,7 +395,7 @@ def start_leader(stack, root, member, epoch, address, remote, create, bucket, pr
     with errors.open("wb") as out:
         proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"](), stderr=out, **popen))
     stack.callback(stop, proc)
-    dsn = local["client"]["local_dsn"](local["HOST"], sql_port)
+    dsn = local_dsn(local["HOST"], sql_port)
     deadline = time.monotonic() + 15
     while proc.poll() is None and time.monotonic() < deadline:
         try:

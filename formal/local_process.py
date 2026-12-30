@@ -17,7 +17,7 @@ import psycopg
 
 from harness.local import HOST, command, configure, free_port, reference_wait, running, server_env, stop
 from harness.reference import clear_pg_env, endpoint
-from harness.sql import completion, next_result, query, response
+from harness.sql import completion, local_dsn, next_result, query, response
 
 client = runpy.run_path(str(Path(__file__).with_name("postgres") / "local_server.py"))
 startup = runpy.run_path(str(Path(__file__).with_name("postgres") / "startup.py"))
@@ -127,7 +127,7 @@ def reserve_for_commit(proc, conn, port):
             query(conn, "COMMIT", [{"tag": "COMMIT"}])
         with socket.create_connection((HOST, port), timeout=5) as peer:
             reject_startup(peer)
-    dsn = client["local_dsn"](HOST, port)
+    dsn = local_dsn(HOST, port)
     with closing(psycopg.connect(dsn, autocommit=True)) as observer:
         committed_under_pressure(observer)
         restored_logins(proc, port, dsn)
@@ -423,7 +423,7 @@ def commit_clock(executable, root, resumed):
         holder = None
         tags = [{"tag": f"INSERT 0 {BATCH}"}]
         if resumed:
-            holder = stack.enter_context(closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)))
+            holder = stack.enter_context(closing(psycopg.connect(local_dsn(HOST, port), autocommit=True)))
             tags = [{"tag": "INSERT 0 1"}, *tags, {"tag": "COMMIT"}]
         offset = wal.stat().st_size
         synchronous_insert(proc, conn, holder=holder)
@@ -564,7 +564,7 @@ def cancel_before_next(proc, holder, waiter, observer, dsn):
 
 def cancel_at_release(executable, root, case, waiter_first):
     port = free_port()
-    dsn = client["local_dsn"](HOST, port)
+    dsn = local_dsn(HOST, port)
     with running(executable, root / f"{case}-{waiter_first}", port) as (proc, observer), ExitStack() as stack:
         query(observer, client["SEED"], [{"tag": "CREATE TABLE"}, {"tag": "CREATE INDEX"}, {"tag": "INSERT 0 2"}])
         if case == "ordinary":
@@ -842,10 +842,10 @@ def cancel_under_pressure(proc, port, holder, waiter):
 
 def sessions(proc, port):
     frames["check_negotiation"](HOST, port, "3.0")
-    dsn = client["local_dsn"](HOST, port)
+    dsn = local_dsn(HOST, port)
     # Validate admission with the same authenticated role and another database.
     for name in ("missing", "trial"):
-        other = psycopg.pq.PGconn.connect(client["local_dsn"](HOST, port, dbname=name).encode())
+        other = psycopg.pq.PGconn.connect(local_dsn(HOST, port, dbname=name).encode())
         try:
             if other.status != psycopg.pq.ConnStatus.BAD or name.encode() not in other.error_message:
                 raise AssertionError("unresolved database must be refused explicitly")
@@ -893,10 +893,10 @@ def lifecycle(executable, root):
         if other == port:
             raise AssertionError("writer lost its listening port")
         refused(executable, data, other, "second writer")
-        with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as live:
+        with closing(psycopg.connect(local_dsn(HOST, port), autocommit=True)) as live:
             readback(live, ITEMS)
             limited_descriptors(proc, live, port)
-            disconnect_cases(client["local_dsn"](HOST, port), live, proc, port)
+            disconnect_cases(local_dsn(HOST, port), live, proc, port)
             pending(live, client["PRIVATE"])
             stop(proc, live, signal.SIGTERM)
 

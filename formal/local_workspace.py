@@ -17,6 +17,8 @@ from urllib.parse import quote
 
 import psycopg
 
+from harness.sql import local_dsn, psql
+
 HERE = Path(__file__).resolve().parent
 local = runpy.run_path(str(HERE / "local_process.py"))
 client = local["client"]
@@ -147,11 +149,11 @@ def early_errors(executable, root):
 
 
 def dsn(port, name):
-    return client["local_dsn"](local["HOST"], port, dbname=name)
+    return local_dsn(local["HOST"], port, dbname=name)
 
 
 def sql(port, name, statement, expected):
-    check(client["psql"](dsn(port, name), statement), (0, expected.encode(), b""))
+    check(psql(dsn(port, name), statement), (0, expected.encode(), b""))
 
 
 def missing(port, name):

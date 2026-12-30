@@ -37,6 +37,8 @@ sys.path.insert(0, str(HERE))
 from client_history import History, brief, incomplete
 from harness.checksum import crc32c
 from harness.local import postgres_reference
+from harness.process import compare
+from harness.sql import local_dsn, psql
 
 EVIDENCE = Path("target/evidence")
 REPORT = EVIDENCE / "phase1-acceptance.json"
@@ -232,7 +234,7 @@ def isolate():
 
 def load(name, binary, probe):
     """Each job has a dedicated process. Only load the fixtures it uses."""
-    global BINARY, PROBE, HISTORY, HOST, ha, single, local, s3, compare
+    global BINARY, PROBE, HISTORY, HOST, ha, single, local, s3
     BINARY, PROBE = binary, probe
     # Both branch scenarios use the HA harness's operator for offline edits.
     if name.startswith("ha_s3/") or name in ("local/branches", "single_s3/recovery"):
@@ -241,11 +243,10 @@ def load(name, binary, probe):
     elif name.startswith("single_s3/"):
         single = runpy.run_path(str(HERE / "single_server.py"), init_globals=dict(binary=binary))
     else:
-        from harness.process import compare
         local = runpy.run_path(str(HERE / "local_process.py"))
         HOST, HISTORY = local["HOST"], History()
         return
-    local, s3, compare, HISTORY = (single[k] for k in ("local", "s3", "compare", "HISTORY"))
+    local, s3, HISTORY = (single[k] for k in ("local", "s3", "HISTORY"))
     HOST = local["HOST"]
 
 
@@ -544,7 +545,7 @@ def lead(stack, root, member, epoch, peer, address, remote):
     with HISTORY.call("leader", member=member, epoch=epoch, peer=peer):
         proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"]()))
         stack.callback(ha["stop"], proc)
-        dsn = local["client"]["local_dsn"](HOST, port)
+        dsn = local_dsn(HOST, port)
         deadline = time.monotonic() + 20
         while proc.poll() is None and time.monotonic() < deadline:
             try:
@@ -719,7 +720,7 @@ def operator_socket(root):
 
 @contextmanager
 def on(conn, name):
-    dsn = local["client"]["local_dsn"](HOST, conn.info.port, dbname=name)
+    dsn = local_dsn(HOST, conn.info.port, dbname=name)
     with HISTORY.connect(dsn, autocommit=True) as other:
         yield other
 
@@ -821,7 +822,6 @@ def client_workflow(name, branch, root, stack, port):
     if name == "sqlx" and not (driver := ROOT / "verification/rust/target/debug/sqlx-pool").is_file():
         raise Gap("build the SQLx client first: nix develop .#rust-reference -c verification/rust/tools/verify sqlx")
     module = runpy.run_path(str(verifier)) if name != "psql" else {}
-    dsn = local["client"]["local_dsn"]
     if name != "psql":
         reference = local["free_port"]()
         (root / "reference").mkdir()
@@ -832,11 +832,11 @@ def client_workflow(name, branch, root, stack, port):
         if branch:
             database = cli("branch", "create", "trial", "--from", "main")["name"]
         if name == "psql":
-            local["client"]["check_client"](dsn(HOST, target, dbname=database))
+            local["client"]["check_client"](local_dsn(HOST, target, dbname=database))
             if branch:
-                compare("parent", local["client"]["psql"](conn.info.dsn, "SELECT * FROM notes"), (1, b"", b"ERROR:  42P01\n"))
+                compare("parent", psql(conn.info.dsn, "SELECT * FROM notes"), (1, b"", b"ERROR:  42P01\n"))
         elif name == "pgjdbc":
-            module["compare"](dsn(HOST, reference), dsn(HOST, target, dbname=database))
+            module["compare"](local_dsn(HOST, reference), local_dsn(HOST, target, dbname=database))
         elif name == "sqlx":
             module["compare"](driver, reference, target, database)
         else:

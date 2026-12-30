@@ -12,9 +12,11 @@ import tempfile
 import time
 from threading import Event
 
+from harness.local import free_port
+from harness.process import compare
+
 server = runpy.run_path(str(Path(__file__).with_name("single_server.py")))
-local, s3, compare = (server[k] for k in ("local", "s3", "compare"))
-endpoint, free_port = server["endpoint"], server["free_port"]
+local, s3, endpoint = server["local"], server["s3"], server["endpoint"]
 
 
 def snapshot(root):
