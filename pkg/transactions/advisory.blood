@@ -8,6 +8,12 @@ priv struct Advisory {
     sessions: u64 = 0, tx: u64 = 0, depth: u64 = 0,
 }
 
+priv struct AdvisoryState {
+    locks: Map<(u64, bool, i64), Vec<Advisory>> = Map.new(),
+    session_keys: Map<u64, Set<(bool, i64, bool)>> = Map.new(),
+    session_branches: Map<(u64, bool, i64, bool), Set<u64>> = Map.new(),
+}
+
 @derive(Copy, Eq)
 pub struct AdvisoryTag { key: i64, shared: bool, two_keys: bool }
 
@@ -30,7 +36,7 @@ pub fn Engine.advisory_lock(mut e: Engine, id: u64, owner: u64, request: Advisor
     let tag = AdvisoryTag { key, shared, two_keys }
     e.active[i].advisory_wait = .None
     let resource = (branch, two_keys, key)
-    if e.advisory.get_view(resource) is .Some(held) {
+    if e.advisory[0].locks.get_view(resource) is .Some(held) {
         for lock in held {
             if !advisory_conflict(lock, branch, owner, tag) { continue }
             if !wait { return false }
@@ -47,20 +53,20 @@ pub fn Engine.advisory_lock(mut e: Engine, id: u64, owner: u64, request: Advisor
         if e.active[i].executing { e.db.suspend(mut e.active[i].access) }
         fail .Waiting
     }
-    let held = e.advisory.remove(resource) ?? []
+    let held = e.advisory[0].locks.remove(resource) ?? []
     let pos = for j in 0..held.len() {
         if held[j].owner == owner && held[j].tag == tag { break j }
     } else { held.len() }
     if pos == held.len() { held.push(.{ branch, owner, tag }) }
     if session {
         if held[pos].sessions == 0 {
-            let tags = e.session_keys.remove(owner) ?? Set.new()
+            let tags = e.advisory[0].session_keys.remove(owner) ?? Set.new()
             let _ = tags.insert((two_keys, key, shared))
-            e.session_keys.insert(owner, move tags)
+            e.advisory[0].session_keys.insert(owner, move tags)
             let by_owner = (owner, two_keys, key, shared)
-            let roots = e.session_branches.remove(by_owner) ?? Set.new()
+            let roots = e.advisory[0].session_branches.remove(by_owner) ?? Set.new()
             let _ = roots.insert(branch)
-            e.session_branches.insert(by_owner, move roots)
+            e.advisory[0].session_branches.insert(by_owner, move roots)
         }
         held[pos].sessions += 1
     } else if held[pos].tx == 0 {
@@ -68,7 +74,7 @@ pub fn Engine.advisory_lock(mut e: Engine, id: u64, owner: u64, request: Advisor
         held[pos].depth = depth
         let _ = e.active[i].advisory_keys.insert((two_keys, key))
     }
-    e.advisory.insert(resource, move held)
+    e.advisory[0].locks.insert(resource, move held)
     true
 }
 
@@ -138,7 +144,7 @@ priv fn mixed_deadlock(mut e: Engine, start_tx: u64) -> bool {
 priv fn advisory_blockers(e: Engine, tx: Transaction) -> Vec<u64> {
     let owners: Vec<u64> = []
     let .Some(tag) = tx.advisory_wait else { return owners }
-    let .Some(held) = e.advisory.get_view((tx.branch, tag.two_keys, tag.key)) else { return owners }
+    let .Some(held) = e.advisory[0].locks.get_view((tx.branch, tag.two_keys, tag.key)) else { return owners }
     let seen: Set<u64> = Set.new()
     for lock in held {
         if advisory_conflict(lock, tx.branch, tx.connection, tag) && seen.insert(lock.owner) {
@@ -150,21 +156,21 @@ priv fn advisory_blockers(e: Engine, tx: Transaction) -> Vec<u64> {
 
 priv fn advisory_blocked(e: Engine, tx: Transaction) -> bool {
     let .Some(tag) = tx.advisory_wait else { return false }
-    let .Some(held) = e.advisory.get_view((tx.branch, tag.two_keys, tag.key)) else { return false }
+    let .Some(held) = e.advisory[0].locks.get_view((tx.branch, tag.two_keys, tag.key)) else { return false }
     for lock in held { if advisory_conflict(lock, tx.branch, tx.connection, tag) { return true } }
     false
 }
 
 pub fn Engine.advisory_unlock(mut e: Engine, owner: u64, target: Option<AdvisoryTag>) -> bool {
-    let .Some(tags) = e.session_keys.remove(owner) else { return false }
+    let .Some(tags) = e.advisory[0].session_keys.remove(owner) else { return false }
     let selected: Vec<(bool, i64, bool)> = if target is .Some(tag) { [(tag.two_keys, tag.key, tag.shared)] } else { tags.items() }
     let released = false
     for (two_keys, key, shared) in selected {
         let by_owner = (owner, two_keys, key, shared)
-        let .Some(roots) = e.session_branches.remove(by_owner) else { continue }
+        let .Some(roots) = e.advisory[0].session_branches.remove(by_owner) else { continue }
         for branch in roots.items() {
             let resource = (branch, two_keys, key)
-            let held = e.advisory.remove(resource) ?? []
+            let held = e.advisory[0].locks.remove(resource) ?? []
             for lock in mut held {
                 if lock.owner != owner || lock.tag.shared != shared || lock.sessions == 0 { continue }
                 released = true
@@ -172,12 +178,12 @@ pub fn Engine.advisory_unlock(mut e: Engine, owner: u64, target: Option<Advisory
                 if lock.sessions == 0 { let _ = roots.remove(branch) }
             }
             held.retain { lock => lock.tx != 0 || lock.sessions != 0 }
-            if !held.is_empty() { e.advisory.insert(resource, move held) }
+            if !held.is_empty() { e.advisory[0].locks.insert(resource, move held) }
         }
         if roots.is_empty() { let _ = tags.remove((two_keys, key, shared)) }
-        else { e.session_branches.insert(by_owner, move roots) }
+        else { e.advisory[0].session_branches.insert(by_owner, move roots) }
     }
-    if !tags.is_empty() { e.session_keys.insert(owner, move tags) }
+    if !tags.is_empty() { e.advisory[0].session_keys.insert(owner, move tags) }
     released
 }
 
@@ -186,7 +192,7 @@ priv fn rollback_advisory(mut e: Engine, i: u64, depth: u64, release: bool = fal
     let id = e.active[i].id
     for (two_keys, key) in e.active[i].advisory_keys.items() {
         let resource = (e.active[i].branch, two_keys, key)
-        let held = e.advisory.remove(resource) ?? []
+        let held = e.advisory[0].locks.remove(resource) ?? []
         let keep = false
         for lock in mut held {
             if lock.tx != id { continue }
@@ -196,7 +202,7 @@ priv fn rollback_advisory(mut e: Engine, i: u64, depth: u64, release: bool = fal
         }
         if !keep { let _ = e.active[i].advisory_keys.remove((two_keys, key)) }
         held.retain { lock => lock.tx != 0 || lock.sessions != 0 }
-        if !held.is_empty() { e.advisory.insert(resource, move held) }
+        if !held.is_empty() { e.advisory[0].locks.insert(resource, move held) }
     }
 }
 

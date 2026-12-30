@@ -127,15 +127,34 @@ static bool predicate(Tape *t, Node *n, bool allow_range) {
     A_Expr *e = (A_Expr *)n;
     bool in = e->kind == 6; // AEXPR_IN
     if (!in && e->kind != 0) return false; // AEXPR_OP
-    bool range = allow_range && !in && named(e->name, ">=");
-    if (!range && !named(e->name, "=")) return false;
-    if (!tag(t, range ? '>' : '=') || !column(t, e->lexpr, false) || !position(t, e->location)) return false;
+    uint8_t op = '=';
+    if (!named(e->name, "=")) {
+        if (in || !allow_range) return false; // NOT IN and non-equality writes
+        if (named(e->name, "<>")) op = '#';
+        else if (named(e->name, "<")) op = '<';
+        else if (named(e->name, "<=")) op = 'l';
+        else if (named(e->name, ">")) op = '>';
+        else if (named(e->name, ">=")) op = 'g';
+        else return false;
+    }
+    if (!tag(t, op) || !column(t, e->lexpr, false) || !position(t, e->location)) return false;
     if (!in) return word(t, 1) && operand(t, e->rexpr, false);
     if (!is(e->rexpr, T_List)) return false;
     List *list = (List *)e->rexpr;
     if (!count(list) || !word(t, count(list))) return false;
     for (int i = 0; i < count(list); i++)
         if (!operand(t, list->elements[i], false)) return false;
+    return true;
+}
+
+// PostgreSQL flattens left-associated chains, but a parenthesized RHS
+// can itself be an AND. Term tags are nonzero, so zero ends the filter.
+static bool select_terms(Tape *t, Node *n) {
+    if (!is(n, T_BoolExpr)) return n && predicate(t, n, true);
+    BoolExpr *expr = (BoolExpr *)n;
+    if (expr->boolop != AND_EXPR || count(expr->args) < 2) return false;
+    for (int i = 0; i < count(expr->args); i++)
+        if (!select_terms(t, expr->args->elements[i])) return false;
     return true;
 }
 
@@ -220,7 +239,8 @@ static bool select_rows(Tape *t, SelectStmt *s) {
     RangeVar *r = (RangeVar *)one(s->fromClause);
     if (!strncmp(r->relname, "pg_", 3) || (r->schemaname &&
         (!strcmp(r->schemaname, "pg_catalog") || !strcmp(r->schemaname, "information_schema")))) return false;
-    if (!relation(t, r) || !projection(t, s) || !predicate(t, s->whereClause, true)) return false;
+    if (!relation(t, r) || !projection(t, s) ||
+        (s->whereClause && !select_terms(t, s->whereClause)) || !tag(t, 0)) return false;
     if (s->sortClause) {
         SortBy *b = (SortBy *)one(s->sortClause);
         if (!b || b->type != T_SortBy || b->sortby_nulls || b->useOp || b->sortby_dir > 2 ||

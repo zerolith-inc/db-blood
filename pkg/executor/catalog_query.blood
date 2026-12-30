@@ -1083,6 +1083,9 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     let tx = s.tx
     let database = s.database
     params.runtime = s.runtime.clone()
+    if sources.is_empty() && params.types.is_empty() && (reusable_targets(query, false) ?? false) {
+        return .{ describing: describe }
+    }
     let need = CatalogNeeds {}
     if (try catalog_dependencies(query, mut need)) is .Err(_) { fail Diagnostic { code: "0A000" } }
     for oid in params.types {
@@ -1117,14 +1120,16 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     data.date_style = date_style(s)
     data.interval_style = s.interval_style()
     if s.peer is .Some(peer) { data.pid = peer.pid }
-    if !describe { data.blockers = e.blocking_pids(tx)? }
-    data.startup_settings = s.startup_settings.clone()
-    for key in ["application_name","datestyle","intervalstyle","timezone","search_path","client_min_messages",
-        "standard_conforming_strings","default_transaction_isolation","transaction_isolation","transaction_deferrable",
-        "transaction_read_only","default_transaction_read_only","server_version_num","server_version","client_encoding",
-        "server_encoding","integer_datetimes","max_identifier_length"] {
-        let (_, value) = show_setting(s,key)?
-        data.configuration.insert(key.clone(), value)
+    if need.activity && !describe { data.blockers = e.blocking_pids(tx)? }
+    if need.settings {
+        data.startup_settings = s.startup_settings.clone()
+        for key in ["application_name","datestyle","intervalstyle","timezone","search_path","client_min_messages",
+            "standard_conforming_strings","default_transaction_isolation","transaction_isolation","transaction_deferrable",
+            "transaction_read_only","default_transaction_read_only","server_version_num","server_version","client_encoding",
+            "server_encoding","integer_datetimes","max_identifier_length"] {
+            let (_, value) = show_setting(s,key)?
+            data.configuration.insert(key.clone(), value)
+        }
     }
     data.user_name = current_user(s)
     data.login = session_user(s)
@@ -1186,9 +1191,11 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             if source.temporary { continue }
             let descriptor = data.heaps.get_view(source.position) ?? fail catalog.Error.Corrupt
             let terms = query_terms(data, query, heaps[i].table, source.position, descriptor.columns) ?? []
-            if !terms.is_empty() && selected_index(mut e, tx, heaps[i].table, terms, mut params.decoded)? is .Some(idx) {
-                if !data.bound_indexes.contains(idx) { data.bound_indexes.push(move idx) }
-            }
+            let selected: Option<str> = if !terms.is_empty() { selected_index(mut e, tx, heaps[i].table, terms, mut params.decoded)? }
+                else if !heaps[i].access.enabled && ordered_probe(mut e, tx, query, heaps[i].table, terms, mut params.decoded)? is .Some(plan) {
+                    plan.index
+                } else { .None }
+            if selected is .Some(idx) && !data.bound_indexes.contains(idx) { data.bound_indexes.push(move idx) }
         }
     }
     let no_scan = (try query.get("havingClause")) is .Ok(_) && (try query.get("groupClause")) is .Err(_) &&
@@ -1244,21 +1251,128 @@ priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Va
     catalog_bound_query(mut e, s, query, sources, describe, mut params, mut fetch, changes, forced_heap, false)?.0
 }
 
-// Exclude casts, functions, parameters, CTEs and every clause that
-// could observe the current session or change the cardinality.
-priv fn literal_list(query: std.json.Value) -> bool {
-    if (try parser.value_fields(query, ["targetList", "op", "limitOption"])) is .Err(_) { return false }
-    let .Some(list) = query.get_view("targetList") else { return false }
+priv fn reusable_call_name(name: str) -> bool {
+    match name {
+        "char_length" | "character_length" | "length" | "octet_length" | "lower" | "upper" | "reverse" |
+        "btrim" | "ltrim" | "rtrim" | "replace" | "repeat" | "left" | "right" | "substr" | "substring" |
+        "position" | "strpos" | "starts_with" | "split_part" | "md5" | "abs" | "sign" | "mod" | "div" |
+        "gcd" | "lcm" | "floor" | "round" | "trunc" | "booleq" | "boolne" | "float4" | "float8" => true,
+        _ => false,
+    }
+}
+
+// Check syntax as well as the bound plan: some session functions and
+// temporal casts have already become literals by the end of analysis.
+priv fn reusable_expr(expr: std.json.Value, parameters: bool) -> bool fails { NotFound } {
+    if expr.get_view("A_Const").is_some() { return true }
+    if expr.get_view("ParamRef").is_some() { return parameters }
+    if expr.get_view("A_Expr") is .Some(op) {
+        let kind = attribute(op, "kind")?
+        if kind != "AEXPR_OP" && kind != "AEXPR_NULLIF" && kind != "AEXPR_DISTINCT" && kind != "AEXPR_NOT_DISTINCT" { return false }
+        if op.get_view("lexpr") is .Some(left) && !reusable_expr(left, parameters)? { return false }
+        return reusable_expr(op.get_view("rexpr") ?? fail NotFound {}, parameters)?
+    }
+    for key in ["CoalesceExpr", "MinMaxExpr", "BoolExpr"] {
+        if expr.get_view(key) is .Some(node) {
+            let args = node.get_view("args") ?? fail NotFound {}
+            for i in 0..args.len() {
+                if !reusable_expr(args.at_view(i) ?? fail NotFound {}, parameters)? { return false }
+            }
+            return true
+        }
+    }
+    for key in ["NullTest", "BooleanTest"] {
+        if expr.get_view(key) is .Some(node) {
+            return reusable_expr(node.get_view("arg") ?? fail NotFound {}, parameters)?
+        }
+    }
+    if expr.get_view("CaseExpr") is .Some(node) {
+        if node.get_view("arg") is .Some(arg) && !reusable_expr(arg, parameters)? { return false }
+        let choices = node.get_view("args") ?? fail NotFound {}
+        for i in 0..choices.len() {
+            let branch = (choices.at_view(i) ?? fail NotFound {}).get_view("CaseWhen") ?? fail NotFound {}
+            if !reusable_expr(branch.get_view("expr") ?? fail NotFound {}, parameters)? { return false }
+            if !reusable_expr(branch.get_view("result") ?? fail NotFound {}, parameters)? { return false }
+        }
+        if node.get_view("defresult") is .Some(def) && !reusable_expr(def, parameters)? { return false }
+        return true
+    }
+    if expr.get_view("FuncCall") is .Some(call) {
+        if (try parser.value_fields(call, ["funcname", "args", "funcformat", "location"])) is .Err(_) { return false }
+        let .Ok(name) = try catalog_name(call.get_view("funcname") ?? fail NotFound {}) else { return false }
+        if !reusable_call_name(name) { return false }
+        let .Some(args) = call.get_view("args") else { return false }
+        for i in 0..args.len() {
+            if !reusable_expr(args.at_view(i) ?? fail NotFound {}, parameters)? { return false }
+        }
+        return true
+    }
+    let .Some(cast) = expr.get_view("TypeCast") else { return false }
+    let ty = cast.get_view("typeName") ?? fail NotFound {}
+    let names = ty.get_view("names") ?? fail NotFound {}
+    // Unqualified type names can resolve to a domain after a path change.
+    if names.len() != 2 || ty.get_view("arrayBounds").is_some() || ty.get_view("typmods").is_some() { return false }
+    match catalog_name(names)? {
+        "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "text" | "varchar" | "bool" => {},
+        _ => return false,
+    }
+    reusable_expr(cast.get_view("arg") ?? fail NotFound {}, parameters)?
+}
+
+priv fn reusable_targets(query: std.json.Value, parameters: bool) -> bool fails { NotFound } {
+    parser.value_fields(query, ["targetList", "op", "limitOption"])?
+    if attribute(query, "op")? != "SETOP_NONE" { return false }
+    let list = query.get_view("targetList") ?? fail NotFound {}
     for i in 0..list.len() {
-        let .Some(item) = list.at_view(i) else { return false }
-        let .Some(target) = item.get_view("ResTarget") else { return false }
-        let .Some(expr) = target.get_view("val") else { return false }
-        if expr.get_view("A_Const").is_none() { return false }
+        let item = list.at_view(i) ?? fail NotFound {}
+        let target = item.get_view("ResTarget") ?? fail NotFound {}
+        if !reusable_expr(target.get_view("val") ?? fail NotFound {}, parameters)? { return false }
     }
     true
 }
 
-priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false, parsing: bool = false) -> (Output, Vec<str>)
+// Parameter slots become inputs to the evaluator. Each portal supplies
+// its own row, so rebinding cannot mutate another portal's expression.
+priv fn projection_inputs(mut expr: Scalar) -> bool {
+    if !expr.domain.is_empty() { return false }
+    match expr.field.oid {
+        16 | 20 | 21 | 23 | 25 | 700 | 701 | 705 | 1043 | 1700 => {},
+        _ => return false,
+    }
+    match expr.op {
+        .Parameter(n) => expr.op = .Input(n - 1),
+        .Literal | .Subject | .Math(_) | .Compare(_) | .Distinct(_) | .Convert | .Concat | .Bitwise(_) |
+        .Choose(_) | .NullIf | .IsNull(_) | .BooleanTest(_) | .Not | .And | .Or | .Case(_) => {},
+        .Call(name) if reusable_call_name(name) => {},
+        _ => return false,
+    }
+    for arg in mut expr.args { if !projection_inputs(mut arg) { return false } }
+    true
+}
+
+priv fn projection_cells(s: Session, expressions: [Scalar], values: [keys.Value]) -> Vec<keys.Value> fails { Diagnostic } {
+    let data = CatalogData { time_zone: session_zone(s), date_style: date_style(s), interval_style: s.interval_style() }
+    let inputs = scalar_row(values)
+    let cells: Vec<keys.Value> = Vec.with_capacity(expressions.len)
+    for expr in expressions {
+        let value = try { catalog_eval(data, [], inputs, expr)? } catch {
+            NotFound {} => fail Diagnostic { code: "0A000" },
+            _ => ?,
+        }
+        cells.push(match move value { .Some(text) => .Text(move text), .None => .Null })
+    }
+    cells
+}
+
+priv fn scalar_cells(move row: Vec<Option<str>>) -> Vec<keys.Value> {
+    let cells: Vec<keys.Value> = Vec.with_capacity(row.len())
+    for cell in move row {
+        cells.push(match move cell { .Some(text) => .Text(move text), .None => .Null })
+    }
+    cells
+}
+
+priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false, parsing: bool = false, simple: bool = false) -> (Output, Vec<str>)
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
     let (data, output) = query_result(mut e, s, query, sources, describe, mut params, fetch.defer_errors, changes, forced_heap, bind_indexes)?
     let bound_indexes = std.mem.replace(mut data.bound_indexes, [])
@@ -1271,13 +1385,15 @@ priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.j
             _ => fail Diagnostic { code: "0A000" },
         }
     }
+    let reusable = (parsing || (simple && params.types.is_empty())) && output.rows.len() == 1 &&
+        fetch.late_error.is_none() && (reusable_targets(query, !params.types.is_empty()) ?? false) &&
+        (for expr in mut output.bindings { if !projection_inputs(mut expr) { break false } } else { true })
     if describe {
-        if parsing && output.rows.len() == 1 && literal_list(query) {
-            let cells: Vec<keys.Value> = Vec.with_capacity(fields.len())
-            for cell in move std.mem.replace(mut output.rows[0], []) {
-                cells.push(match move cell { .Some(text) => .Text(move text), .None => .Null })
-            }
-            params.constants = .Some((fields.clone(), move cells))
+        if reusable {
+            if params.types.is_empty() {
+                let cells = scalar_cells(move std.mem.replace(mut output.rows[0], []))
+                params.constants = .Some((fields.clone(), move cells))
+            } else { params.projection = .Some((fields.clone(), move output.bindings)) }
         }
         return (.Rows { tag: "", fields, rows: [], path: .Heap }, move bound_indexes)
     }
@@ -1304,9 +1420,10 @@ priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.j
         fetch.sources.push(i)
     }
     for row in move output.rows {
-        let cells: Vec<keys.Value> = []
-        for cell in move row {
-            cells.push(match move cell { .Some(text) => .Text(move text), .None => .Null })
+        let cells = scalar_cells(move row)
+        if reusable && std.json.encode(query).len() <= 4096 &&
+            !(for cell in cells { if cell is .Text(text) && text.len() > 4096 { break true } } else { false }) {
+            params.decoded.simple = .Some((query.clone(), fields.clone(), cells.clone()))
         }
         fetch.data.push(.{ id: 0, values: move cells })
     }

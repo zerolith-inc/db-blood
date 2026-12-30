@@ -47,6 +47,8 @@ typedef struct {
     Node *lexpr, *rexpr;
     int rexpr_list_start, rexpr_list_end, location;
 } A_Expr;
+typedef enum { AND_EXPR, OR_EXPR, NOT_EXPR } BoolExprType;
+typedef struct { NodeTag type; BoolExprType boolop; List *args; int location; } BoolExpr;
 typedef struct { NodeTag type; Node *arg; int nulltesttype; bool argisrow; int location; } NullTest;
 typedef struct {
     NodeTag type;

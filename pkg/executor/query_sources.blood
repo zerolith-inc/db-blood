@@ -93,6 +93,63 @@ priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mu
     (.{ table, access },move output)
 }
 
+// Resolve only single-range expressions. Stars, whole rows, aliases that
+// rename columns, nested scopes and unfamiliar nodes require the full tuple.
+priv fn mark_inputs(node: std.json.Value, table: catalog.Table, mut needed: Vec<bool>) fails { NotFound } {
+    if node.is_array() {
+        for i in 0..node.len() { mark_inputs(node.at_view(i) ?? fail NotFound {}, table, mut needed)? }
+        return
+    }
+    if node.get_view("ColumnRef") is .Some(col) {
+        let names = col.get("fields")?
+        if names.len() == 0 || names.len() > 2 { fail NotFound {} }
+        let name = attribute(names.at(names.len()-1)?.get("String")?, "sval")?
+        for i in 0..table.columns.len() {
+            if table.columns[i].name == name { needed[i] = true; return }
+        }
+        fail NotFound {}
+    }
+    if node.get_view("A_Const").is_some() || node.get_view("ParamRef").is_some() { return }
+    if node is .Object { keys, .. } && keys.len() == 1 {
+        let kind = keys.get(0)
+        let body = node.get_view(kind) ?? fail NotFound {}
+        match kind {
+            "ResTarget" => mark_inputs(body.get_view("val") ?? fail NotFound {}, table, mut needed)?,
+            "SortBy" => mark_inputs(body.get_view("node") ?? fail NotFound {}, table, mut needed)?,
+            "TypeCast" | "NullTest" | "BooleanTest" => mark_inputs(body.get_view("arg") ?? fail NotFound {}, table, mut needed)?,
+            "BoolExpr" => mark_inputs(body.get_view("args") ?? fail NotFound {}, table, mut needed)?,
+            "List" => mark_inputs(body.get_view("items") ?? fail NotFound {}, table, mut needed)?,
+            "A_Expr" => {
+                if body.get_view("lexpr") is .Some(left) { mark_inputs(left, table, mut needed)? }
+                mark_inputs(body.get_view("rexpr") ?? fail NotFound {}, table, mut needed)?
+            },
+            "FuncCall" => {
+                parser.value_fields(body, ["funcname","args","funcformat","location","agg_star","agg_distinct"])?
+                if body.get_view("args") is .Some(args) { mark_inputs(args, table, mut needed)? }
+            },
+            _ => fail NotFound {},
+        }
+        return
+    }
+    fail NotFound {}
+}
+
+priv fn heap_projection(query: std.json.Value, table: catalog.Table, access: RowAccess) -> Vec<bool> fails { NotFound } {
+    parser.value_fields(query, ["op","targetList","fromClause","whereClause","sortClause","limitOption","limitCount","limitOffset"])?
+    let from = query.get("fromClause")?
+    if from.len() != 1 || !table.view.is_empty() { fail NotFound {} }
+    let var = from.at(0)?.get("RangeVar")?
+    if (try { var.get("alias")?.get("colnames")? }) is .Ok(_) { fail NotFound {} }
+    let needed = Vec.filled(table.columns.len(), false)
+    for clause in ["targetList", "whereClause", "sortClause"] {
+        if query.get_view(clause) is .Some(node) { mark_inputs(node, table, mut needed)? }
+    }
+    for rule in access.rules {
+        if rule.command == "select" || rule.command == "all" { policy_columns(rule.predicate, mut needed) }
+    }
+    needed
+}
+
 priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, opened: OpenHeap,
     data: CatalogData, query: std.json.Value, mut cache: SchemaCache, move output: CatalogRows, forced_heap: bool = false)
     -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
@@ -105,10 +162,18 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, op
     }
     let zone = data.time_zone
     let terms = if forced_heap { [] } else { query_terms(data, query, table, source.position, output.columns) ?? [] }
-    let candidates: Option<Candidates> = if terms.is_empty() { .None } else { scan_candidates(mut e, s.tx, table, terms, mut cache)? }
-    let (stop, reverse) = if candidates.is_some() { ordered_prefix(query,table,terms) ?? (std.u64.MAX,false) }
-        else { (std.u64.MAX,false) }
-    let (rows, _) = read_records(mut e, s.tx, table, .All, .Heap, .Constant, opened.access, "select", move candidates, std.num.min(stop, 100001), false, reverse, forced_heap)?
+    let plan: Option<OrderedProbe> = if forced_heap || (opened.access.enabled && terms.is_empty()) { .None }
+        else { ordered_probe(mut e, s.tx, query, table, terms, mut cache)? }
+    // With row security the page counts permitted rows, not index entries.
+    let pushed: Option<OrderedProbe> = if opened.access.enabled { .None } else { plan }
+    let candidates = scan_candidates(mut e, s.tx, table, terms, mut cache, pushed)?
+    let (stop, reverse) = if candidates.is_some() && opened.access.enabled && plan is .Some(page) {
+        (page.limit, page.reverse)
+    } else { (100001u64, false) }
+    let needed = heap_projection(query, table, opened.access) ?? []
+    let projection: Option<[bool]> = if needed.is_empty() { .None } else { .Some(needed) }
+    let rows = read_records(mut e, s.tx, table, .All, .Heap, opened.access, "select",
+        move candidates, stop, reverse, forced_heap, projection)?
     if rows.len() > 100000 {
         if source.temporary { e.use_temporary(s.tx,false)? }
         fail Diagnostic { code: "54000" }

@@ -1,10 +1,52 @@
 namespace transactions
 
-// Both namespaces keep their own log and ordered index. Each position
-// belongs to exactly one key and is visible only below the caller's cut.
+priv const NO_LINK: u64 = std.u64.MAX
+
+@derive(Copy)
+priv enum LinkSeek { Hit(u64) }
+
+priv fn seek_link(tree: std.BTreeMap<Vec<u8>, u64>, key: Vec<u8>) -> u64 {
+    try {
+        tree.for_each_range(.Included(key.clone()), .Unbounded) { _, slot => fail LinkSeek.Hit(slot) }
+        NO_LINK
+    } catch { LinkSeek.Hit(slot) => slot }
+}
+
+priv struct EditNode {
+    key: Vec<u8>,
+    positions: Vec<u64>,
+    prev: u64 = NO_LINK,
+    next: u64 = NO_LINK,
+}
+
+// Key slots are allocated in strictly increasing first-edit order and never
+// reused before truncation, so any visible_edits boundary corresponds to a
+// prefix 0..max_slot that decomposes into dyadic key-sorted blocks.
 priv struct EditLog {
     entries: Vec<types.Change> = [],
-    places: std.BTreeMap<Vec<u8>, Vec<u64>> = std.BTreeMap.new(),
+    places: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new(),
+    keys: Vec<EditNode> = [],
+    head: u64 = NO_LINK,
+    tail: u64 = NO_LINK,
+    slot_blocks: Vec<Vec<Vec<u64>>> = [],
+}
+
+priv fn merge_edit_blocks(keys: [EditNode], left: [u64], right: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(left.len() + right.len())
+    let i = 0u64
+    let j = 0u64
+    while i < left.len() && j < right.len() {
+        if std.bytes.cmp(keys[left[i]].key, keys[right[j]].key) == .Less {
+            out.push(left[i])
+            i += 1
+        } else {
+            out.push(right[j])
+            j += 1
+        }
+    }
+    while i < left.len() { out.push(left[i]); i += 1 }
+    while j < right.len() { out.push(right[j]); j += 1 }
+    move out
 }
 
 priv fn visible_position(positions: Vec<u64>, before: u64) -> Option<u64> {
@@ -14,43 +56,217 @@ priv fn visible_position(positions: Vec<u64>, before: u64) -> Option<u64> {
 }
 
 priv fn last_edit(log: EditLog, key: Vec<u8>, before: u64) -> Option<u64> {
-    let .Some(positions) = log.places.get_view(key) else { return .None }
-    visible_position(positions, before)
+    let .Some(slot) = log.places.get_cloned(key) else { return .None }
+    visible_position(log.keys[slot].positions, before)
 }
 
 priv fn push_edit(mut log: EditLog, move change: types.Change) {
-    let positions = log.places.remove(change.key) ?? []
-    positions.push(log.entries.len())
-    log.places.insert(change.key.clone(), move positions)
+    let entry_pos = log.entries.len()
+    if log.places.get_cloned(change.key) is .Some(slot) {
+        log.keys[slot].positions.push(entry_pos)
+        log.entries.push(move change)
+        return
+    }
+    let next = seek_link(log.places, change.key)
+    let prev = if next == NO_LINK { log.tail } else { log.keys[next].prev }
+    let slot = log.keys.len()
+    log.keys.push(.{ key: change.key.clone(), positions: [entry_pos], prev, next })
+    if prev == NO_LINK { log.head = slot } else { log.keys[prev].next = slot }
+    if next == NO_LINK { log.tail = slot } else { log.keys[next].prev = slot }
+    log.places.insert(change.key.clone(), slot)
     log.entries.push(move change)
+    let total = slot + 1
+    if (total & 31) == 0 {
+        let block: Vec<u64> = Vec.with_capacity(32)
+        for s in (total - 32)..total { block.push(s) }
+        block.sort_by { a, b => std.bytes.cmp(log.keys[a].key, log.keys[b].key) }
+        if log.slot_blocks.is_empty() { log.slot_blocks.push([]) }
+        log.slot_blocks[0].push(move block)
+        let lvl = 0u64
+        let chunks = total >> 5
+        while ((chunks >> lvl) & 1) == 0 {
+            let count = log.slot_blocks[lvl].len()
+            let merged = merge_edit_blocks(log.keys, log.slot_blocks[lvl][count - 2], log.slot_blocks[lvl][count - 1])
+            if lvl + 1 == log.slot_blocks.len() { log.slot_blocks.push([]) }
+            log.slot_blocks[lvl + 1].push(move merged)
+            lvl += 1
+        }
+    }
 }
 
 priv fn truncate_edits(mut log: EditLog, size: u64) {
-    // After the first truncation for a key, all remaining positions
-    // precede size. Never rescan that prefix for later discarded edits.
+    let keep_slots = log.keys.view_of().partition_point { node => node.positions[0] < size }
+    let s = log.keys.len()
+    while s > keep_slots {
+        s -= 1
+        let _ = log.places.remove(log.keys[s].key)
+        let prev = log.keys[s].prev
+        let next = log.keys[s].next
+        if prev == NO_LINK { log.head = next } else { log.keys[prev].next = next }
+        if next == NO_LINK { log.tail = prev } else { log.keys[next].prev = prev }
+    }
+    log.keys.truncate(keep_slots)
+    let keep_chunks = keep_slots >> 5
+    for lvl in 0..log.slot_blocks.len() {
+        log.slot_blocks[lvl].truncate(keep_chunks >> lvl)
+    }
+    // Truncate later updates on surviving keys created before size.
     for i in size..log.entries.len() {
         let key = log.entries[i].key
-        let .Some(current) = log.places.get_view(key) else { continue }
-        if current[current.len() - 1] < size { continue }
-        let positions = log.places.remove(key) ?? []
-        let end = positions.view_of().partition_point { at => at < size }
-        if end != 0 {
-            positions.truncate(end)
-            log.places.insert(key.clone(), move positions)
-        }
+        let .Some(slot) = log.places.get_cloned(key) else { continue }
+        let len = log.keys[slot].positions.len()
+        if log.keys[slot].positions[len - 1] < size { continue }
+        let end = log.keys[slot].positions.view_of().partition_point { at => at < size }
+        log.keys[slot].positions.truncate(end)
     }
     log.entries.truncate(size)
+}
+
+priv fn edit_start_slot(log: EditLog, lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) -> u64 {
+    if log.places.is_empty() { return NO_LINK }
+    if upper is .Some(end) && std.bytes.cmp(lower, end) != .Less { return NO_LINK }
+    if !reverse {
+        let slot = if lower.is_empty() { log.head } else { seek_link(log.places, lower) }
+        if slot != NO_LINK && upper is .Some(end) && std.bytes.cmp(log.keys[slot].key, end) != .Less {
+            return NO_LINK
+        }
+        return slot
+    }
+    let slot = if upper is .Some(end) {
+        let next = seek_link(log.places, end)
+        if next == NO_LINK { log.tail } else { log.keys[next].prev }
+    } else { log.tail }
+    if slot != NO_LINK && std.bytes.cmp(log.keys[slot].key, lower) == .Less { return NO_LINK }
+    slot
+}
+
+priv fn step_edit_slot(log: EditLog, slot: u64, lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) -> u64 {
+    let next = if reverse { log.keys[slot].prev } else { log.keys[slot].next }
+    if next == NO_LINK { return NO_LINK }
+    if reverse {
+        if std.bytes.cmp(log.keys[next].key, lower) == .Less { return NO_LINK }
+    } else if upper is .Some(end) && std.bytes.cmp(log.keys[next].key, end) != .Less {
+        return NO_LINK
+    }
+    next
+}
+
+priv struct EditBlockArm {
+    level: u64 = 0,
+    block: u64 = 0,
+    pos: u64 = 0,
+    remaining: u64 = 0,
+    tail: Vec<u64> = [],
+}
+
+priv struct EditCursor {
+    linked: bool = true,
+    slot: u64 = NO_LINK,
+    arms: Vec<EditBlockArm> = [],
+}
+
+priv fn open_edit_cursor(log: EditLog, before: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    reverse: bool, mut inspected: u64) -> EditCursor {
+    if before == 0 || log.keys.is_empty() { return .{} }
+    if upper is .Some(end) && std.bytes.cmp(lower, end) != .Less { return .{} }
+    let max_slot = if before >= log.entries.len() { log.keys.len() }
+        else { log.keys.view_of().partition_point { node => node.positions[0] < before } }
+    if max_slot == 0 { return .{} }
+    if log.keys.len() - max_slot <= 16 {
+        return .{ linked: true, slot: edit_start_slot(log, lower, upper, reverse) }
+    }
+    let arms: Vec<EditBlockArm> = []
+    let chunks = max_slot >> 5
+    let lvl = 0u64
+    while (1u64 << lvl) <= chunks {
+        if ((chunks >> lvl) & 1) != 0 {
+            let blk = (chunks >> lvl) - 1
+            let slots = log.slot_blocks[lvl][blk]
+            let lo = slots.view_of().partition_point { s =>
+                inspected += 1
+                std.bytes.cmp(log.keys[s].key, lower) == .Less
+            }
+            let hi = if upper is .Some(end) {
+                slots.view_of().partition_point { s =>
+                    inspected += 1
+                    std.bytes.cmp(log.keys[s].key, end) == .Less
+                }
+            } else { slots.len() }
+            if lo < hi {
+                arms.push(.{
+                    level: lvl, block: blk,
+                    pos: if reverse { hi - 1 } else { lo },
+                    remaining: hi - lo,
+                })
+            }
+        }
+        lvl += 1
+    }
+    let tail_start = chunks << 5
+    if tail_start < max_slot {
+        let tail: Vec<u64> = []
+        for s in tail_start..max_slot {
+            inspected += 1
+            let key = log.keys[s].key
+            if std.bytes.cmp(key, lower) == .Less { continue }
+            if upper is .Some(end) && std.bytes.cmp(key, end) != .Less { continue }
+            tail.push(s)
+        }
+        if !tail.is_empty() {
+            tail.sort_by { a, b => std.bytes.cmp(log.keys[a].key, log.keys[b].key) }
+            let count = tail.len()
+            arms.push(.{
+                pos: if reverse { count - 1 } else { 0 },
+                remaining: count,
+                tail: move tail,
+            })
+        }
+    }
+    .{ linked: false, arms: move arms }
+}
+
+priv fn arm_slot(log: EditLog, arm: EditBlockArm) -> u64 {
+    if !arm.tail.is_empty() { return arm.tail[arm.pos] }
+    log.slot_blocks[arm.level][arm.block][arm.pos]
+}
+
+priv fn next_cursor_edit(mut cur: EditCursor, log: EditLog, before: u64, lower: Vec<u8>,
+    upper: Option<Vec<u8>>, reverse: bool, mut inspected: u64) -> Option<u64> {
+    if cur.linked {
+        while cur.slot != NO_LINK {
+            let slot = cur.slot
+            cur.slot = step_edit_slot(log, slot, lower, upper, reverse)
+            inspected += 1
+            if visible_position(log.keys[slot].positions, before) is .Some(pos) { return .Some(pos) }
+        }
+        return .None
+    }
+    let best: Option<(u64, u64)> = .None
+    for i in 0..cur.arms.len() {
+        if cur.arms[i].remaining == 0 { continue }
+        let s = arm_slot(log, cur.arms[i])
+        if best is .Some((_, prior_s)) {
+            let order = std.bytes.cmp(log.keys[s].key, log.keys[prior_s].key)
+            if (reverse && order != .Greater) || (!reverse && order != .Less) { continue }
+        }
+        best = .Some((i, s))
+    }
+    let .Some((win, slot)) = best else { return .None }
+    cur.arms[win].remaining -= 1
+    if cur.arms[win].remaining != 0 {
+        cur.arms[win].pos = if reverse { cur.arms[win].pos - 1 } else { cur.arms[win].pos + 1 }
+    }
+    inspected += 1
+    visible_position(log.keys[slot].positions, before)
 }
 
 priv fn edits_in_range(log: EditLog, lower: Vec<u8>, upper: Option<Vec<u8>>, before: u64) -> Vec<types.Change> {
     let rows: Vec<types.Change> = []
     if before == 0 { return rows }
-    let hi: std.Bound<Vec<u8>> = match upper {
-        .Some(key) => .Excluded(key.clone()),
-        .None => .Unbounded,
-    }
-    log.places.for_each_range(.Included(lower.clone()), hi) { _, positions =>
-        if visible_position(positions, before) is .Some(pos) { rows.push(log.entries[pos].clone()) }
+    let inspected = 0u64
+    let cur = open_edit_cursor(log, before, lower, upper, false, mut inspected)
+    while next_cursor_edit(mut cur, log, before, lower, upper, false, mut inspected) is .Some(pos) {
+        rows.push(log.entries[pos].clone())
     }
     rows
 }

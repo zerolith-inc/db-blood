@@ -1,6 +1,6 @@
 namespace parser
 
-// Read only the private, process-local format emitted by parser.c. A failed
+// Read only the private, process-local format emitted by pgquery.c. A failed
 // conversion (e.g. an out-of-range numeric spelling) defers to the JSON
 // projection, which also retains partial Locations for unsupported commands.
 priv fn tape_string(mut r: std.bytes.Reader) -> Option<str> {
@@ -38,23 +38,35 @@ priv fn tape_targets(mut r: std.bytes.Reader) -> Option<Vec<ResultTarget>> {
     .Some(move targets)
 }
 
+priv fn tape_term(mut r: std.bytes.Reader, kind: u8) -> Option<(Comparison, TermLocation)> {
+    let pos = TermLocation { filter: r.u32_le()?.to_i32() }
+    let column = tape_string(mut r)?
+    pos.comparison = r.u32_le()?.to_i32()
+    if kind == 'n' || kind == '!' {
+        let op = if kind == 'n' { Operator.IsNull } else { Operator.IsNotNull }
+        return .Some((.{ column, value: .Null, op }, pos))
+    }
+    let n = r.u32_le()?.to_u64()
+    let op: Operator = match kind {
+        '=' => if n > 1 { .In } else { .Equal },
+        '#' => .NotEqual, '<' => .Less, 'l' => .AtMost, '>' => .Greater, 'g' => .AtLeast,
+        _ => return .None,
+    }
+    let (value, offset) = tape_operand(mut r)?
+    pos.operand = offset
+    let alternatives: Vec<(Literal, i32)> = []
+    for _ in 1..n { alternatives.push(tape_operand(mut r)?) }
+    .Some((.{ column, value, alternatives, op }, pos))
+}
+
 priv fn tape_predicate(mut r: std.bytes.Reader, mut at: Locations) -> Option<Option<Comparison>> {
     let kind = r.u8()?
     if kind == 0 { return .Some(.None) }
-    at.filter = r.u32_le()?.to_i32()
-    let column = tape_string(mut r)?
-    at.comparison = r.u32_le()?.to_i32()
-    if kind == 'n' || kind == '!' {
-        let op = if kind == 'n' { Operator.IsNull } else { Operator.IsNotNull }
-        return .Some(.Some(.{ column, value: .Null, op }))
-    }
-    let n = r.u32_le()?.to_u64()
-    let (value, pos) = tape_operand(mut r)?
-    at.operand = pos
-    let alternatives: Vec<(Literal, i32)> = []
-    for _ in 1..n { alternatives.push(tape_operand(mut r)?) }
-    let op = if n > 1 { Operator.In } else if kind == '>' { Operator.AtLeast } else { Operator.Equal }
-    .Some(.Some(.{ column, value, alternatives, op }))
+    let (term, pos) = tape_term(mut r, kind)?
+    at.filter = pos.filter
+    at.comparison = pos.comparison
+    at.operand = pos.operand
+    .Some(.Some(move term))
 }
 
 priv fn tape_insert(mut r: std.bytes.Reader, mut at: Locations, move schema: str, move table: str) -> Option<Statement> {
@@ -107,7 +119,14 @@ priv fn tape_select(mut r: std.bytes.Reader, move at: Locations, move schema: st
     let targets: Vec<ResultTarget> = []
     if count { at.count_name = tape_string(mut r)? }
     else { targets = tape_targets(mut r)? }
-    let predicate = tape_predicate(mut r, mut at)?
+    let filters = SelectFilters {}
+    loop {
+        let kind = r.u8()?
+        if kind == 0 { break }
+        let (term, pos) = tape_term(mut r, kind)?
+        add_filter(mut filters, move term, pos)
+    }
+    let (predicate, conjuncts) = finish_filters(move filters, mut at)
     let direction = r.u8()?
     let order: Option<str> = .None
     if direction != 0 {
@@ -125,7 +144,7 @@ priv fn tape_select(mut r: std.bytes.Reader, move at: Locations, move schema: st
         at.offset = pos
         page.offset = .Some(value)
     }
-    let statement = Statement.Select { table, schema, targets, count, predicate, order, descending: direction == 2, page }
+    let statement = Statement.Select { table, schema, targets, count, predicate, conjuncts, order, descending: direction == 2, page }
     let strength = r.u8()?
     if strength == 0 { return .Some(.{ statement, at }) }
     at.lock_strength = match strength {

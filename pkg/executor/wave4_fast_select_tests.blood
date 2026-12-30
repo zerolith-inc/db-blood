@@ -1,0 +1,565 @@
+namespace executor
+
+@tag("native")
+test "typed composite equality reaches only the primary mapping and matching heap row" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(a int,b int,v int,PRIMARY KEY(a,b)); INSERT INTO t VALUES(1,5,10),(2,6,20)")?
+        let sql = "SELECT v FROM t WHERE b=5 AND a=1"
+        let stmt = parser.Statement.Select {
+            table: "t", predicate: .Some(.{ column: "b", value: .Integer(5) }),
+            conjuncts: [.{ column: "a", value: .Integer(1) }], order: .None,
+            targets: [.Column(.{ name: "v", position: 8 })],
+        }
+        s.syntax = .Some(.{ sql: sql.clone(), source: .None, statements: [.{ statement: stmt, at: .{ values: [] } }] })
+        e.trace_scans()
+        let .Rows { rows, .. } = s.query(mut e,2,sql)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("10")]]
+        assert e.take_scans().is_empty()
+    }
+}
+
+// Install the parser's typed output at the syntax-cache boundary so a
+// fallback to Catalog cannot accidentally satisfy executor regressions.
+priv fn typed_query(mut s: Session, mut e: transactions.Engine, sql: str, move stmt: parser.Statement,
+    at: parser.Locations = .{ values: [] }, heap: bool = false) -> Output
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+    s.syntax = .Some(.{ sql: sql.clone(), source: .None, statements: [.{ statement: move stmt, at: at.clone() }] })
+    let reply = if heap { s.execute(mut e,2,sql,.Heap)? } else { s.query(mut e,2,sql)? }
+    reply.results.pop() ?? fail NotFound {}
+}
+
+@tag("native")
+test "composite prefix intersects both bounds and residuals before forward and backward pages" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(a int,b int,pad text,g int,PRIMARY KEY(a,b)); INSERT INTO t VALUES(1,5,'a',1),(1,6,'b',0),(1,7,'c',1),(1,8,'d',1),(1,9,'e',0),(2,8,'f',1)")?
+        for desc in [false,true] {
+            let direction = if desc { "DESC" } else { "ASC" }
+            let sql = "SELECT b FROM t WHERE a=1 AND b>5 AND b<=9 AND g!=0 ORDER BY b $direction LIMIT 1"
+            let stmt = parser.Statement.Select {
+                table: "t", targets: [.Column(.{ name: "b", position: 8 })],
+                predicate: .Some(.{ column: "a", value: .Integer(1) }),
+                conjuncts: [.{ column: "b", value: .Integer(5), op: .Greater }, .{ column: "b", value: .Integer(9), op: .AtMost },
+                    .{ column: "g", value: .Integer(0), op: .NotEqual }],
+                order: .Some("b"), descending: desc, page: .{ limit: .Some(.Integer(1)) },
+            }
+            e.trace_scans()
+            let page = typed_query(mut s,mut e,sql,stmt.clone())?
+            let spans = e.take_scans()
+            let lo = catalog.composite("t",[.Int4,.Int4],[.Int4(1),.Int4(6)])?
+            let hi = catalog.composite("t",[.Int4,.Int4],[.Int4(1),.Int4(10)])?
+            assert spans.len() == 2 && spans[0].lower == lo && spans[0].upper == .Some(hi.clone())
+            if desc { assert spans[1].upper == .Some(catalog.composite("t",[.Int4,.Int4],[.Int4(1),.Int4(9)])?) }
+            else { assert spans[1].lower.cmp(lo) is .Greater }
+            assert page == typed_query(mut s,mut e,sql,move stmt,.{ values: [] },true)?
+            let expected = if desc { "8" } else { "7" }
+            assert page is .Rows { rows, .. } && rows == [[.Some(expected)]]
+        }
+        let both = parser.Statement.Select {
+            table: "t", predicate: .Some(.{ column: "a", value: .Integer(1), op: .In, alternatives: [(.Integer(2),0)] }),
+            conjuncts: [.{ column: "b", value: .Integer(8), op: .In, alternatives: [(.Integer(8),0),(.Integer(7),0),(.Null,0)] }],
+            order: .None, targets: [], count: true,
+        }
+        e.trace_scans()
+        let count = typed_query(mut s,mut e,"SELECT count(*) FROM t WHERE a IN(1,2) AND b IN(8,8,7,NULL)",move both)?
+        assert count is .Rows { rows, .. } && rows == [[.Some("3")]]
+        assert e.take_scans().is_empty()
+    }
+}
+
+@tag("native")
+test "typed primary and secondary probes preserve filters, nulls and view projections" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int PRIMARY KEY,g int,x int,z int NOT NULL); CREATE UNIQUE INDEX ux ON t(g,z); CREATE INDEX ix ON t(x); CREATE INDEX iz ON t(z); INSERT INTO t VALUES(7,1,NULL,5),(8,1,4,3),(9,2,2,1),(10,2,3,2); CREATE VIEW vt AS SELECT id,g,x,z FROM t")?
+        let targets: Vec<parser.ResultTarget> = [.Column(.{ name: "id", position: 8 })]
+        for table in ["t","vt"] {
+            let stmt = parser.Statement.Select {
+                table: table.clone(), targets: targets.clone(), predicate: .Some(.{ column: "g", value: .Integer(1) }),
+                conjuncts: [.{ column: "id", value: .Integer(7) }, .{ column: "x", value: .Null, op: .IsNull }], order: .None,
+            }
+            e.trace_scans()
+            let got = typed_query(mut s,mut e,"SELECT id FROM $table WHERE g=1 AND id=7 AND x IS NULL",move stmt)?
+            assert got is .Rows { rows, .. } && rows == [[.Some("7")]]
+            if table == "t" { assert e.take_scans().is_empty() }
+        }
+        let unique = parser.Statement.Select {
+            table: "t", targets: targets.clone(), predicate: .Some(.{ column: "z", value: .Integer(5) }),
+            conjuncts: [.{ column: "g", value: .Integer(1) }, .{ column: "x", value: .Null, op: .IsNotNull }], order: .None,
+        }
+        e.trace_scans()
+        let rejected = typed_query(mut s,mut e,"SELECT id FROM t WHERE z=5 AND g=1 AND x IS NOT NULL",move unique)?
+        assert rejected is .Rows { rows: miss, path: .Index("ux"), .. } && miss.is_empty()
+        assert e.take_scans().len() == 1
+        let range = parser.Statement.Select {
+            table: "t", targets: targets.clone(), predicate: .Some(.{ column: "x", value: .Integer(2), op: .AtLeast }),
+            conjuncts: [.{ column: "x", value: .Integer(4), op: .Less }, .{ column: "g", value: .Integer(2) }],
+            order: .Some("x"), descending: true, page: .{ limit: .Some(.Integer(1)), offset: .Some(.Integer(1)) },
+        }
+        let page = typed_query(mut s,mut e,"SELECT id FROM t WHERE x>=2 AND x<4 AND g=2 ORDER BY x DESC LIMIT 1 OFFSET 1",move range)?
+        assert page is .Rows { rows: matches, path: .Index("ix"), .. } && matches == [[.Some("9")]]
+        for (sql,expected) in [
+            ("SELECT id FROM t ORDER BY id DESC LIMIT 1 OFFSET 1","9"), ("SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 1","8"),
+            ("SELECT id FROM t ORDER BY x DESC LIMIT 1","7"), ("SELECT id FROM t ORDER BY x LIMIT 1 OFFSET 3","7"),
+            ("SELECT id FROM t ORDER BY x DESC LIMIT 1 OFFSET 1","8"), ("SELECT id FROM t ORDER BY x LIMIT 1 OFFSET 1","10"),
+            ("SELECT id FROM t ORDER BY z DESC LIMIT 1 OFFSET 1","8"), ("SELECT id FROM t ORDER BY z LIMIT 1 OFFSET 1","10"),
+        ] {
+            let .Rows { rows: result, .. } = s.query(mut e,3,sql)?.results[0] else { fail NotFound {} }
+            assert result == [[.Some(expected.clone())]]
+            assert s.execute(mut e,4,sql,.Heap)?.results[0] is .Rows { rows: heap, .. } && result == heap
+        }
+    }
+}
+
+@tag("native")
+test "typed SELECT analyzes every term before folding and preserves character positions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int PRIMARY KEY, n smallint, d numeric); INSERT INTO t VALUES(7,3,2.5),(8,NULL,2.5)")?
+        let prefix = "SELECT id AS 猫 FROM t WHERE id=99999999999 AND "
+        let stmt = parser.Statement.Select {
+            table: "t", predicate: .Some(.{ column: "id", value: .Integer(99999999999) }),
+            conjuncts: [.{ column: "missing", value: .Integer(0) }], order: .None, page: .{ limit: .Some(.Integer(0)) },
+        }
+        let at = parser.Locations { values: [], conjunct_locations: [.{ filter: prefix.len().to_i32()+1 }] }
+        e.trace_scans()
+        let error = typed_query(mut s,mut e,"${prefix}missing=0 LIMIT 0",move stmt,at)?
+        assert error is .Failure(d) && d.code == "42703" && d.position == std.text.char_count(prefix).to_i32()+1
+        assert e.take_scans().is_empty()
+        s.syntax = .None
+        let fresh = Session.new(0)
+        let live_error = fresh.query(mut e, 2, "${prefix}missing=0 LIMIT 0")?.results[0]
+        assert live_error is .Failure(ld) && ld.code == "42703" && ld.position == std.text.char_count(prefix).to_i32()+1
+        let sql = "SELECT id FROM t WHERE id>=7 AND n='bad'"
+        let invalid = parser.Statement.Select {
+            table: "t", predicate: .Some(.{ column: "id", op: .AtLeast, value: .Integer(7) }),
+            conjuncts: [.{ column: "n", value: .String("bad") }], order: .None,
+        }
+        let literal = typed_query(mut s,mut e,sql,move invalid,.{ values: [], conjunct_locations: [.{ operand: 36 }] })?
+        assert literal is .Failure(err) && err.code == "22P02" && err.position == 36
+        let numeric = parser.Statement.Select {
+            table: "t", targets: [.Column(.{ name: "id", position: 8 })], predicate: .Some(.{ column: "id", value: .Integer(7), op: .AtLeast }),
+            conjuncts: [.{ column: "n", op: .Greater, value: .Decimal("2.9") }, .{ column: "n", op: .Less, value: .Integer(32768) },
+                .{ column: "d", value: .Decimal("2.5") }], order: .None,
+        }
+        let result = typed_query(mut s,mut e,"SELECT id FROM t WHERE id>=7 AND n>2.9 AND n<32768 AND d=2.5",move numeric)?
+        assert result is .Rows { rows, .. } && rows == [[.Some("7")]]
+    }
+}
+
+@tag("native")
+test "typed locking portal binds both parameters, samples plans and locks only qualifying rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let other = Session.new(0)
+        let _ = s.query_live(mut e,"CREATE TABLE t(id int PRIMARY KEY,g bigint); INSERT INTO t VALUES(7,1),(8,2)")?
+        let _ = s.query_live(mut e,"BEGIN")?
+        let sql = r"SELECT id FROM t WHERE g=$1 AND id=$2 FOR UPDATE"
+        let stmt = parser.Statement.Select {
+            table: "t", targets: [.Column(.{ name: "id", position: 8 })], predicate: .Some(.{ column: "g", value: .Parameter(1) }),
+            conjuncts: [.{ column: "id", value: .Parameter(2) }], order: .None,
+        }
+        let at = parser.Locations { values: [], filter: 24, comparison: 25, operand: 26, update_lock: .Some("LockWaitBlock"),
+            lock_strength: "LCS_FORUPDATE", conjunct_locations: [.{ filter: 33, comparison: 35, operand: 36 }] }
+        let parsed = Pending { statement: "q", sql: sql.clone(), statements: [.{ statement: stmt.clone(), at: at.clone() }],
+            params: .{ enabled: true }, path: .None, at: 0, phase: .Parse }
+        assert run(mut s,mut e,.None,mut parsed)?.results[0] is .Rows { .. }
+        assert s.resolve_live(mut e,.None,.{},"q")?.parameter_types == .Some([20,23])
+        for i in 0..8 {
+            let id = if i % 2 == 0 { 55u8 } else { 56u8 }
+            let input = BindInputs { count: 2, values: [.{ format: 0, bytes: .Some([49]) }, .{ format: 0, bytes: .Some([id]) }] }
+            let _ = s.resolve_live(mut e,.Some(0),input,"q")?
+            e.trace_scans()
+            let .Rows { rows, .. } = s.execute_live(mut e)?.results[0] else { fail NotFound {} }
+            if i % 2 == 0 { assert rows == [[.Some("7")]] } else { assert rows.is_empty() }
+            assert e.take_scans().is_empty()
+        }
+        assert s.prepared.get_view("q") is .Some(plan) && plan.batch.params.history.generic.is_some()
+        assert other.query_live(mut e,"UPDATE t SET g=3 WHERE id=8")?.results == [.Command("UPDATE 1")]
+        assert other.query_live(mut e,"UPDATE t SET g=3 WHERE id=7")?.waiting
+        assert s.query_live(mut e,"ROLLBACK")?.state is .Idle
+        assert other.resume_live(mut e)?.results == [.Command("UPDATE 1")]
+        let invalid = Pending { statement: "bad", sql: sql.clone(), statements: [.{ statement: move stmt, at: move at }],
+            params: .{ enabled: true, types: [20,25] }, path: .None, at: 0, phase: .Parse }
+        assert run(mut s,mut e,.None,mut invalid)?.results[0] is .Failure(err) && err.code == "42883" && err.position == 35
+    }
+}
+
+@tag("native")
+test "single key ranges keep the same cut across RLS refills and portal suspension" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e,"CREATE TABLE t(id int PRIMARY KEY,g int,pad text,visible boolean); INSERT INTO t VALUES(1,0,'a',false),(2,1,'b',false),(3,1,'c',false),(4,1,'d',true),(5,1,'e',true),(6,1,'f',true)")?
+        let _ = s.query_live(mut e,"CREATE ROLE reader; GRANT SELECT ON t TO reader; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY allowed ON t USING(visible); SET ROLE reader")?
+        let _ = s.query_live(mut e,"BEGIN")?
+        let stmt = parser.Statement.Select {
+            table: "t", targets: [.Column(.{ name: "id", position: 8 })], predicate: .Some(.{ column: "id", value: .Integer(1), op: .Greater }),
+            conjuncts: [.{ column: "id", value: .Integer(5), op: .AtMost }, .{ column: "g", value: .Integer(1) }],
+            order: .Some("id"), page: .{ limit: .Some(.Integer(1)), offset: .Some(.Integer(1)) },
+        }
+        let sql = "SELECT id FROM t WHERE id>1 AND id<=5 AND g=1 ORDER BY id LIMIT 1 OFFSET 1"
+        e.trace_scans()
+        let page = typed_query(mut s,mut e,sql,stmt.clone())?
+        assert page is .Rows { rows, .. } && rows == [[.Some("5")]]
+        let spans = e.take_scans()
+        let def_span = catalog.definitions("t")?
+        assert spans.len() == 3 && spans[0].lower == def_span.lower &&
+            spans[2].lower.cmp(spans[1].lower) is .Greater && spans[1].upper == spans[2].upper
+        assert page == typed_query(mut s,mut e,sql,move stmt,.{ values: [] },true)?
+        let query = r"SELECT id FROM t WHERE id>1 AND g=$1 ORDER BY id DESC LIMIT 2"
+        assert s.parse_live(mut e,query,[23],"q")?.results[0] is .Rows { .. }
+        assert s.resolve_live(mut e,.Some(0),.{ count: 1, values: [.{ format: 0, bytes: .Some([49]) }] },"q","p")?.results[0] is .Rows { .. }
+        for value in ["6","5"] {
+            let part = s.execute_live(mut e,1,"p")?
+            assert part.suspended && part.results[0] is .Rows { rows: one, .. } && one == [[.Some(value.clone())]]
+        }
+        assert s.execute_live(mut e,1,"p")?.results == [.Command("SELECT 0")]
+        assert s.query_live(mut e,"ROLLBACK")?.state is .Idle
+    }
+}
+
+
+@tag("native")
+test "hash groups retain residual predicates and impossible predicates still validate the page" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int,g int); CREATE INDEX h ON t USING hash(g); INSERT INTO t VALUES(7,1),(8,1),(9,2)")?
+        let stmt = parser.Statement.Select {
+            table: "t", targets: [.Column(.{ name: "id", position: 8 })], predicate: .Some(.{ column: "id", value: .Integer(7), op: .NotEqual }),
+            conjuncts: [.{ column: "g", value: .Integer(1) }], order: .None,
+        }
+        e.trace_scans()
+        let page = typed_query(mut s,mut e,"SELECT id FROM t WHERE id!=7 AND g=1",move stmt)?
+        assert page is .Rows { rows, path: .Index("h"), .. } && rows == [[.Some("8")]]
+        let spans = e.take_scans()
+        let group = catalog.index_group("t","h",.Int4,.Int4(1))?
+        assert spans.len() == 2 && spans[1].lower == group.lower && spans[1].upper == group.upper
+        for (column,value,code) in [("g",99999999999i64,"2201W"),("tableoid",4294967296i64,"22003")] {
+            let plan = parser.Statement.Select {
+                table: "t", predicate: .Some(.{ column: "g", value: .Integer(1) }),
+                conjuncts: [.{ column: column.clone(), value: .Integer(value) }], order: .None, page: .{ limit: .Some(.Integer(-1)) },
+            }
+            e.trace_scans()
+            let result = typed_query(mut s,mut e,"SELECT * FROM t WHERE g=1 AND $column=$value LIMIT -1",move plan)?
+            assert result is .Failure(err) && err.code == code
+            assert e.take_scans().is_empty()
+        }
+    }
+}
+
+@tag("native")
+test "portal generic NULL binds, out-of-range filters, cross-type Parse OIDs and PK-range index ranking match PostgreSQL" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE g(k bigint PRIMARY KEY, a int, c smallint); CREATE INDEX g_a ON g(a); INSERT INTO g VALUES(1,10,1),(2,20,2),(3,30,3)")?
+
+        // 1. Secondary index matching ORDER BY + range outranks an unordered primary-key range.
+        e.trace_scans()
+        let ranked = s.query_live(mut e, "SELECT k FROM g WHERE k > 0 AND a > 10 ORDER BY a LIMIT 1")?
+        assert ranked.results[0] is .Rows { rows: r1, path: .Index("g_a"), .. } && r1 == [[.Some("2")]]
+        let spans = e.take_scans()
+        assert !spans.is_empty() && spans[spans.len() - 1].lower != catalog.primary_group("g")?.lower
+
+        // 2. Generic plan transition after 5 custom binds retains g_a and table lock when binding NULL on the 6th bind.
+        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE a = $1", [], "gen_q")?
+        for _ in 0..5 {
+            let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49, 48]) }] }, "gen_q", "")?
+            let _ = s.execute_live(mut e, 0, "")?
+        }
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .None }] }, "gen_q", "held_null")?
+        assert s.query_live(mut e, "DROP INDEX g_a")?.results == [.Failure(.{ code: "55006" })]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        // 3. Out-of-range comparisons hold table and matched secondary-index locks on open portals.
+        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.parse_live(mut e, "SELECT k FROM g WHERE c = 70000", [], "oor_tbl")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "oor_tbl", "p_tbl")?
+        assert s.query_live(mut e, "ALTER TABLE g ADD COLUMN z int")?.results == [.Failure(.{ code: "55006" })]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.parse_live(mut e, "SELECT k FROM g WHERE a = 10 AND c = 70000", [], "oor_idx")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "oor_idx", "p_idx")?
+        assert s.query_live(mut e, "DROP INDEX g_a")?.results == [.Failure(.{ code: "55006" })]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        // 4. Explicit cross-type wire Parse OIDs (numeric 1700, float8 701, smallint = numeric).
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE k < $1 ORDER BY k", [1700], "num_lt")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([51]) }] }, "num_lt", "p_lt")?
+        assert s.execute_live(mut e, 0, "p_lt")?.results[0] is .Rows { rows: r_lt, .. } && r_lt == [[.Some("1")], [.Some("2")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE a <> $1 AND k > $2 ORDER BY k", [701, 23], "flt_and")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 2, values: [
+            .{ format: 0, bytes: .Some([50, 48, 46, 48]) },
+            .{ format: 0, bytes: .Some([48]) },
+        ] }, "flt_and", "p_flt")?
+        assert s.execute_live(mut e, 0, "p_flt")?.results[0] is .Rows { rows: r_flt, .. } && r_flt == [[.Some("1")], [.Some("3")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE c = $1 ORDER BY k", [1700], "sm_num")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([50]) }] }, "sm_num", "p_sm")?
+        assert s.execute_live(mut e, 0, "p_sm")?.results[0] is .Rows { rows: r_sm, .. } && r_sm == [[.Some("2")]]
+        let _ = s.sync_live(mut e)?
+
+        // 5. Matching wire Parse OIDs on promoted conjunctive SELECT stay on zero-JSON Statement.Select.
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE k = $1 AND a = $2", [20, 23], "fast_conj")?
+        assert s.prepared.get_view("fast_conj") is .Some(fc) &&
+            fc.batch.statements.len() == 1 && fc.batch.statements[0].statement is .Select { .. }
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 2, values: [
+            .{ format: 0, bytes: .Some([50]) },
+            .{ format: 0, bytes: .Some([50, 48]) },
+        ] }, "fast_conj", "p_fc")?
+        assert s.execute_live(mut e, 0, "p_fc")?.results[0] is .Rows { rows: r_fc, .. } && r_fc == [[.Some("2")]]
+        let _ = s.sync_live(mut e)?
+
+        // 6. Common numeric/integer IN-list type resolution in conjunctive SELECTs matches PostgreSQL.
+        assert s.query_live(mut e, "SELECT k FROM g WHERE a IN (10.0, '10.0') AND c = 1")?.results[0] is .Rows { rows: in1, .. } &&
+            in1 == [[.Some("1")]]
+        assert s.query_live(mut e, "SELECT k FROM g WHERE a IN (10.0, '10.5', 'NaN', 'Infinity') AND c = 1")?.results[0] is .Rows { rows: in2, .. } &&
+            in2 == [[.Some("1")]]
+        assert s.query_live(mut e, "SELECT k FROM g WHERE a IN (10.0, 'abc') AND c = 1")?.results[0] is .Failure(in_err) &&
+            in_err.code == "22P02"
+        assert s.query_live(mut e, "SELECT k FROM g WHERE c IN (100000, '100000') AND a = 10")?.results[0] is .Rows { rows: in3, .. } &&
+            in3.is_empty()
+        assert s.query_live(mut e, "SELECT k FROM g WHERE a IN (5000000000, '5000000000') AND c = 1")?.results[0] is .Rows { rows: in4, .. } &&
+            in4.is_empty()
+
+        // 7. Wide composite-key multi-IN Cartesian product (10^10) uses bounded range scans instead of point explosion.
+        let _ = s.query_live(mut e, "CREATE TABLE wide_pk(c0 int,c1 int,c2 int,c3 int,c4 int,c5 int,c6 int,c7 int,c8 int,c9 int,PRIMARY KEY(c0,c1,c2,c3,c4,c5,c6,c7,c8,c9))")?
+        let ten = "(1,2,3,4,5,6,7,8,9,10)"
+        let wide_sql = "SELECT c0 FROM wide_pk WHERE c0 IN $ten AND c1 IN $ten AND c2 IN $ten AND c3 IN $ten AND c4 IN $ten AND c5 IN $ten AND c6 IN $ten AND c7 IN $ten AND c8 IN $ten AND c9 IN $ten LIMIT 1"
+        e.trace_scans()
+        assert s.query_live(mut e, wide_sql)?.results[0] is .Rows { rows: empty_wide, .. } && empty_wide.is_empty()
+        assert !e.take_scans().is_empty()
+        let _ = s.query_live(mut e, "INSERT INTO wide_pk VALUES(3,4,5,6,7,8,9,10,1,2)")?
+        assert s.query_live(mut e, wide_sql)?.results[0] is .Rows { rows: hit_wide, .. } && hit_wide == [[.Some("3")]]
+
+        // 8. Prisma-style schema-qualified predicates and 1=1 / 1=0 guards with parameterized LIMIT/OFFSET.
+        let _ = s.parse_live(mut e, r#"SELECT "public"."g"."k", "public"."g"."a" FROM "public"."g" WHERE "public"."g"."k" = $1 LIMIT $2 OFFSET $3"#, [], "prisma_pk")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 3, values: [
+            .{ format: 0, bytes: .Some([50]) },
+            .{ format: 0, bytes: .Some([49]) },
+            .{ format: 0, bytes: .Some([48]) },
+        ] }, "prisma_pk", "p_ppk")?
+        assert s.execute_live(mut e, 0, "p_ppk")?.results[0] is .Rows { rows: r_ppk, .. } && r_ppk == [[.Some("2"), .Some("20")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r#"SELECT "public"."g"."k" FROM "public"."g" WHERE 1=1 OFFSET $1"#, [], "prisma_taut")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49]) }] }, "prisma_taut", "p_pt")?
+        assert s.execute_live(mut e, 0, "p_pt")?.results[0] is .Rows { rows: r_pt, .. } && r_pt.len() == 2
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r#"SELECT "public"."g"."k" FROM "public"."g" WHERE 1=0 OFFSET $1"#, [], "prisma_false")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([48]) }] }, "prisma_false", "p_pf")?
+        assert s.execute_live(mut e, 0, "p_pf")?.results[0] is .Rows { rows: r_pf, .. } && r_pf.is_empty()
+        let _ = s.sync_live(mut e)?
+
+        check_portal_nan_and_float_in(mut s, mut e)?
+        check_portal_float_cast_rounding(mut s, mut e)?
+    }
+}
+
+priv fn check_portal_nan_and_float_in(mut s: Session, mut e: transactions.Engine)
+    needs { std.sys.Fs, std.sys.Clock, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+        // 9. PostgreSQL NaN ordering on smallint (< and <= NaN match every non-NULL row) and
+        // common-type parameter inference inside conjunctive IN lists (smallint + int4 -> int4, int4 + numeric -> numeric).
+        for (op_sql, expect_all) in [("<", true), ("<=", true), ("<>", true), ("=", false), (">", false), (">=", false)] {
+            let qname = "nan_$op_sql"
+            let _ = s.parse_live(mut e, "SELECT k FROM g WHERE c $op_sql $$1 ORDER BY k", [1700], qname)?
+            let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([78, 97, 78]) }] }, qname, "p_nan")?
+            let .Rows { rows: r_nan, .. } = s.execute_live(mut e, 0, "p_nan")?.results[0] else { fail NotFound {} }
+            if expect_all { assert r_nan == [[.Some("1")], [.Some("2")], [.Some("3")]] }
+            else { assert r_nan.is_empty() }
+            let _ = s.sync_live(mut e)?
+        }
+
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE c IN ($1, 100000) AND k = 1", [], "in_widen_int")?
+        assert s.resolve_live(mut e, .None, .{}, "in_widen_int")?.parameter_types == .Some([23])
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49, 48, 48, 48, 48, 48]) }] }, "in_widen_int", "p_iw1")?
+        assert s.execute_live(mut e, 0, "p_iw1")?.results[0] is .Rows { rows: r_iw1, .. } && r_iw1.is_empty()
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49]) }] }, "in_widen_int", "p_iw2")?
+        assert s.execute_live(mut e, 0, "p_iw2")?.results[0] is .Rows { rows: r_iw2, .. } && r_iw2 == [[.Some("1")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE a IN ($1, 10.0) AND k = 1", [], "in_widen_num")?
+        assert s.resolve_live(mut e, .None, .{}, "in_widen_num")?.parameter_types == .Some([1700])
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49, 48, 46, 53]) }] }, "in_widen_num", "p_in1")?
+        assert s.execute_live(mut e, 0, "p_in1")?.results[0] is .Rows { rows: r_in1, .. } && r_in1 == [[.Some("1")]]
+        let _ = s.sync_live(mut e)?
+
+        // 10. Lossy float8/float4 common-type IN comparisons on bigint/int4 columns match PostgreSQL rounding.
+        let _ = s.query_live(mut e, "INSERT INTO g VALUES(9007199254740993, 16777216, 1), (9007199254740994, 16777217, 1), (0, 0, 1)")?
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE k IN ($1, 9007199254740992) AND c = 1 ORDER BY k", [701], "in_f8")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([45, 48, 46, 48]) }] }, "in_f8", "p_f8")?
+        assert s.execute_live(mut e, 0, "p_f8")?.results[0] is .Rows { rows: r_f8, .. } &&
+            r_f8 == [[.Some("0")], [.Some("9007199254740993")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"SELECT a FROM g WHERE a IN ($1, 16777216) AND k = 9007199254740994", [700], "in_f4_miss")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([48]) }] }, "in_f4_miss", "p_f4m")?
+        assert s.execute_live(mut e, 0, "p_f4m")?.results[0] is .Rows { rows: r_f4m, .. } && r_f4m.is_empty()
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"SELECT a FROM g WHERE a IN ($1, 16777217) AND k = 9007199254740993", [700], "in_f4_hit")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([48]) }] }, "in_f4_hit", "p_f4h")?
+        assert s.execute_live(mut e, 0, "p_f4h")?.results[0] is .Rows { rows: r_f4h, .. } && r_f4h == [[.Some("16777216")]]
+        let _ = s.sync_live(mut e)?
+
+        // 11. Explicit parameter casts inside float8 IN lists and DML DELETE/UPDATE with float8 IN on integer PKs.
+        let _ = s.parse_live(mut e, r"SELECT k FROM g WHERE k IN ($1::int, $2) ORDER BY k", [701, 701], "in_cast_f8")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 2, values: [
+            .{ format: 0, bytes: .Some([49, 46, 50]) },
+            .{ format: 0, bytes: .Some([45, 49]) },
+        ] }, "in_cast_f8", "p_cf8")?
+        assert s.execute_live(mut e, 0, "p_cf8")?.results[0] is .Rows { rows: r_cf8, .. } && r_cf8 == [[.Some("1")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.query_live(mut e, "CREATE TABLE dml_in(id int PRIMARY KEY, v int); INSERT INTO dml_in VALUES(1, 10), (2, 20), (3, 30)")?
+        let _ = s.parse_live(mut e, r"UPDATE dml_in SET v = 99 WHERE id IN ($1, 2)", [701], "upd_f8_in")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49]) }] }, "upd_f8_in", "p_uf8")?
+        assert s.execute_live(mut e, 0, "p_uf8")?.results == [.Command("UPDATE 2")]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"DELETE FROM dml_in WHERE id IN ($1, 2)", [701], "del_f8_in")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49]) }] }, "del_f8_in", "p_df8")?
+        assert s.execute_live(mut e, 0, "p_df8")?.results == [.Command("DELETE 2")]
+        let _ = s.sync_live(mut e)?
+        assert s.query_live(mut e, "SELECT id, v FROM dml_in")?.results[0] is .Rows { rows: r_rem, .. } &&
+            r_rem == [[.Some("3"), .Some("30")]]
+}
+
+priv fn check_portal_float_cast_rounding(mut s: Session, mut e: transactions.Engine)
+    needs { std.sys.Fs, std.sys.Clock, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+        // 12. smallint primary-key DML with float8 IN and real::numeric 6-significant-digit rounding in IN predicates.
+        let _ = s.query_live(mut e, "CREATE TABLE sm_in(id smallint PRIMARY KEY, v int); INSERT INTO sm_in VALUES(1, 10), (2, 20), (3, 30)")?
+        let _ = s.parse_live(mut e, r"DELETE FROM sm_in WHERE id IN ($1, 2)", [701], "del_sm_f8")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49]) }] }, "del_sm_f8", "p_dsf8")?
+        assert s.execute_live(mut e, 0, "p_dsf8")?.results == [.Command("DELETE 2")]
+        let _ = s.sync_live(mut e)?
+        assert s.query_live(mut e, "SELECT id FROM sm_in")?.results[0] is .Rows { rows: r_sm_rem, .. } &&
+            r_sm_rem == [[.Some("3")]]
+
+        let _ = s.query_live(mut e, "CREATE TABLE real_num(id int PRIMARY KEY); INSERT INTO real_num VALUES(1234567), (1234570)")?
+        let _ = s.parse_live(mut e, r"SELECT id FROM real_num WHERE id IN ($1::numeric, 0)", [700], "sel_rn")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49, 50, 51, 52, 53, 54, 55]) }] }, "sel_rn", "p_rn")?
+        assert s.execute_live(mut e, 0, "p_rn")?.results[0] is .Rows { rows: r_rn, .. } && r_rn == [[.Some("1234570")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"DELETE FROM real_num WHERE id IN ($1::numeric, 0)", [700], "del_rn")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some([49, 50, 51, 52, 53, 54, 55]) }] }, "del_rn", "p_drn")?
+        assert s.execute_live(mut e, 0, "p_drn")?.results == [.Command("DELETE 1")]
+        let _ = s.sync_live(mut e)?
+        assert s.query_live(mut e, "SELECT id FROM real_num")?.results[0] is .Rows { rows: r_rn_rem, .. } &&
+            r_rn_rem == [[.Some("1234567")]]
+
+        // 13. Binary float8 -> numeric / bigint casts round the exact IEEE-754 value rather than shortest Ryū text.
+        let _ = s.query_live(mut e, "CREATE TABLE f8_num(id bigint PRIMARY KEY); INSERT INTO f8_num VALUES(1000000000000010000), (1000000000000014976), (1000000000000015000), (1000000000000020000)")?
+        let f8_bytes: Vec<u8> = []
+        f8_bytes.push_str("1000000000000014976")
+        let _ = s.parse_live(mut e, r"SELECT id FROM f8_num WHERE id IN ($1::numeric, 0)", [701], "sel_f8n")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some(f8_bytes.clone()) }] }, "sel_f8n", "p_sf8n")?
+        assert s.execute_live(mut e, 0, "p_sf8n")?.results[0] is .Rows { rows: r_sf8n, .. } &&
+            r_sf8n == [[.Some("1000000000000010000")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"DELETE FROM f8_num WHERE id IN ($1::numeric, 0)", [701], "del_f8n")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some(f8_bytes.clone()) }] }, "del_f8n", "p_df8n")?
+        assert s.execute_live(mut e, 0, "p_df8n")?.results == [.Command("DELETE 1")]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"DELETE FROM f8_num WHERE id IN ($1::bigint, 0)", [701], "del_f8i")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some(f8_bytes) }] }, "del_f8i", "p_df8i")?
+        assert s.execute_live(mut e, 0, "p_df8i")?.results == [.Command("DELETE 1")]
+        let _ = s.sync_live(mut e)?
+        assert s.query_live(mut e, "SELECT id FROM f8_num ORDER BY id")?.results[0] is .Rows { rows: r_f8_rem, .. } &&
+            r_f8_rem == [[.Some("1000000000000015000")], [.Some("1000000000000020000")]]
+
+        // Binary-format (format = 1) float8 Bind on the same rounding-sensitive SELECT and DELETE cases.
+        let _ = s.query_live(mut e, "INSERT INTO f8_num VALUES(1000000000000010000), (1000000000000014976)")?
+        let f8_bin: Vec<u8> = []
+        f8_bin.push_u64_be((1000000000000014976.0f64).to_bits())
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 1, bytes: .Some(f8_bin.clone()) }] }, "sel_f8n", "p_sf8n_bin")?
+        assert s.execute_live(mut e, 0, "p_sf8n_bin")?.results[0] is .Rows { rows: r_sf8n_bin, .. } &&
+            r_sf8n_bin == [[.Some("1000000000000010000")]]
+        let _ = s.sync_live(mut e)?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 1, bytes: .Some(f8_bin.clone()) }] }, "del_f8n", "p_df8n_bin")?
+        assert s.execute_live(mut e, 0, "p_df8n_bin")?.results == [.Command("DELETE 1")]
+        let _ = s.sync_live(mut e)?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 1, bytes: .Some(f8_bin) }] }, "del_f8i", "p_df8i_bin")?
+        assert s.execute_live(mut e, 0, "p_df8i_bin")?.results == [.Command("DELETE 1")]
+        let _ = s.sync_live(mut e)?
+        assert s.query_live(mut e, "SELECT id FROM f8_num ORDER BY id")?.results[0] is .Rows { rows: r_f8_bin_rem, .. } &&
+            r_f8_bin_rem == [[.Some("1000000000000015000")], [.Some("1000000000000020000")]]
+
+        // 14. Text-format float4 input rounds directly to IEEE-754 binary32 without f64 double-rounding.
+        let _ = s.query_live(mut e, "CREATE TABLE f4_mid(id bigint PRIMARY KEY); INSERT INTO f4_mid VALUES(16777216), (16777218)")?
+        let f4_text: Vec<u8> = []
+        f4_text.push_str("16777217.0000000001")
+        let _ = s.parse_live(mut e, r"SELECT id FROM f4_mid WHERE id IN ($1::bigint, 0)", [700], "sel_f4m")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some(f4_text.clone()) }] }, "sel_f4m", "p_sf4m")?
+        assert s.execute_live(mut e, 0, "p_sf4m")?.results[0] is .Rows { rows: r_sf4m, .. } &&
+            r_sf4m == [[.Some("16777218")]]
+        let _ = s.sync_live(mut e)?
+        let _ = s.parse_live(mut e, r"DELETE FROM f4_mid WHERE id IN ($1::bigint, 0)", [700], "del_f4m")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some(f4_text) }] }, "del_f4m", "p_df4m")?
+        assert s.execute_live(mut e, 0, "p_df4m")?.results == [.Command("DELETE 1")]
+        let _ = s.sync_live(mut e)?
+        assert s.query_live(mut e, "SELECT id FROM f4_mid")?.results[0] is .Rows { rows: r_f4m_rem, .. } &&
+            r_f4m_rem == [[.Some("16777216")]]
+
+        // 15. float8 -> real ($1::real) narrows the exact IEEE-754 binary64 value (1 + 2^-24 -> 1) rather than re-parsing Ryū text as f32.
+        let _ = s.query_live(mut e, "CREATE TABLE f8_to_f4(id int PRIMARY KEY); INSERT INTO f8_to_f4 VALUES(1), (2)")?
+        let f8_mid_txt: Vec<u8> = []
+        f8_mid_txt.push_str("1.0000000596046448")
+        let _ = s.parse_live(mut e, r"SELECT id FROM f8_to_f4 WHERE id IN ($1::real, 0)", [701], "sel_f8_f4")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some(f8_mid_txt.clone()) }] }, "sel_f8_f4", "p_sf8f4")?
+        assert s.execute_live(mut e, 0, "p_sf8f4")?.results[0] is .Rows { rows: r_sf8f4, .. } &&
+            r_sf8f4 == [[.Some("1")]]
+        let _ = s.sync_live(mut e)?
+
+        let _ = s.parse_live(mut e, r"DELETE FROM f8_to_f4 WHERE id IN ($1::real, 0)", [701], "del_f8_f4")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 0, bytes: .Some(f8_mid_txt) }] }, "del_f8_f4", "p_df8f4")?
+        assert s.execute_live(mut e, 0, "p_df8f4")?.results == [.Command("DELETE 1")]
+        let _ = s.sync_live(mut e)?
+        assert s.query_live(mut e, "SELECT id FROM f8_to_f4")?.results[0] is .Rows { rows: r_f8f4_rem, .. } &&
+            r_f8f4_rem == [[.Some("2")]]
+
+        let _ = s.query_live(mut e, "INSERT INTO f8_to_f4 VALUES(1)")?
+        let f8_mid_bin: Vec<u8> = []
+        f8_mid_bin.push_u64_be((1.0000000596046448f64).to_bits())
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 1, values: [.{ format: 1, bytes: .Some(f8_mid_bin) }] }, "del_f8_f4", "p_df8f4_bin")?
+        assert s.execute_live(mut e, 0, "p_df8f4_bin")?.results == [.Command("DELETE 1")]
+        let _ = s.sync_live(mut e)?
+        assert s.query_live(mut e, "SELECT id FROM f8_to_f4")?.results[0] is .Rows { rows: r_f8f4_bin_rem, .. } &&
+            r_f8f4_bin_rem == [[.Some("2")]]
+}

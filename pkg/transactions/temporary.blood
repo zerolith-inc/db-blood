@@ -1,8 +1,21 @@
 namespace transactions
 
+priv struct TempRow {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    prev: u64 = NO_LINK,
+    next: u64 = NO_LINK,
+}
+
 // Session storage never shares the branch keyspace. Only relation OIDs
 // use the shared allocator. No temporary key can reach publish_ranges or WAL.
-pub struct Temporary { priv rows: std.BTreeMap<Vec<u8>, Vec<u8>> = std.BTreeMap.new() }
+pub struct Temporary {
+    priv rows: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new(),
+    priv items: Vec<TempRow> = [],
+    priv head: u64 = NO_LINK,
+    priv tail: u64 = NO_LINK,
+    priv free: Vec<u64> = [],
+}
 pub fn Temporary.new() -> Temporary { .{} }
 
 priv struct PrivateView {
@@ -14,14 +27,69 @@ priv struct PrivateView {
     selected: bool = false, advanced: bool = false,
 }
 
+priv fn put_temporary(mut data: Temporary, move key: Vec<u8>, move bytes: Vec<u8>) {
+    if data.rows.get_cloned(key) is .Some(slot) {
+        data.items[slot].value = move bytes
+        return
+    }
+    let next = seek_link(data.rows, key)
+    let prev = if next == NO_LINK { data.tail } else { data.items[next].prev }
+    let slot = data.free.pop() ?? data.items.len()
+    let row = TempRow { key: key.clone(), value: move bytes, prev, next }
+    if slot == data.items.len() { data.items.push(move row) } else { data.items[slot] = move row }
+    if prev == NO_LINK { data.head = slot } else { data.items[prev].next = slot }
+    if next == NO_LINK { data.tail = slot } else { data.items[next].prev = slot }
+    data.rows.insert(move key, slot)
+}
+
+priv fn remove_temporary(mut data: Temporary, key: Vec<u8>) {
+    let .Some(slot) = data.rows.remove(key) else { return }
+    let prev = data.items[slot].prev
+    let next = data.items[slot].next
+    if prev == NO_LINK { data.head = next } else { data.items[prev].next = next }
+    if next == NO_LINK { data.tail = prev } else { data.items[next].prev = prev }
+    data.items[slot] = .{ key: [], value: [] }
+    data.free.push(slot)
+}
+
+priv fn temp_start_slot(base: Temporary, lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) -> u64 {
+    if base.rows.is_empty() { return NO_LINK }
+    if upper is .Some(end) && std.bytes.cmp(lower, end) != .Less { return NO_LINK }
+    if !reverse {
+        let slot = if lower.is_empty() { base.head } else { seek_link(base.rows, lower) }
+        if slot != NO_LINK && upper is .Some(end) && std.bytes.cmp(base.items[slot].key, end) != .Less {
+            return NO_LINK
+        }
+        return slot
+    }
+    let slot = if upper is .Some(end) {
+        let next = seek_link(base.rows, end)
+        if next == NO_LINK { base.tail } else { base.items[next].prev }
+    } else { base.tail }
+    if slot != NO_LINK && std.bytes.cmp(base.items[slot].key, lower) == .Less { return NO_LINK }
+    slot
+}
+
+priv fn step_temp_slot(base: Temporary, slot: u64, lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) -> u64 {
+    let next = if reverse { base.items[slot].prev } else { base.items[slot].next }
+    if next == NO_LINK { return NO_LINK }
+    if reverse {
+        if std.bytes.cmp(base.items[next].key, lower) == .Less { return NO_LINK }
+    } else if upper is .Some(end) && std.bytes.cmp(base.items[next].key, end) != .Less {
+        return NO_LINK
+    }
+    next
+}
+
 priv fn temporary_value(view: PrivateView, key: Vec<u8>, before: u64) -> Option<Vec<u8>> {
     if last_edit(view.edits, key, before) is .Some(pos) { return view.edits.entries[pos].value.clone() }
-    view.base.rows.get_cloned(key)
+    let slot = view.base.rows.get_cloned(key)?
+    .Some(view.base.items[slot].value.clone())
 }
 
 priv fn Temporary.apply(mut data: Temporary, move change: types.Change) {
-    if move change.value is .Some(bytes) { data.rows.insert(move change.key, move bytes) }
-    else { let _ = data.rows.remove(change.key) }
+    if move change.value is .Some(bytes) { put_temporary(mut data, move change.key, move bytes) }
+    else { remove_temporary(mut data, change.key) }
 }
 
 priv fn temporary_scan(view: PrivateView, lower: Vec<u8>, upper: Option<Vec<u8>>) -> Vec<types.Change> {
@@ -29,24 +97,27 @@ priv fn temporary_scan(view: PrivateView, lower: Vec<u8>, upper: Option<Vec<u8>>
         .Some(key) => .Excluded(key.clone()),
         .None => .Unbounded,
     }
+    if upper is .Some(end) && std.bytes.cmp(lower, end) != .Less { return [] }
     // Collect offsets only. A shadowed base row and a deleted edit
     // never need to be copied into an intermediate tree.
     let edits: Vec<u64> = []
     if view.visible != 0 {
-        view.edits.places.for_each_range(.Included(lower.clone()), hi) { _, positions =>
-            if visible_position(positions, view.visible) is .Some(pos) { edits.push(pos) }
+        view.edits.places.for_each_range(.Included(lower.clone()), hi) { _, key_slot =>
+            if visible_position(view.edits.keys[key_slot].positions, view.visible) is .Some(pos) {
+                edits.push(pos)
+            }
         }
     }
     let rows: Vec<types.Change> = []
     let at = 0u64
-    view.base.rows.for_each_range(.Included(lower.clone()), hi) { key, value =>
+    view.base.rows.for_each_range(.Included(lower.clone()), hi) { key, base_slot =>
         while at < edits.len() && view.edits.entries[edits[at]].key < key {
             let edit = view.edits.entries[edits[at]]
             if edit.value.is_some() { rows.push(edit.clone()) }
             at += 1
         }
         if at == edits.len() || view.edits.entries[edits[at]].key != key {
-            rows.push(.{ key: key.clone(), value: .Some(value.clone()) })
+            rows.push(.{ key: key.clone(), value: .Some(view.base.items[base_slot].value.clone()) })
         }
     }
     for j in at..edits.len() {
