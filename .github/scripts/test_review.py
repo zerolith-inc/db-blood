@@ -772,44 +772,53 @@ class ReviewTest(unittest.TestCase):
             expected_bytes = "".join(["line 0 feat\n", *base_lines[1:-1], "line 9 main\n"]).encode("utf-8")
             expected_hash = hashlib.sha256(expected_bytes).hexdigest()
 
-            # 1) Clean git merge AND clean git rebase work under BOTH 4-arg (%O %A %B %P) AND 7-arg (%O %A %B %P %S %X %Y)!
-            for idx, drv_cfg in enumerate((f"{driver_path} %O %A %B %P", f"{driver_path} %O %A %B %P %S %X %Y")):
-                g("config", "merge.ael-pins.driver", drv_cfg)
-                g("checkout", "-q", "-b", f"merge-clean-{idx}", main_sha)
-                mg_clean = g("merge", "--no-edit", feat_sha, check=False)
-                self.assertEqual(mg_clean.returncode, 0, mg_clean.stderr)
-                pins_merged = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
-                self.assertEqual(
-                    pins_merged["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
-                    expected_hash,
-                )
+            # 1) Clean git merge, clean git rebase, clean `git cherry-pick -s`, AND `git cherry-pick` during a
+            # paused interactive rebase all recompute the combined file hash deterministically via %S %X %Y!
+            g("checkout", "-q", "-b", "merge-clean", main_sha)
+            mg_clean = g("merge", "--no-edit", feat_sha, check=False)
+            self.assertEqual(mg_clean.returncode, 0, mg_clean.stderr)
+            pins_merged = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
+            self.assertEqual(
+                pins_merged["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
+                expected_hash,
+            )
 
-                g("checkout", "-q", "-b", f"rebase-clean-{idx}", feat_sha)
-                rb = g("rebase", "main", check=False)
-                self.assertEqual(rb.returncode, 0, rb.stderr)
-                pins_rebased = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
-                self.assertEqual(
-                    pins_rebased["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
-                    expected_hash,
-                )
+            g("checkout", "-q", "-b", "rebase-clean", feat_sha)
+            rb = g("rebase", "main", check=False)
+            self.assertEqual(rb.returncode, 0, rb.stderr)
+            pins_rebased = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
+            self.assertEqual(
+                pins_rebased["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
+                expected_hash,
+            )
 
-            # 2) Single-commit cherry-pick of non-tip commit `feat_sha` recomputes hash under 4-arg %O %A %B %P,
-            # AND POSIX `ps` fallback works when `/proc` is absent (macOS parity)!
-            g("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P")
-            g("checkout", "-q", "-b", "cherry-clean", main_sha)
-            cp_clean = g("cherry-pick", feat_sha, check=False)
+            g("checkout", "-q", "-b", "cherry-signoff", main_sha)
+            cp_clean = g("cherry-pick", "-s", feat_sha, check=False)
             self.assertEqual(cp_clean.returncode, 0, cp_clean.stderr)
             pins_cp = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
             self.assertEqual(
                 pins_cp["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
                 expected_hash,
             )
-            mod_drv = runpy.run_path(str(driver_path))
-            ppid_ps, argv_ps = mod_drv["process_parent_and_argv"](os.getpid(), use_proc=False)
-            self.assertGreater(ppid_ps, 0)
-            self.assertTrue(len(argv_ps) >= 1)
 
-            # 3) Under 4-arg %O %A %B %P, raw `git merge-tree HEAD B` MUST NOT use a stale `.git/MERGE_HEAD`!
+            # Paused interactive rebase editing an unrelated commit A while cherry-picking B (`feat_sha`).
+            g("checkout", "-q", "-b", "paused-rb", base_sha)
+            (repo / "pkg/unrelated.txt").write_text("paused\n", encoding="utf-8")
+            g("add", "pkg/unrelated.txt")
+            g("commit", "-q", "-m", "edit A")
+            rb_env = dict(env, GIT_SEQUENCE_EDITOR="sed -i s/^pick/edit/")
+            subprocess.run(["git", "-C", str(repo), "rebase", "-i", main_sha], check=True, capture_output=True, text=True, env=rb_env)
+            cp_during_rb = g("cherry-pick", feat_sha, check=False)
+            self.assertEqual(cp_during_rb.returncode, 0, cp_during_rb.stderr)
+            pins_during_rb = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
+            self.assertEqual(
+                pins_during_rb["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
+                expected_hash,
+            )
+            g("rebase", "--abort")
+
+            # 2) Raw `git merge-tree --name-only` with stale `.git/MERGE_HEAD` MUST ignore stale `MERGE_HEAD` and
+            # leave `.ael/ael.pins` itself among the conflicted paths when `.ael/spec.k` conflicts!
             g("checkout", "-q", "-b", "stale-merge-host", base_sha)
             (repo / ".ael/spec.k").write_text('import ael\nstatement = "host"\n', encoding="utf-8")
             (repo / "pkg/shared_tests.blood").write_text("".join(main_lines), encoding="utf-8")
@@ -830,13 +839,15 @@ class ReviewTest(unittest.TestCase):
             g("checkout", "-q", host_sha)
             (repo / ".git/MERGE_HEAD").write_text(branch_a_sha + "\n", encoding="utf-8")
             try:
-                mt_stale = g("merge-tree", "--write-tree", "HEAD", branch_b_sha, check=False)
+                mt_stale = g("merge-tree", "--write-tree", "--name-only", "HEAD", branch_b_sha, check=False)
                 self.assertNotEqual(mt_stale.returncode, 0)
+                stale_conflicts = [line.strip() for line in mt_stale.stdout.splitlines()[1:] if line.strip()]
+                self.assertIn(".ael/spec.k", stale_conflicts)
+                self.assertIn(".ael/ael.pins", stale_conflicts)
             finally:
                 (repo / ".git/MERGE_HEAD").unlink(missing_ok=True)
 
-            # 4) `git cherry-pick -m 2` of a merge commit whose 2 parents share identical pins but differ in
-            # `.ael/spec.k` MUST select parent 2 and fail closed on the `.ael/spec.k` conflict!
+            # 3) Multi-parent `git cherry-pick -m 1 -m 2` MUST fail closed (`exit 1`) leaving `.ael/ael.pins` unmerged!
             g("checkout", "-q", "-b", "mp1", base_sha)
             (repo / ".ael/spec.k").write_text('import ael\nstatement = "mp1"\n', encoding="utf-8")
             g("commit", "-q", "-am", "mp1 spec")
@@ -854,19 +865,16 @@ class ReviewTest(unittest.TestCase):
             g("commit", "-q", "-m", "merge mp2 into mp1")
             merge_commit_sha = g("rev-parse", "HEAD").stdout.strip()
 
-            for idx, drv_cfg in enumerate((f"{driver_path} %O %A %B %P", f"{driver_path} %O %A %B %P %S %X %Y")):
-                g("config", "merge.ael-pins.driver", drv_cfg)
-                g("checkout", "-q", "-b", f"cp-m2-target-{idx}", base_sha)
-                (repo / ".ael/spec.k").write_text('import ael\nstatement = "mp1"\n', encoding="utf-8")
-                (repo / "pkg/shared_tests.blood").write_text("".join(main_lines), encoding="utf-8")
-                subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
-                g("commit", "-q", "-am", "target matching mp1 spec, conflicting with mp2->merged-spec")
-                cp_m2 = g("cherry-pick", "-m", "2", merge_commit_sha, check=False)
-                self.assertNotEqual(cp_m2.returncode, 0)
-                unmerged_m2 = g("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
-                self.assertIn(".ael/spec.k", unmerged_m2)
-                self.assertIn(".ael/ael.pins", unmerged_m2)
-                g("cherry-pick", "--abort")
+            g("checkout", "-q", "-b", "cp-m2-target", base_sha)
+            (repo / ".ael/spec.k").write_text('import ael\nstatement = "mp1"\n', encoding="utf-8")
+            (repo / "pkg/shared_tests.blood").write_text("".join(main_lines), encoding="utf-8")
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
+            g("commit", "-q", "-am", "target matching mp1 spec")
+            cp_m2 = g("cherry-pick", "-m", "1", "-m", "2", merge_commit_sha, check=False)
+            self.assertNotEqual(cp_m2.returncode, 0)
+            unmerged_m2 = g("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+            self.assertIn(".ael/ael.pins", unmerged_m2)
+            g("cherry-pick", "--abort")
 
             # 4) Two-commit incoming branch where commit 1 edits .ael/spec.k without changing pins and
             # commit 2 changes pins MUST use true merge-base and fail closed on conflicting .ael/spec.k!
@@ -924,7 +932,7 @@ class ReviewTest(unittest.TestCase):
             rg("init", "-q", "-b", "main")
             rg("config", "user.email", "test@example.com")
             rg("config", "user.name", "Test")
-            rg("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P")
+            rg("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P %S %X %Y")
             (rrepo / ".gitattributes").write_text(".ael/ael.pins merge=ael-pins\n", encoding="utf-8")
             (rrepo / ".ael").mkdir()
             shutil.copyfile(".ael/kcl.mod", rrepo / ".ael/kcl.mod")
