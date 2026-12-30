@@ -5,6 +5,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
+# These probes include cold builds, failover or real-time expiry schedules.
+# Submit them first so short SQL comparisons can fill the remaining slots.
+LONG_PROBES = {"formal/ha_server.py", "formal/single_server.py",
+               "formal/negative/blood_rules.py", "formal/negative/quorum_failure.py",
+               "formal/s3_restore.py"}
+
+
 def run_case(line):
     command = line.split("\t")[1]
     return subprocess.run([sys.executable, "-I", "-B", *command.split()],
@@ -31,7 +38,10 @@ def main(*groups):
     lines = [line for cases in selected.values() for line in cases]
     failed = []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for line, result in zip(lines, pool.map(run_case, lines), strict=True):
+        order = sorted(lines, key=lambda line: line.split()[1] not in LONG_PROBES)
+        pending = {line: pool.submit(run_case, line) for line in order}
+        for line in lines:
+            result = pending.pop(line).result()
             print(f"Python running: {line}", flush=True)
             sys.stdout.buffer.write(result.stdout)
             if result.stdout and not result.stdout.endswith(b"\n"):
