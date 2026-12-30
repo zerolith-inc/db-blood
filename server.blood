@@ -354,157 +354,13 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine, in_batch: bool = fal
     send_reply(mut c, reply)?
 }
 
-priv fn ascii_prefix_ignore_case(bytes: [u8], word: str) -> bool {
-    let target = std.bytes.of_str(word)
-    if bytes.len() < target.len() { return false }
-    for i in 0..target.len() {
-        let b = bytes[i]
-        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-        if lower != target[i] { return false }
-    }
-    bytes.len() == target.len() || !(bytes[target.len()] >= 'A' && bytes[target.len()] <= 'Z') &&
-        !(bytes[target.len()] >= 'a' && bytes[target.len()] <= 'z') &&
-        !(bytes[target.len()] >= '0' && bytes[target.len()] <= '9') &&
-        bytes[target.len()] != '_'
-}
-
-priv fn contains_ascii_ci(bytes: [u8], needle: str) -> bool {
-    let target = std.bytes.of_str(needle)
-    if target.is_empty() || bytes.len() < target.len() { return false }
-    let limit = bytes.len() - target.len() + 1
-    for i in 0..limit {
-        let matched = for j in 0..target.len() {
-            let b = bytes[i + j]
-            let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-            if lower != target[j] { break false }
-        } else { true }
-        if matched { return true }
-    }
-    false
-}
-
-priv fn skip_block_comment(body: [u8], mut pos: u64) -> bool {
-    let depth = 1u64
-    pos += 2
-    while pos + 1 < body.len() && depth > 0 {
-        if body[pos] == '/' && body[pos + 1] == '*' {
-            depth += 1
-            pos += 2
-            continue
-        }
-        if body[pos] == '*' && body[pos + 1] == '/' {
-            depth -= 1
-            pos += 2
-            continue
-        }
-        pos += 1
-    }
-    depth == 0
-}
-
-priv fn skip_sql_trivia(body: [u8], mut pos: u64, allow_semicolon: bool) -> bool {
-    while pos < body.len() {
-        if std.bytes.is_space(body[pos]) || (allow_semicolon && body[pos] == ';') { pos += 1; continue }
-        if pos + 1 < body.len() && body[pos] == '-' && body[pos + 1] == '-' {
-            pos += 2
-            while pos < body.len() && body[pos] != '\n' && body[pos] != '\r' { pos += 1 }
-            continue
-        }
-        if pos + 1 < body.len() && body[pos] == '/' && body[pos + 1] == '*' {
-            if !skip_block_comment(body, mut pos) { return false }
-            continue
-        }
-        break
-    }
-    true
-}
-
 // Continue an open group-commit batch only for a single-statement Simple Query
-// whose commit is guaranteed to defer, preventing any mid-query synchronous
-// publication from overtaking earlier deferred transactions.
-priv fn single_deferrable_query(c: Client, e: transactions.Engine) -> bool {
-    let view = c.input.view_of()
-    if view.len() < 6 || view[0] != 'Q' { return false }
-    let size = std.bytes.load_u32_be(view, 1).to_u64()
-    if size < 5 || 1 + size > view.len() || view[size] != 0 { return false }
-    let body = view[5..size]
-    let pos = 0u64
-    if !skip_sql_trivia(body, mut pos, false) { return false }
-    if pos >= body.len() || body[pos] == ';' { return false }
-    let start = pos
-    let p = start
-    let end = body.len()
-    while p < body.len() {
-        let ch = body[p]
-        if ch == '\'' {
-            if p > start && (body[p - 1] == 'e' || body[p - 1] == 'E') { return false }
-            p += 1
-            while p < body.len() {
-                if body[p] == '\'' {
-                    p += 1
-                    if p < body.len() && body[p] == '\'' { p += 1; continue }
-                    break
-                }
-                p += 1
-            }
-            continue
-        }
-        if ch == '"' {
-            p += 1
-            while p < body.len() {
-                if body[p] == '"' {
-                    p += 1
-                    if p < body.len() && body[p] == '"' { p += 1; continue }
-                    break
-                }
-                p += 1
-            }
-            continue
-        }
-        if ch == '$' {
-            if !(p + 1 < body.len() && body[p + 1] >= '0' && body[p + 1] <= '9') { return false }
-            p += 1
-            continue
-        }
-        if p + 1 < body.len() && ch == '-' && body[p + 1] == '-' {
-            p += 2
-            while p < body.len() && body[p] != '\n' && body[p] != '\r' { p += 1 }
-            continue
-        }
-        if p + 1 < body.len() && ch == '/' && body[p + 1] == '*' {
-            if !skip_block_comment(body, mut p) { return false }
-            continue
-        }
-        if ch == ';' {
-            end = p
-            if !skip_sql_trivia(body, mut p, true) || p != body.len() { return false }
-            break
-        }
-        p += 1
-    }
-    let stmt = body[start..end]
-    if c.session.in_transaction() {
-        if !c.session.can_defer_explicit_commit(e) { return false }
-        let kw_len = if ascii_prefix_ignore_case(stmt, "commit") { 6u64 }
-            else if ascii_prefix_ignore_case(stmt, "end") { 3u64 }
-            else { return false }
-        let rest_pos = kw_len
-        if !skip_sql_trivia(stmt, mut rest_pos, false) { return false }
-        if rest_pos == stmt.len() { return true }
-        let tail = stmt[rest_pos..]
-        let mod_len = if ascii_prefix_ignore_case(tail, "transaction") { 11u64 }
-            else if ascii_prefix_ignore_case(tail, "work") { 4u64 }
-            else { return false }
-        let end_pos = mod_len
-        if !skip_sql_trivia(tail, mut end_pos, false) { return false }
-        return end_pos == tail.len()
-    }
-    if !c.session.allows_deferred_dml() { return false }
-    if contains_ascii_ci(stmt, "nextval") || contains_ascii_ci(stmt, "setval") { return false }
-    for kw in ["insert", "update", "delete", "merge"] {
-        if ascii_prefix_ignore_case(stmt, kw) { return true }
-    }
-    false
+// whose commit is guaranteed to defer, classifying buffered SQL through the
+// executor's cached parser path.
+priv fn can_join_commit_batch(mut c: Client, e: transactions.Engine) -> bool
+    needs { parser.PgQuery } {
+    let .Ok(.Some((.Query(sql), _))) = try pgwire.decode(c.input.view_of()) else { return false }
+    c.session.can_join_commit_batch(e, sql)
 }
 
 priv fn apply_deferred_reply(mut c: Client, move outcome: executor.DeferredReply) fails { pgwire.Error } {
@@ -1312,7 +1168,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 let k_view = clients[k].input.view_of()
                 if next_branch != first_branch || clients[k].session.branch_id() != first_client_branch ||
                     !(clients[k].query is .Idle) || clients[k].meter.is_some() ||
-                    pgwire.buffered_query_size(k_view).is_none() || !single_deferrable_query(clients[k], engine) {
+                    pgwire.buffered_query_size(k_view).is_none() || !can_join_commit_batch(mut clients[k], engine) {
                     break
                 }
                 current_expired = next_expired

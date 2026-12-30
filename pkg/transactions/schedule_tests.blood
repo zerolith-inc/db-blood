@@ -351,6 +351,68 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             assert e.reserve_shared(tx_after, 12, [77], 1, 1000, 0)? == .Some(5)
             assert e.reserve_shared(tx_after, 12, [78], 1, 1000, 0)? == .Some(1)
             e.abort(tx_after)?
+
+            // 6. Calling commit_batch with queued IDs in reverse order [B, A] still publishes
+            // A's counter+rows before B's counter+rows, preserves QueuedCommit actors, and
+            // enforces credential expiry checks while preserving shared counter allocations.
+            let actor_a = branches.Actor { principal: "alice" }
+            let actor_b = branches.Actor { principal: "bob" }
+            e.set_counter_staging(true)
+            let tx_rev_a = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_rev_a, 12)?
+                assert e.reserve_shared(tx_rev_a, 12, [88], 1, 1000, 0)? == .Some(0)
+                put(mut e, tx_rev_a, 71, 11)?
+                e.end_statement(tx_rev_a)?
+            }?
+            e.enqueue_commit(tx_rev_a, 12, .Some(actor_a.clone()))?
+            let tx_rev_b = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_rev_b, 12)?
+                assert e.reserve_shared(tx_rev_b, 12, [88], 1, 1000, 0)? == .Some(1)
+                put(mut e, tx_rev_b, 72, 22)?
+                e.end_statement(tx_rev_b)?
+            }?
+            e.enqueue_commit(tx_rev_b, 12, .Some(actor_b.clone()))?
+            e.set_counter_staging(false)
+            let before_rev = e.version()?
+            // Submit in reverse order [B, A] with actor = .None on CommitItem.
+            let rev_outcomes = e.commit_batch(12, [.{ id: tx_rev_b }, .{ id: tx_rev_a }])?
+            // A commits at before_rev + 2 (counter at +1, rows at +2); B commits at before_rev + 4.
+            let v_a = before_rev + 2
+            let v_b = before_rev + 4
+            assert rev_outcomes == [.Ok(.Published(v_b)), .Ok(.Published(v_a))]
+            let (va_access, _) = e.history(12, .Branch { id: 0, at: .Version(v_a) })?
+            let ha = e.begin_history(va_access, 12)?
+            e.start_at(ha, 12)?
+            assert e.get(ha, [88])? == .Some([0, 0, 0, 0, 0, 0, 0, 1])
+            assert e.get(ha, [71])? == .Some([11])
+            assert e.get(ha, [72])?.is_none()
+            e.abort(ha)?
+            e.finish_history(va_access)?
+            let act_log = e.activity(12, before_rev, 10)?
+            assert act_log.len() == 2
+            assert act_log[0].actor == actor_a
+            assert act_log[1].actor == actor_b
+
+            // Direct commit_batch on a queued commit with an expired/withdrawn credential
+            // rejects with CredentialExpired while keeping its shared sequence advance durable.
+            e.set_counter_staging(true)
+            let tx_exp = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_exp, 12)?
+                assert e.reserve_shared(tx_exp, 12, [88], 1, 1000, 0)? == .Some(2)
+                put(mut e, tx_exp, 73, 33)?
+                e.end_statement(tx_exp)?
+            }?
+            e.enqueue_commit(tx_exp, 12, .Some(actor_a), .Some(999999))?
+            e.set_counter_staging(false)
+            assert e.commit_batch(12, [.{ id: tx_exp }])? == [.Err(.CredentialExpired)]
+            let tx_post_exp = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.start_at(tx_post_exp, 12)?
+            assert e.get(tx_post_exp, [73])?.is_none()
+            assert e.reserve_shared(tx_post_exp, 12, [88], 1, 1000, 0)? == .Some(3)
+            e.abort(tx_post_exp)?
         }
         std.sim.Disk.crash(0)
         let e = open_store(.Recover)?
@@ -359,11 +421,15 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
         e.start_at(tx, 13)?
         assert e.get(tx, [77])? == .Some([0, 0, 0, 0, 0, 0, 0, 6])
         assert e.get(tx, [78])? == .Some([0, 0, 0, 0, 0, 0, 0, 2])
+        assert e.get(tx, [88])? == .Some([0, 0, 0, 0, 0, 0, 0, 4])
         assert e.get(tx, [1])? == .Some([101])
         assert e.get(tx, [2])? == .Some([102])
         assert e.get(tx, [3])?.is_none()
         assert e.get(tx, [4])? == .Some([104])
         assert e.get(tx, [5])? == .Some([105])
+        assert e.get(tx, [71])? == .Some([11])
+        assert e.get(tx, [72])? == .Some([22])
+        assert e.get(tx, [73])?.is_none()
         e.abort(tx)?
     }
 }

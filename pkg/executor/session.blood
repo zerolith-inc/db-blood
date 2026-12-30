@@ -386,6 +386,44 @@ pub fn Session.allows_deferred_dml(s: Session) -> bool {
     default_level(s) != "serializable" && setting(s, "default_transaction_read_only") != .Some("on")
 }
 
+// Classify a queued Simple Query through the real SQL parser and cache its AST
+// so eligible single-statement commits and DML avoid both parallel recognition
+// rules and a second parse on dispatch.
+pub fn Session.can_join_commit_batch(mut s: Session, e: transactions.Engine, sql: str) -> bool
+    needs { parser.PgQuery } {
+    if s.discard || s.pending.is_some() || s.implicit_executed() { return false }
+    let in_tx = s.in_transaction()
+    if in_tx {
+        if !s.can_defer_explicit_commit(e) { return false }
+    } else if !s.allows_deferred_dml() {
+        return false
+    }
+    let statements = match take_syntax(mut s.syntax, sql, .None) {
+        .Some(cached) => cached,
+        .None => match try parser.located(sql) {
+            .Ok(parsed) => parsed,
+            .Err(_) => return false,
+        },
+    }
+    let eligible = if statements.len() != 1 {
+        false
+    } else {
+        let located = statements[0]
+        if located.tracking || located.locking.is_some() || located.savepoint.is_some() {
+            false
+        } else if in_tx {
+            located.statement is .Commit
+        } else {
+            located.statement is .Insert { .. } || located.statement is .Update { .. } ||
+                located.statement is .Delete { .. } || located.statement is .Merge(_, _, _)
+        }
+    }
+    if (eligible && sql.len() <= 65536) || sql.len() <= 4096 {
+        s.syntax = .Some(.{ source: .None, sql: sql.clone(), statements })
+    }
+    eligible
+}
+
 pub fn Session.set_defer_commit(mut s: Session, enabled: bool) { s.defer_commit = enabled }
 
 pub fn Session.has_deferred_commit(s: Session) -> bool { s.deferred.is_some() }
@@ -818,8 +856,12 @@ priv fn resume_at(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>
 }
 
 priv fn validate_commit(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending, mut results: Vec<Output>)
-    -> bool needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    -> bool needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     if s.settings.refs.pending.is_empty() { return true }
+    if s.tx != 0 && e.has_pending_shared(s.tx) {
+        e.flush_tx_counters(s.tx, now)?
+    }
     let error: Diagnostic = try {
         check_references(mut e, s.tx, now, mut s.settings.refs)?
         return true
@@ -1582,6 +1624,9 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             // The last statement is only complete after implicit commit.
             let end = seconds(fixed)
             if !s.settings.refs.pending.is_empty() {
+                if s.tx != 0 && e.has_pending_shared(s.tx) {
+                    e.flush_tx_counters(s.tx, now)?
+                }
                 observe_dispatch(mut s, mut e, end)?
                 batch.at = i
                 batch.completing = .Some(output.clone())
@@ -1589,6 +1634,10 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             }
             let pinned_read = !(s.isolation == "serializable" && s.target is .Live(_)) &&
                 output_fields(output).is_some() && !e.has_writes(s.tx)?
+            if s.tx != 0 && e.has_pending_shared(s.tx) &&
+                (!s.defer_commit || pinned_read || !e.can_batch_commit(s.tx)? || (s.credential.is_some() && end != now)) {
+                e.flush_tx_counters(s.tx, now)?
+            }
             // A read can finish its admitted fetch through a deadline.
             if pinned_read { e.observe(end)? } else { observe_dispatch(mut s, mut e, end)? }
             if s.defer_commit && !pinned_read && s.tx != 0 && e.can_batch_commit(s.tx)? {
