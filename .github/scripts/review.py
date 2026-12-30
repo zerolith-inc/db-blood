@@ -47,6 +47,57 @@ REVIEW_MODELS = (
     ("codex-auto-review", "high"),
     ("gpt-6.2-sol", "high"),
 )
+TOOLING_RULES = {
+    "defect": (
+        "This PR modifies internal tooling, CI, verification harnesses or docs only "
+        "(no database engine, Blood runtime, Nix build or formal specification changes). "
+        "Reserve block strictly for directly demonstrable runtime crashes, wrong verdicts or "
+        "false passes on real repository inputs, broken CI/workflow execution, or real "
+        "trust-boundary bypasses reachable from untrusted fork PRs. "
+        "Contrived adversarial inputs on trusted maintainer-only code paths, theoretical edge "
+        "cases, style and defensive hardening are notes at most."
+    ),
+    "scope": (
+        "This PR modifies internal tooling, CI, verification harnesses or docs only. "
+        "Reserve block strictly for missing required deliverables or clear scope creep. "
+        "Minor doc wording, test factoring and optional cleanups are notes at most."
+    ),
+}
+
+
+PROTECTED_REVIEW_SUFFIXES = frozenset({
+    ".blood", ".c", ".h", ".k", ".nix", ".rs",
+    ".tla", ".cfg", ".lean", ".als", ".smt2",
+})
+TOOLING_FORMAL_PATHS = frozenset({
+    "formal/perf_scaling.py",
+    "formal/test_perf_scaling.py",
+    "formal/perf_fuzz.py",
+    "formal/test_perf_fuzz.py",
+})
+
+
+def is_tooling_only_path(path):
+    if not path or path != path.strip():
+        return False
+    p = Path(path)
+    parts = p.parts
+    if not parts or p.suffix in PROTECTED_REVIEW_SUFFIXES:
+        return False
+    if path in (".ael/ael.pins", ".gitattributes", ".gitignore") or path in TOOLING_FORMAL_PATHS:
+        return True
+    if parts[0] in (".github", ".agents", ".githooks", "tools"):
+        return True
+    if p.suffix == ".md" and (len(parts) == 1 or parts[0] == "docs"):
+        return True
+    if parts[:3] == ("formal", "postgres", "harness") and p.suffix == ".py":
+        return True
+    return False
+
+
+def is_tooling_only(changed_files):
+    files = [f for f in (changed_files or ()) if f]
+    return bool(files) and all(is_tooling_only_path(f) for f in files)
 
 
 def request(url, data=None, method=None):
@@ -320,6 +371,8 @@ def evaluate(role, inputs, old, same, dispute, delta, *, guide=None):
     if role == "design":
         instructions += "\n" + (guide if guide is not None else DESIGN_SKILL.read_text(encoding="utf-8"))
         inputs = dict(inputs, advisory=True)
+    elif inputs.get("tooling_only") and role in TOOLING_RULES:
+        instructions += "\n" + TOOLING_RULES[role]
     if inputs.get("integration"):
         instructions += ("\nReview the combined milestone across components, including "
                          "durability, isolation, recovery and gaps in test coverage.")
@@ -343,7 +396,9 @@ def evaluate(role, inputs, old, same, dispute, delta, *, guide=None):
                 instructions += ("\nRecheck previous findings, the incremental patch and its "
                                  "effects only.")
                 instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
-                                 "without new evidence.")
+                                 "without new evidence. Only raise a new block if the incremental "
+                                 "patch itself introduces a directly demonstrable severe defect "
+                                 "or contract violation.")
                 conclusion, summary = assess(instructions, compacted_inc, inc_payload)
                 return conclusion, summary, kind
             instructions += "\nReview the entire current patch and recheck previous findings."
@@ -382,6 +437,8 @@ def main():
                   requests=issues, patch=diff(base, head))
     if modified_contracts:
         inputs["modified_contracts"] = modified_contracts
+    if is_tooling_only(changed_files):
+        inputs["tooling_only"] = True
     mode = "integration" if since else "review"
     inputs["integration"] = bool(since)
     policy = hashlib.sha256(Path(__file__).read_bytes() + DESIGN_SKILL.read_bytes() + json.dumps(

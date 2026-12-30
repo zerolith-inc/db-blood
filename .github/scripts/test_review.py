@@ -221,6 +221,7 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual(payload, expected)
                 self.assertIn("combined milestone", instructions)
                 self.assertEqual("incremental patch" in instructions, expected is incremental)
+                self.assertEqual("Only raise a new block" in instructions, expected is incremental)
                 self.assertIn("unresolved blockers", instructions)
 
     def test_oversized_required_evidence_still_stops_review(self):
@@ -270,6 +271,48 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(out, ("neutral", summary, "Full review"))
         self.assertTrue(captured["advisory"])
         self.assertIn("Bound cumulative complexity", captured["instructions"])
+
+    def test_tooling_only_calibration_and_engine_fail_closed(self):
+        is_tooling_only = review["is_tooling_only"]
+        self.assertTrue(is_tooling_only([".github/scripts/review.py", ".ael/ael.pins"]))
+        self.assertTrue(is_tooling_only(["tools/evidence", "formal/postgres/harness/sql.py", "docs/preflight.md"]))
+        self.assertTrue(is_tooling_only(["formal/perf_fuzz.py", "formal/test_perf_scaling.py"]))
+        self.assertTrue(is_tooling_only([".agents/skills/db-design/SKILL.md", "README.md"]))
+        for engine_files in (
+            [],
+            [""],
+            ["pkg/executor/sql.blood"],
+            ["pkg/executor/sql.blood", ".github/scripts/review.py"],
+            ["main.blood"],
+            [".ael/phase1.k"],
+            ["tools/build.nix"],
+            ["tools/probe.c"],
+            [".github/scripts/helper.c"],
+            ["formal/wake.py"],
+            ["formal/postgres/tx_probe.py"],
+            ["formal/Replay.tla"],
+            ["formal/BranchScope.lean"],
+            ["formal/admission_send.c"],
+            ["flake.nix"],
+            ["nix/blood.nix"],
+            ["docs/blood-transition.patch"],
+            ["verification/rust/crates/verification/src/lib.rs"],
+        ):
+            self.assertFalse(is_tooling_only(engine_files), engine_files)
+
+        captured = {}
+
+        def fake_assess(instructions, data, prebuilt_payload=None):
+            captured["instructions"] = instructions
+            return "success", "    No findings"
+
+        with patch.dict(review["evaluate"].__globals__, assess=fake_assess):
+            review["evaluate"]("defect", {"head": "h", "patch": "p", "tooling_only": True}, None, False, "", None)
+            self.assertIn("internal tooling, CI, verification harnesses or docs only", captured["instructions"])
+            review["evaluate"]("scope", {"head": "h", "patch": "p", "tooling_only": True}, None, False, "", None)
+            self.assertIn("missing required deliverables or clear scope creep", captured["instructions"])
+            review["evaluate"]("defect", {"head": "h", "patch": "p"}, None, False, "", None)
+            self.assertNotIn("internal tooling, CI, verification harnesses or docs only", captured["instructions"])
 
 
 if __name__ == "__main__":
