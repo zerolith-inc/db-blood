@@ -141,6 +141,7 @@ priv struct DeferredCommit {
     pending_output: Option<Output> = .None,
     prefix: Option<RowPrefix> = .None,
     is_sync: bool = false,
+    extended: bool = false,
 }
 
 pub enum DeferredReply {
@@ -373,6 +374,17 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
 }
 
 pub fn Session.in_transaction(s: Session) -> bool { !(s.state is .Idle) || s.tx != 0 }
+
+pub fn Session.can_defer_explicit_commit(s: Session, e: transactions.Engine) -> bool {
+    if !(s.state is .InTrans) || s.tx == 0 || !s.settings.refs.pending.is_empty() { return false }
+    (try e.can_batch_commit(s.tx)) == .Ok(true)
+}
+
+pub fn Session.allows_deferred_dml(s: Session) -> bool {
+    if !(s.state is .Idle) || s.tx != 0 || (s.target is .Historical(_, _)) { return false }
+    if s.read_only || s.settings.refs.mode == .Some(true) { return false }
+    default_level(s) != "serializable" && setting(s, "default_transaction_read_only") != .Some("on")
+}
 
 pub fn Session.set_defer_commit(mut s: Session, enabled: bool) { s.defer_commit = enabled }
 
@@ -704,7 +716,7 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
             return s.state
         }
         if s.defer_commit && e.can_batch_commit(s.tx)? {
-            begin_deferred_finish(mut s, mut e, now, true, .None, .None)?
+            begin_deferred_finish(mut s, mut e, now, true, false, .None, .None)?
             return s.state
         }
         try { let _ = finish(mut s, mut e, now, false)? } catch {
@@ -852,7 +864,7 @@ priv fn detach_finishing_tx(mut s: Session, mut e: transactions.Engine, now: u64
     .Some(.{ tx, cost, settings, updates })
 }
 
-priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u64, is_sync: bool,
+priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u64, is_sync: bool, extended: bool,
     move pending_warning: Option<Output>, move pending_output: Option<Output>)
     needs { std.sys.Fs, commit.Events }
     fails { transactions.Error, branches.Error } {
@@ -862,7 +874,7 @@ priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u
         settings: move detached.settings, updates: move detached.updates,
         pending_warning: move pending_warning,
         pending_output: move pending_output,
-        is_sync,
+        is_sync, extended,
     })
 }
 
@@ -913,7 +925,7 @@ pub fn Session.fail_deferred_capacity(mut s: Session, mut e: transactions.Engine
     }
     let results = move d.results
     results.push(.Failure(.{ code: "53100" }))
-    reject(mut s, mut e, false)?
+    reject(mut s, mut e, d.extended)?
     let response = reply(s, move results)
     response.prefix = move d.prefix
     .Query(move response)
@@ -999,13 +1011,14 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             // Borrow the tree across dispatch without aliasing mutable
             // execution state. A wait transfers ownership to the retry.
             let tree = std.mem.replace(mut batch.statements, [])
-            run_statements(mut s, mut e, fixed, tree, mut batch, mut results)?
+            let last_now = 0u64
+            run_statements(mut s, mut e, fixed, tree, mut batch, mut results, mut last_now)?
             if std.mem.replace(mut s.pending, .None) is .Some(wait) {
                 wait.statements = move tree
                 s.pending = .Some(move wait)
             } else { batch.statements = move tree }
-            if s.deferred.is_none() && s.tx != 0 {
-                e.flush_tx_counters(s.tx, seconds(fixed))?
+            if s.deferred.is_none() && s.tx != 0 && e.has_pending_shared(s.tx) {
+                e.flush_tx_counters(s.tx, last_now)?
             }
         }
         if analyzing(batch.phase) && s.pending.is_none() && !(results[0] is .Failure(_)) {
@@ -1152,7 +1165,7 @@ priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: 
 }
 
 priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, statements: [parser.Located], mut batch: Pending,
-    mut results: Vec<Output>)
+    mut results: Vec<Output>, mut last_now: u64)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     for i in batch.at..statements.len() {
@@ -1160,11 +1173,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         // would advance deterministic schedules and change expiry decisions.
         s.runtime.wall_ns = if fixed.is_some() { 0i64 } else { std.sys.Clock.wall().ns }
         let now = fixed ?? (s.runtime.wall_ns / 1000000000).to_u64()
+        last_now = now
         observe_dispatch(mut s, mut e, now)?
         if batch.completing is .Some(output) {
             if !validate_commit(mut s, mut e, now, batch, mut results)? { return }
             if s.defer_commit && s.tx != 0 && e.can_batch_commit(s.tx)? {
-                begin_deferred_finish(mut s, mut e, now, false, .None, .Some(output.clone()))?
+                begin_deferred_finish(mut s, mut e, now, false, batch.phase != .Simple, .None, .Some(output.clone()))?
                 return
             }
             let _ = finish(mut s, mut e, now, false)?
@@ -1253,7 +1267,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if s.defer_commit && i + 1 == statements.len() && !(stmt is .Chain(_)) &&
                     s.tx != 0 && e.can_batch_commit(s.tx)? {
                     let warn: Option<Output> = if outside && message_level(s) != "error" { .Some(.Warning(.NoTransaction)) } else { .None }
-                    begin_deferred_finish(mut s, mut e, now, false, move warn, .Some(.Command("COMMIT")))?
+                    begin_deferred_finish(mut s, mut e, now, false, batch.phase != .Simple, move warn, .Some(.Command("COMMIT")))?
                     return
                 }
                 let outcome = finish(mut s, mut e, now, false)?
@@ -1575,7 +1589,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             // A read can finish its admitted fetch through a deadline.
             if pinned_read { e.observe(end)? } else { observe_dispatch(mut s, mut e, end)? }
             if s.defer_commit && !pinned_read && s.tx != 0 && e.can_batch_commit(s.tx)? {
-                begin_deferred_finish(mut s, mut e, end, false, .None, .Some(output))?
+                begin_deferred_finish(mut s, mut e, end, false, false, .None, .Some(output))?
                 return
             }
             let _ = finish(mut s, mut e, end, pinned_read)?

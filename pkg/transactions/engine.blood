@@ -525,7 +525,6 @@ priv struct PreparedBatchEntry {
     counter_idx: Option<u64>,
     counter_cost: LogicalCost,
     commit_idx: u64,
-    changes: Vec<types.Change>,
 }
 
 priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatchTx>,
@@ -564,7 +563,8 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
         }
         let changes = e.active[i].edits.entries.clone()
         for item in move range_changes { changes.push(move item) }
-        if changes.is_empty() && e.active[i].pending_shared.is_none() {
+        let coalesced_ranges = changes.is_empty() && has_durable_ranges(e.active[i])
+        if changes.is_empty() && e.active[i].pending_shared.is_none() && !coalesced_ranges {
             outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             continue
         }
@@ -573,7 +573,7 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
         let counter_idx: Option<u64> = .None
         let counter_cost = LogicalCost {}
         if e.active[i].pending_shared is .Some(sc) {
-            let .Ok(counter_changes) = try monotonic_counter_changes(e.db, branch, mut batch_high_water, sc.ends) else {
+            let .Ok(counter_changes) = try monotonic_counter_changes(e.db, e.active[i].access, branch, mut batch_high_water, sc.ends) else {
                 outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id)? ?? .Branch(.Corrupt))
                 continue
             }
@@ -584,7 +584,7 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
             }
         }
         if changes.is_empty() {
-            if counter_idx.is_none() {
+            if counter_idx.is_none() && !coalesced_ranges {
                 if e.active[i].pending_shared.is_some() {
                     e.active[i].pending_shared = .None
                     if account is .Some(slot) && (counter_cost.rows != 0 || counter_cost.write_bytes != 0) {
@@ -594,10 +594,12 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
                 outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
                 continue
             }
-            // A transaction with only shared counter advances has no private commit frame.
+            // A transaction with only shared counter advances or batch-coalesced
+            // locator reservations must stay active until write_batch succeeds
+            // so Capacity fallback can recompute its standalone advance.
             active_entries.push(.{
                 pos: entry.pos, id: entry.id, actor: entry.actor.clone(),
-                counter_idx, counter_cost, commit_idx: std.u64.MAX, changes: [],
+                counter_idx, counter_cost, commit_idx: std.u64.MAX,
             })
             continue
         }
@@ -606,13 +608,25 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
             .Some(.{ principal: e.accounts[slot].principal.clone(), rows: cost.rows, write_bytes: cost.write_bytes })
         } else { .None }
         let commit_idx = writes.len()
-        writes.push(.{ branch, changes: changes.clone(), charge, actor: entry.actor.clone() })
+        writes.push(.{ branch, changes: move changes, charge, actor: entry.actor.clone() })
         active_entries.push(.{
             pos: entry.pos, id: entry.id, actor: entry.actor.clone(),
-            counter_idx, counter_cost, commit_idx, changes: move changes,
+            counter_idx, counter_cost, commit_idx,
         })
     }
-    if writes.is_empty() { return }
+    if writes.is_empty() {
+        for entry in active_entries {
+            if (try index(e, entry.id)) is .Ok(i) {
+                let account = e.active[i].account
+                e.active[i].pending_shared = .None
+                if account is .Some(slot) && (entry.counter_cost.rows != 0 || entry.counter_cost.write_bytes != 0) {
+                    refund(mut e.accounts[slot].usage, entry.counter_cost)
+                }
+            }
+            outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
+        }
+        return
+    }
 
     let batch_outcome: Result<Vec<u64>, branches.Error> = try { .Ok(e.db.write_batch(at_now, writes)?) } catch {
         branches.Error.Capacity => .Err(.Capacity),
@@ -664,7 +678,7 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
                     }
                     let v = versions[entry.commit_idx]
                     if v > 0 && v - 1 == e.schedule_head { e.schedule_head = v }
-                    let witness = serial_witness(mut e, i, entry.changes)
+                    let witness = serial_witness(mut e, i, writes[entry.commit_idx].changes)
                     if (try remove_transaction(mut e, i)) is .Err(berr) {
                         if account is .Some(slot) {
                             refund(mut e.accounts[slot].usage, cost)
