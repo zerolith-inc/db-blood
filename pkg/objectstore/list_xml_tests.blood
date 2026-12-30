@@ -1,0 +1,137 @@
+namespace objectstore
+
+test "list XML parser accepts valid ListObjectsV2 pages, BOM, entities, declared namespaces and CRLF normalization" {
+    let page1 = """
+<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>archive</Name>
+  <Prefix>db/wal/</Prefix>
+  <MaxKeys>2</MaxKeys>
+  <KeyCount>2</KeyCount>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok+1/2=3&amp;4</NextContinuationToken>
+  <Contents>
+    <Key>db/wal/0001</Key>
+    <LastModified>2026-12-30T00:00:00.000Z</LastModified>
+    <ETag>&quot;abc&quot;</ETag>
+    <Size>12</Size>
+    <Owner><ID>1</ID><Key>ignored/nested</Key><DisplayName>ops</DisplayName></Owner>
+  </Contents>
+  <Contents>
+    <Key>db/wal/0002</Key>
+    <StorageClass>STANDARD</StorageClass>
+  </Contents>
+</ListBucketResult>
+"""
+    let (keys1, next1) = parse_list_page(std.bytes.of_str(page1), "archive", "db/wal/", "", 2)?
+    assert keys1 == ["db/wal/0001", "db/wal/0002"]
+    assert next1 == "tok+1/2=3&4"
+
+    // Leading UTF-8 BOM before XML declaration and root element.
+    let with_bom = std.bytes.Bytes.new()
+    with_bom.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    with_bom.push_str(page1)
+    let (bom_keys, bom_next) = parse_list_page(with_bom.view_of(), "archive", "db/wal/", "", 2)?
+    assert bom_keys == keys1
+    assert bom_next == next1
+
+    // XML 1.0 §2.11 normalizes literal CRLF/CR to LF while preserving &#13;.
+    let crlf_page = "<ListBucketResult><Name>archive</Name><Prefix>db/wal/</Prefix><MaxKeys>2</MaxKeys><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>a\r\nb&#13;c\rd</NextContinuationToken><Contents><Key>db/wal/0001</Key></Contents></ListBucketResult>"
+    let (_, crlf_next) = parse_list_page(std.bytes.of_str(crlf_page), "archive", "db/wal/", "", 2)?
+    assert crlf_next == "a\nb\rc\nd"
+
+    // Declared namespace prefix on root and children.
+    let prefixed = "<s:ListBucketResult xmlns:s=\"http://s3.amazonaws.com/doc/2006-03-01/\"><s:Name>archive</s:Name><s:Prefix>db/wal/</s:Prefix><s:MaxKeys>64</s:MaxKeys><s:IsTruncated>false</s:IsTruncated></s:ListBucketResult>"
+    let (p_keys, p_next) = parse_list_page(std.bytes.of_str(prefixed), "archive", "db/wal/", "", 64)?
+    assert p_keys.is_empty()
+    assert p_next == ""
+
+    // rclone omits KeyCount when zero objects match the prefix.
+    let empty_page = """
+<ListBucketResult>
+  <Name>archive</Name>
+  <Prefix>db/wal/</Prefix>
+  <MaxKeys>64</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+</ListBucketResult>
+"""
+    let (keys2, next2) = parse_list_page(std.bytes.of_str(empty_page), "archive", "db/wal/", "", 64)?
+    assert keys2.is_empty()
+    assert next2 == ""
+
+    // Echoed ContinuationToken matches the requested token.
+    let final_page = """
+<ListBucketResult>
+  <Name>archive</Name>
+  <Prefix>db/wal/</Prefix>
+  <ContinuationToken>tok+1/2=3&amp;4</ContinuationToken>
+  <MaxKeys>2</MaxKeys>
+  <KeyCount>1</KeyCount>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>db/wal/0003</Key></Contents>
+</ListBucketResult>
+"""
+    let (keys3, next3) = parse_list_page(std.bytes.of_str(final_page), "archive", "db/wal/", "tok+1/2=3&4", 2)?
+    assert keys3 == ["db/wal/0003"]
+    assert next3 == ""
+}
+
+test "list XML parser rejects DTDs, undeclared prefixes/entities, ordering violations and malformed inputs" {
+    let cases = [
+        // DTD / XXE declaration
+        "<!DOCTYPE foo [<!ENTITY x \"y\">]><ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        // Unknown child element (e.g. Delimiter / CommonPrefixes)
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated><Delimiter>/</Delimiter></ListBucketResult>",
+        // Out-of-order keys
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>p/2</Key></Contents><Contents><Key>p/1</Key></Contents></ListBucketResult>",
+        // Duplicate keys
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>p/1</Key></Contents><Contents><Key>p/1</Key></Contents></ListBucketResult>",
+        // Prefix mismatch
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>q/1</Key></Contents></ListBucketResult>",
+        // Count exceeds max_keys
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><KeyCount>3</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>p/1</Key></Contents><Contents><Key>p/2</Key></Contents><Contents><Key>p/3</Key></Contents></ListBucketResult>",
+        // Truncated without NextContinuationToken
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><Contents><Key>p/1</Key></Contents></ListBucketResult>",
+        // NextContinuationToken repeats current token
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><ContinuationToken>t1</ContinuationToken><MaxKeys>2</MaxKeys><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken><Contents><Key>p/1</Key></Contents></ListBucketResult>",
+        // Mismatched tags
+        "<ListBucketResult><Name>b</Prefix><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        // Undeclared entity in Key
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>p/&bogus;</Key></Contents></ListBucketResult>",
+        // Undeclared entity in attribute
+        "<ListBucketResult a=\"&bogus;\"><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        // Undeclared entity in skipped Contents metadata
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>p/1</Key><ETag>&bogus;</ETag></Contents></ListBucketResult>",
+        // Undeclared namespace prefix on element
+        "<ListBucketResult><s:Name>b</s:Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        // Undeclared namespace prefix on attribute
+        "<ListBucketResult s:a=\"1\"><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        // Malformed QNames (leading/trailing/multiple colons or non-NCNameStartChar local name)
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><:IsTruncated>false</:IsTruncated></ListBucketResult>",
+        "<ListBucketResult xmlns:s=\"http://example.test\"><s:>b</s:><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        "<ListBucketResult xmlns:s=\"http://example.test\"><s:a:Name>b</s:a:Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        "<ListBucketResult xmlns:s=\"http://example.test\"><s:1Name>b</s:1Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        "<ListBucketResult :a=\"1\"><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        // Reserved XML namespace URI bound to non-xml prefix or default namespace
+        "<ListBucketResult xmlns:s=\"http://www.w3.org/XML/1998/namespace\"><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        "<ListBucketResult xmlns=\"http://www.w3.org/XML/1998/namespace\"><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        // Malformed XML declarations
+        "<?xml version=\"1.0?><ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        "<?xml nope?><ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        "<?xml version=\"2.0\"?><ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        // Empty Key element
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key/></Contents></ListBucketResult>",
+        // Non-empty page missing KeyCount
+        "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>p/1</Key></Contents></ListBucketResult>",
+    ]
+    for raw in cases {
+        let token = if raw.contains("t1") { "t1" } else { "" }
+        assert (try parse_list_page(std.bytes.of_str(raw), "b", "p/", token, 2)) is .Err(ListXmlError.Invalid)
+    }
+
+    // Continuation tokens with base64/query metacharacters must percent-encode cleanly.
+    let encoded = ""
+    std.url.encode_component(mut encoded, "a+b/c=d&e f%g")
+    assert encoded == "a%2Bb%2Fc%3Dd%26e%20f%25g"
+}
