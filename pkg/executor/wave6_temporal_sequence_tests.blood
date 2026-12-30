@@ -214,3 +214,61 @@ test "multi-row SERIAL sequence defaults allocate distinct values and dynamic de
         assert cascaded.results[1] is .Rows { rows: cleared, .. } && cleared == [[.None]]
     }
 }
+
+@tag("native")
+test "REPEATABLE READ ALTER SEQUENCE preserves concurrent draws and SERIAL defaults populate currval and lastval" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("rr_alter_seq")?
+        let e = open_engine("rr_alter_seq", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e, 1, "CREATE SEQUENCE s; CREATE TABLE anchor(v int); INSERT INTO anchor VALUES (1)")?.results.len() == 3
+        assert a.query(mut e, 2, "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT v FROM anchor")?.results.len() == 2
+        assert b.query(mut e, 3, "SELECT nextval('s')")?.results[0] is .Rows { rows: b1, .. } && b1 == [[.Some("1")]]
+        assert a.query(mut e, 4, "ALTER SEQUENCE s CACHE 5; COMMIT")?.results == [.Command("ALTER SEQUENCE"), .Command("COMMIT")]
+        assert b.query(mut e, 5, "SELECT nextval('s')")?.results[0] is .Rows { rows: b2, .. } && b2 == [[.Some("2")]]
+        let ser = a.query(mut e, 6, "CREATE TABLE ser_t(id serial, note text); INSERT INTO ser_t DEFAULT VALUES; SELECT currval('ser_t_id_seq'); SELECT lastval()")?
+        assert ser.results[2] is .Rows { rows: cv, .. } && cv == [[.Some("1")]]
+        assert ser.results[3] is .Rows { rows: lv_ser, .. } && lv_ser == [[.Some("1")]]
+        let sp = a.query(mut e, 7, "CREATE SCHEMA sx; CREATE TABLE sx.t(id serial); SELECT setval('sx.t_id_seq', 40); CREATE SEQUENCE public.t_id_seq START 1; SET search_path = sx, public; CREATE TABLE use_sp(a int DEFAULT nextval('t_id_seq'), b int DEFAULT nextval('t_id_seq'::text)); INSERT INTO use_sp DEFAULT VALUES RETURNING a, b")?
+        assert sp.results[6] is .Rows { rows: sp_rows, .. } && sp_rows == [[.Some("41"), .Some("42")]]
+    }
+}
+
+@tag("native")
+test "aborted UNLOGGED sequence restarts discard positions across reopen and forks or pins retain live draws" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("unlogged_fork_rb")?
+        let child_branch = 0u64
+        let pin_id = 0u64
+        {
+            let e = open_engine("unlogged_fork_rb", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 1, "CREATE UNLOGGED SEQUENCE rb_s; CREATE UNLOGGED SEQUENCE fk_s START 10")?.results.len() == 2
+            let aborted = s.query(mut e, 2, "BEGIN; ALTER SEQUENCE rb_s RESTART WITH 100; SELECT nextval('rb_s'); ROLLBACK")?
+            assert aborted.results[2] is .Rows { rows: r100, .. } && r100 == [[.Some("100")]]
+            assert s.query(mut e, 3, "SELECT nextval('fk_s')")?.results[0] is .Rows { rows: d10, .. } && d10 == [[.Some("10")]]
+            pin_id = e.manage(4, .Pin { branch: 0, at: .Head, name: [1] })?
+            child_branch = e.manage(5, .Fork { branch: 0, at: .Head, name: [2] })?
+            let child = Session.new(child_branch)
+            assert child.query(mut e, 6, "SELECT nextval('fk_s')")?.results[0] is .Rows { rows: d11, .. } && d11 == [[.Some("11")]]
+            let hist = Session.historical(mut e, 6, .Snapshot(pin_id))?
+            assert hist.query(mut e, 6, "SELECT last_value, is_called FROM fk_s")?.results[0] is .Rows { rows: h10, .. } &&
+                h10 == [[.Some("10"), .Some("t")]]
+            hist.disconnect(mut e)?
+        }
+        let e = open_engine("unlogged_fork_rb", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let after_reopen = s.query(mut e, 10, "ALTER SEQUENCE rb_s RESTART WITH 5; SELECT nextval('rb_s')")?
+        assert after_reopen.results[1] is .Rows { rows: r5, .. } && r5 == [[.Some("5")]]
+        let child = Session.new(child_branch)
+        assert child.query(mut e, 11, "SELECT nextval('fk_s')")?.results[0] is .Rows { rows: d12, .. } && d12 == [[.Some("12")]]
+        let hist = Session.historical(mut e, 11, .Snapshot(pin_id))?
+        assert hist.query(mut e, 11, "SELECT last_value, is_called FROM fk_s")?.results[0] is .Rows { rows: h10_again, .. } &&
+            h10_again == [[.Some("10"), .Some("t")]]
+        hist.disconnect(mut e)?
+    }
+}

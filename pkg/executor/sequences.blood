@@ -36,7 +36,7 @@ priv fn sequence_check(seq: Sequence, which: str, n: i64) fails { Diagnostic } {
     if n > seq.maximum { fail Diagnostic { code: "22023", message: "$which value ($n) cannot be greater than MAXVALUE (${seq.maximum})" } }
 }
 
-priv fn sequence_options(mut seq: Sequence, node: std.json.Value, create: bool) -> Vec<str> fails { NotFound, Diagnostic } {
+priv fn sequence_options(mut seq: Sequence, node: std.json.Value, create: bool) -> (Vec<str>, bool) fails { NotFound, Diagnostic } {
     let list = node.get("options") ?? std.json.Value.Null
     let seen: Set<str> = Set.new()
     let restart: Option<i64> = .None
@@ -89,7 +89,7 @@ priv fn sequence_options(mut seq: Sequence, node: std.json.Value, create: bool) 
     sequence_check(seq,"START",seq.start)?
     sequence_check(seq,"RESTART",seq.last)?
     if seq.cache <= 0 { fail Diagnostic { code: "22023", message: "CACHE (${seq.cache}) must be greater than zero" } }
-    owned
+    (owned, seen.contains("start"))
 }
 
 priv fn sequence_ownership(mut e: transactions.Engine, tx: u64, mut seq: Sequence, label: str, owned: [str])
@@ -166,12 +166,29 @@ priv fn encode_sequence_position(seq: Sequence) -> Vec<u8> {
     bytes
 }
 
+priv fn encode_unlogged_position(run_id: u64, seq: Sequence) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(run_id)
+    bytes.push_u64_be(seq.last.to_u64())
+    bytes.push(if seq.called { 1u8 } else { 0u8 })
+    bytes.push(seq.log_count)
+    bytes
+}
+
+priv fn apply_unlogged_position(mut e: transactions.Engine, mut seq: Sequence, bytes: [u8])
+    fails { branches.Error, catalog.Error } {
+    if bytes.is_empty() { return }
+    if bytes.len != 18 { fail catalog.Error.Corrupt }
+    let run_id = std.bytes.load_u64_be(bytes, 0)
+    if !e.valid_unlogged_run(catalog.unlogged_clean_marker(), run_id)? { return }
+    apply_sequence_position(mut seq, bytes[8..])?
+}
+
 priv fn overlay_sequence_snapshot(mut e: transactions.Engine, tx: u64, mut seq: Sequence)
     fails { transactions.Error, branches.Error, catalog.Error } {
     if seq.unlogged && !e.temporary_selected(tx)? {
-        let .Some(bytes) = e.read_unlogged_sequence(tx, catalog.unlogged_clean_marker(),
-            catalog.unlogged_sequence_key(seq.oid, seq.generation))? else { return }
-        apply_sequence_position(mut seq, bytes)?
+        let .Some(bytes) = e.get(tx, catalog.unlogged_sequence_key(seq.oid, seq.generation))? else { return }
+        apply_unlogged_position(mut e, mut seq, bytes)?
         return
     }
     if e.get(tx, catalog.sequence_position_key(seq.oid, seq.generation))? is .Some(bytes) {
@@ -183,9 +200,8 @@ priv fn overlay_sequence_live(mut e: transactions.Engine, tx: u64, now: u64, mut
     needs { std.sys.Fs, commit.Events }
     fails { transactions.Error, branches.Error, catalog.Error } {
     if seq.unlogged && !e.temporary_selected(tx)? {
-        let .Some(bytes) = e.read_unlogged_sequence(tx, catalog.unlogged_clean_marker(),
-            catalog.unlogged_sequence_key(seq.oid, seq.generation))? else { return }
-        apply_sequence_position(mut seq, bytes)?
+        let .Some(bytes) = e.sequence_state(tx, now, catalog.unlogged_sequence_key(seq.oid, seq.generation))? else { return }
+        apply_unlogged_position(mut e, mut seq, bytes)?
         return
     }
     if e.sequence_state(tx, now, catalog.sequence_position_key(seq.oid, seq.generation))? is .Some(bytes) {
@@ -197,12 +213,12 @@ priv fn persist_sequence_advance(mut e: transactions.Engine, tx: u64, now: u64,
     temporary: bool, seq: Sequence)
     needs { std.sys.Fs, commit.Events }
     fails { transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    let bytes = encode_sequence_position(seq)
     if seq.unlogged && !temporary {
-        let group = catalog.unlogged_sequences()
-        e.write_unlogged_sequence(tx, now, catalog.unlogged_clean_marker(),
-            group.lower, group.upper, catalog.unlogged_sequence_key(seq.oid, seq.generation), move bytes)?
+        let run_id = e.ensure_unlogged_run(tx, now, catalog.unlogged_clean_marker(), catalog.unlogged_run_counter_key())?
+        let bytes = encode_unlogged_position(run_id, seq)
+        e.advance_sequence(tx, now, catalog.unlogged_sequence_key(seq.oid, seq.generation), move bytes)?
     } else {
+        let bytes = encode_sequence_position(seq)
         e.advance_sequence(tx, now, catalog.sequence_position_key(seq.oid, seq.generation), move bytes)?
     }
 }
@@ -298,6 +314,7 @@ priv fn sequence_ddl(mut e: transactions.Engine,mut s: Session,now: u64,tag: str
             fail Diagnostic { code: "42501", message: "must be owner of sequence $name" }
         }
     }
+    let was_unlogged = false
     let seq = if create {
         lock_name(mut e,tx,table,true)?
         let new_namespace = temporary && temporary_namespace(mut e,tx)?.is_none()
@@ -315,7 +332,8 @@ priv fn sequence_ddl(mut e: transactions.Engine,mut s: Session,now: u64,tag: str
         Sequence { oid, unlogged: persistence == "u" }
     } else {
         let existing = decode_sequence(prior.clone() ?? fail Diagnostic { code: "42P01", message: "relation \"$name\" does not exist" })?
-        overlay_sequence_snapshot(mut e, tx, mut existing)?
+        was_unlogged = existing.unlogged
+        overlay_sequence_live(mut e, tx, now, mut existing)?
         existing
     }
     if tag == "ALTER SEQUENCE RENAME" || tag == "ALTER SEQUENCE SCHEMA" {
@@ -329,22 +347,46 @@ priv fn sequence_ddl(mut e: transactions.Engine,mut s: Session,now: u64,tag: str
         move_sequence(mut e,tx,label,dest,prior ?? fail catalog.Error.Corrupt)?
         e.remember_sequence_oid(tx, seq.oid, dest, temporary)?
     } else if tag != "COMMENT" {
+        let set_unlogged = false
+        let saw_start = false
         if tag == "ALTER SEQUENCE TABLE" {
             let .Ok(subtype) = try { attribute(node.get("cmds")?.at(0)?.get("AlterTableCmd")?,"subtype")? } else { fail Diagnostic { code: "0A000" } }
             if subtype != "AT_SetLogged" && subtype != "AT_SetUnLogged" { fail Diagnostic { code: "0A000" } }
             if temporary { fail Diagnostic { code: "42P16", message: "cannot change logged status of table \"$name\" because it is temporary" } }
             seq.unlogged = subtype == "AT_SetUnLogged"
+            set_unlogged = !was_unlogged && seq.unlogged
             if seq.unlogged { seq.log_count = 0 }
         } else {
-            let owned = try { sequence_options(mut seq,node,create)? } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+            let (owned, has_start) = try { sequence_options(mut seq,node,create)? } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+            saw_start = has_start
             sequence_ownership(mut e,tx,mut seq,label,owned)?
         }
-        seq.generation = e.next_sequence_generation(seq.generation)
+        seq.generation = if temporary {
+            e.next_sequence_generation(seq.generation)
+        } else {
+            allocate_oids(mut e, tx, now, 1)?.to_u64()
+        }
         e.invalidate_sequence_cache(s.connection, seq.oid)
         e.remember_sequence_oid(tx, seq.oid, label, temporary)?
         let _ = s.settings.sequence_definitions.insert(seq.oid)
-        put(mut e,tx,key,.Some(std.bytes.of_str(std.json.encode(seq))))?
-        if !seq.unlogged || temporary {
+        if seq.unlogged && !temporary {
+            let run_id = e.ensure_unlogged_run(tx, now, catalog.unlogged_clean_marker(), catalog.unlogged_run_counter_key())?
+            put(mut e, tx, catalog.unlogged_sequence_key(seq.oid, seq.generation), .Some(encode_unlogged_position(run_id, seq)))?
+            let init_seq = seq.clone()
+            if !set_unlogged {
+                if create || !was_unlogged || saw_start {
+                    init_seq.last = init_seq.start
+                    init_seq.called = false
+                    init_seq.log_count = 0
+                } else if (try decode_sequence(prior ?? fail catalog.Error.Corrupt)) is .Ok(prev_init) {
+                    init_seq.last = prev_init.last
+                    init_seq.called = prev_init.called
+                    init_seq.log_count = 0
+                }
+            }
+            put(mut e, tx, key, .Some(std.bytes.of_str(std.json.encode(init_seq))))?
+        } else {
+            put(mut e, tx, key, .Some(std.bytes.of_str(std.json.encode(seq))))?
             put(mut e, tx, catalog.sequence_position_key(seq.oid, seq.generation), .Some([]))?
         }
     }
@@ -446,48 +488,11 @@ priv fn sequence_value(mut e: transactions.Engine,mut s: Session,now: u64,op: st
     if !e.resume_write(tx)? { e.start_at(tx,now)? }
     if op == "lastval" {
         label = ""
-        if last_oid != 0 && e.sequence_oid_hint(tx, last_oid)? is .Some((hint_label, hint_temp)) && hint_temp == temporary {
-            if (last_oid & 0x8000_0000u32) == 0 {
-                if e.get(tx, catalog.relation_oid(hint_label)?)? is .Some(ob) && decode_oid(ob)? == last_oid &&
-                    e.get(tx, catalog.sequence_key(hint_label)?)?.is_some() {
-                    label = hint_label
-                }
-            } else if e.get(tx, catalog.relation_oid(hint_label)?)? is .Some(ob) &&
-                e.get(tx, catalog.table_key(hint_label)?)? is .Some(tb) && !tb.is_empty() {
-                let tbl_oid = decode_oid(ob)?
-                let tbl = decode_table_schema(hint_label, tb)?
-                for pos in 0..tbl.columns.len() {
-                    let col = tbl.columns[pos]
-                    if (col.serial || !col.identity.is_empty()) && serial_oid(tbl_oid, attribute_number(tbl, pos)) == last_oid {
-                        serial = .Some(tbl.name.clone())
-                        input = sequence_label(tbl, pos)
-                        label = relation_name(schema_of(tbl.name), input)
-                        break
-                    }
-                }
-            }
-        }
-        if label.is_empty() && last_oid != 0 {
-            let range = catalog.sequences()
-            label = for entry in e.scan(tx,range.lower,range.upper)? {
-                if entry.value is .Some(bytes) && decode_sequence(bytes)?.oid == last_oid { break catalog.sequence_name(entry.key)? }
-            } else { "" }
-            if !label.is_empty() { e.remember_sequence_oid(tx, last_oid, label, temporary)? }
-        }
-        if label.is_empty() && last_oid != 0 {
-            for table in all_tables(mut e,tx)? {
-                let oid = object_id(mut e,tx,table.name)?
-                for pos in 0..table.columns.len() {
-                    let col = table.columns[pos]
-                    if (col.serial || !col.identity.is_empty()) && serial_oid(oid,attribute_number(table,pos)) == last_oid {
-                        serial = .Some(table.name.clone())
-                        input = sequence_label(table,pos)
-                        label = relation_name(schema_of(table.name),input)
-                        e.remember_sequence_oid(tx, last_oid, table.name, temporary)?
-                        break
-                    }
-                }
-                if serial.is_some() { break }
+        if last_oid != 0 && resolve_sequence_oid(mut e, tx, last_oid, .Some(temporary), false)? is .Some(resolved) {
+            label = resolved.0
+            if resolved.1 is .Some((tbl, _, pos)) {
+                input = sequence_label(tbl, pos)
+                serial = .Some(tbl.name)
             }
         }
         if label.is_empty() { fail Diagnostic { code: "55000", message: "lastval is not yet defined in this session" } }
@@ -872,6 +877,64 @@ priv fn draw_serial_default(mut e: transactions.Engine, tx: u64, now: u64, tbl: 
     val
 }
 
+priv fn resolve_sequence_oid(mut e: transactions.Engine, tx: u64, target_oid: u32,
+    only_temp: Option<bool>, reject_tables: bool)
+    -> Option<(str, Option<(catalog.Table, u32, u64)>, bool)>
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let has_temp = e.temporary_visible(tx, catalog.temporary_namespace())?
+    if e.sequence_oid_hint(tx, target_oid)? is .Some((hint_label, hint_temp)) &&
+        (!hint_temp || has_temp) && (only_temp.is_none() || only_temp == .Some(hint_temp)) {
+        e.use_temporary(tx, hint_temp)?
+        if (target_oid & 0x8000_0000u32) == 0 {
+            if e.get(tx, catalog.relation_oid(hint_label)?)? is .Some(ob) && decode_oid(ob)? == target_oid &&
+                e.get(tx, catalog.sequence_key(hint_label)?)?.is_some() {
+                return .Some((hint_label, .None, hint_temp))
+            }
+        } else if e.get(tx, catalog.relation_oid(hint_label)?)? is .Some(ob) &&
+            e.get(tx, catalog.table_key(hint_label)?)? is .Some(tb) && !tb.is_empty() {
+            let tbl_oid = decode_oid(ob)?
+            let tbl = decode_table_schema(hint_label, tb)?
+            for pos in 0..tbl.columns.len() {
+                let col = tbl.columns[pos]
+                if (col.serial || !col.identity.is_empty()) && serial_oid(tbl_oid, attribute_number(tbl, pos)) == target_oid {
+                    let seq_name = relation_name(schema_of(tbl.name), sequence_label(tbl, pos))
+                    return .Some((seq_name, .Some((move tbl, tbl_oid, pos)), hint_temp))
+                }
+            }
+        }
+    }
+    for is_temp in [true, false] {
+        if (is_temp && !has_temp) || (only_temp.is_some() && only_temp != .Some(is_temp)) { continue }
+        e.use_temporary(tx, is_temp)?
+        let range = catalog.sequences()
+        for entry in e.scan(tx, range.lower, range.upper)? {
+            if entry.value is .Some(bytes) && decode_sequence(bytes)?.oid == target_oid {
+                let label = catalog.sequence_name(entry.key)?
+                e.remember_sequence_oid(tx, target_oid, label, is_temp)?
+                return .Some((label, .None, is_temp))
+            }
+        }
+        for tbl in all_tables(mut e, tx)? {
+            let tbl_oid = object_id(mut e, tx, tbl.name)?
+            if reject_tables && tbl_oid == target_oid {
+                fail Diagnostic { code: "42809", message: "cannot open relation \"${local_name(tbl.name)}\"",
+                    detail: "This operation is not supported for tables." }
+            }
+            if (target_oid & 0x8000_0000u32) != 0 {
+                for pos in 0..tbl.columns.len() {
+                    let col = tbl.columns[pos]
+                    if (col.serial || !col.identity.is_empty()) && serial_oid(tbl_oid, attribute_number(tbl, pos)) == target_oid {
+                        e.remember_sequence_oid(tx, target_oid, tbl.name, is_temp)?
+                        let seq_name = relation_name(schema_of(tbl.name), sequence_label(tbl, pos))
+                        return .Some((seq_name, .Some((tbl.clone(), tbl_oid, pos)), is_temp))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn sequence_default_inner(mut e: transactions.Engine, tx: u64, now: u64, target: str, bound: bool,
     user: str, search_spaces: [str], slot: u64, recheck: bool) -> i64
     needs { std.sys.Fs, commit.Events }
@@ -879,53 +942,13 @@ priv fn sequence_default_inner(mut e: transactions.Engine, tx: u64, now: u64, ta
     let check_acl = user != "postgres"
     let parsed_oid: Option<u32> = try std.num.parse_u32(target)
     if bound && parsed_oid is .Some(target_oid) {
-        let has_temp = e.temporary_visible(tx, catalog.temporary_namespace())?
-        if e.sequence_oid_hint(tx, target_oid)? is .Some((hint_label, hint_temp)) && (!hint_temp || has_temp) {
-            e.use_temporary(tx, hint_temp)?
-            if (target_oid & 0x8000_0000u32) == 0 {
-                if e.get(tx, catalog.relation_oid(hint_label)?)? is .Some(ob) && decode_oid(ob)? == target_oid &&
-                    e.get(tx, catalog.sequence_key(hint_label)?)?.is_some() {
-                    let (_, val) = draw_standalone_nextval(mut e, tx, now, hint_label, target, hint_temp, user, check_acl)?
-                    return val
-                }
-            } else if e.get(tx, catalog.relation_oid(hint_label)?)? is .Some(ob) &&
-                e.get(tx, catalog.table_key(hint_label)?)? is .Some(tb) && !tb.is_empty() {
-                let tbl_oid = decode_oid(ob)?
-                let tbl = decode_table_schema(hint_label, tb)?
-                for pos in 0..tbl.columns.len() {
-                    let col = tbl.columns[pos]
-                    if (col.serial || !col.identity.is_empty()) && serial_oid(tbl_oid, attribute_number(tbl, pos)) == target_oid {
-                        return draw_serial_default(mut e, tx, now, tbl, tbl_oid, pos, target_oid, hint_temp, user, check_acl, slot, recheck)?
-                    }
-                }
-            }
-        }
-        for is_temp in [true, false] {
-            if is_temp && !has_temp { continue }
+        if resolve_sequence_oid(mut e, tx, target_oid, .None, true)? is .Some((label, owner, is_temp)) {
             e.use_temporary(tx, is_temp)?
-            let range = catalog.sequences()
-            for entry in e.scan(tx, range.lower, range.upper)? {
-                if entry.value is .Some(bytes) && decode_sequence(bytes)?.oid == target_oid {
-                    let label = catalog.sequence_name(entry.key)?
-                    let (_, val) = draw_standalone_nextval(mut e, tx, now, label, target, is_temp, user, check_acl)?
-                    return val
-                }
+            if owner is .Some((tbl, tbl_oid, pos)) {
+                return draw_serial_default(mut e, tx, now, tbl, tbl_oid, pos, target_oid, is_temp, user, check_acl, slot, recheck)?
             }
-            for tbl in all_tables(mut e, tx)? {
-                let tbl_oid = object_id(mut e, tx, tbl.name)?
-                if tbl_oid == target_oid {
-                    fail Diagnostic { code: "42809", message: "cannot open relation \"${local_name(tbl.name)}\"",
-                        detail: "This operation is not supported for tables." }
-                }
-                if (target_oid & 0x8000_0000u32) != 0 {
-                    for pos in 0..tbl.columns.len() {
-                        let col = tbl.columns[pos]
-                        if (col.serial || !col.identity.is_empty()) && serial_oid(tbl_oid, attribute_number(tbl, pos)) == target_oid {
-                            return draw_serial_default(mut e, tx, now, tbl, tbl_oid, pos, target_oid, is_temp, user, check_acl, slot, recheck)?
-                        }
-                    }
-                }
-            }
+            let (_, val) = draw_standalone_nextval(mut e, tx, now, label, target, is_temp, user, check_acl)?
+            return val
         }
         fail Diagnostic { code: "42P01", message: "could not open relation with OID $target_oid" }
     }
@@ -947,6 +970,7 @@ priv fn sequence_default_inner(mut e: transactions.Engine, tx: u64, now: u64, ta
     }
     e.use_temporary(tx, false)?
     let spaces: Vec<str> = if space.is_empty() { search_spaces.to_vec() } else { [space.clone()] }
+    let tables = all_tables(mut e, tx)?
     for cand_space in spaces {
         let cand = relation_name(cand_space, input)
         if e.get(tx, catalog.sequence_key(cand)?)?.is_some() {
@@ -957,12 +981,11 @@ priv fn sequence_default_inner(mut e: transactions.Engine, tx: u64, now: u64, ta
             fail Diagnostic { code: "42809", message: "cannot open relation \"${local_name(cand)}\"",
                 detail: "This operation is not supported for tables." }
         }
-    }
-    for tbl in all_tables(mut e, tx)? {
-        let (owner_space, _) = relation_parts(tbl.name)
-        let actual = if owner_space.is_empty() { "public" } else { owner_space }
-        for cand_space in spaces {
-            if actual == cand_space && find_owned_sequence(tbl, input) is .Some(pos) {
+        let actual_expected = if cand_space.is_empty() { "public" } else { cand_space.clone() }
+        for tbl in tables {
+            let (owner_space, _) = relation_parts(tbl.name)
+            let actual = if owner_space.is_empty() { "public" } else { owner_space }
+            if actual == actual_expected && find_owned_sequence(tbl, input) is .Some(pos) {
                 let tbl_oid = object_id(mut e, tx, tbl.name)?
                 let s_oid = serial_oid(tbl_oid, attribute_number(tbl, pos))
                 return draw_serial_default(mut e, tx, now, tbl, tbl_oid, pos, s_oid, false, user, check_acl, slot, recheck)?
