@@ -37,10 +37,10 @@ priv struct References {
     cascades: Map<str,Cascade> = Map.new(),
     rows: ReferenceRows = .{},
     deferred_keys: Map<(str, str, bool), Map<Vec<u8>, Set<u64>>> = Map.new(),
-    deferred_groups: Set<(str, str, bool, keys.Value)> = Set.new(),
+    deferred_groups: Set<(str, str, bool, Vec<u8>)> = Set.new(),
     unique: Vec<(str, catalog.Index, bool)> = [],
-    groups: Map<(str, str, bool), Vec<keys.Value>> = Map.new(),
-    queued: Set<(str, str, bool, keys.Value)> = Set.new(),
+    groups: Map<(str, str, bool), Vec<(Vec<u8>, Option<Vec<u8>>)>> = Map.new(),
+    queued: Set<(str, str, bool, Vec<u8>)> = Set.new(),
     pending_uniques: Set<(str, str, bool)> = Set.new(),
     immediate: Vec<ParentCheck> = [],
     mode: Option<bool> = .None,
@@ -549,10 +549,10 @@ priv fn check_references(mut e: transactions.Engine, tx: u64, now: u64, mut refs
 // Deferrable unique mappings cannot use an immediate key-to-heap pointer:
 // a multi-row UPDATE can temporarily assign the same key to two tuples.
 // Lock the key at write time, queue a trigger only when a live conflict is
-// observed, and recheck secondary postings by conflicted leading value.
-priv fn add_unique_group(mut refs: References, cache_key: (str, str, bool), move value: keys.Value) {
-    if refs.queued.insert((cache_key.0.clone(), cache_key.1.clone(), cache_key.2, value.clone())) {
-        refs.groups.push_entry(cache_key.clone(), move value)
+// observed, and recheck exact posting prefixes for conflicted keys.
+priv fn add_unique_group(mut refs: References, cache_key: (str, str, bool), move span: (Vec<u8>, Option<Vec<u8>>)) {
+    if refs.queued.insert((cache_key.0.clone(), cache_key.1.clone(), cache_key.2, span.0.clone())) {
+        refs.groups.push_entry(cache_key.clone(), move span)
     }
 }
 
@@ -588,7 +588,11 @@ priv fn queue_unique(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
             continue
         }
         let cache_key = (table.name.clone(), item.index.name.clone(), temporary)
-        let lead = index_value(table, item.index, row)?
+        let group = if deferred_unique_postings(item.index) {
+            keys.prefix_group(ukey.clone())
+        } else {
+            catalog.index_group(table.name, item.index.name, table.columns[item.index.column].kind, index_value(table, item.index, row)?)?
+        }
         let by_key = refs.deferred_keys.remove(cache_key.clone()) ?? Map.new()
         if old is .Some(prev) && uniqueness_key(table, item, prev, mut bound)? is .Some(old_k) {
             if by_key.remove(old_k.clone()) is .Some(old_ids) {
@@ -596,26 +600,14 @@ priv fn queue_unique(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
                 if !old_ids.is_empty() { by_key.insert(old_k, move old_ids) }
             }
         }
-        let group_key = (table.name.clone(), item.index.name.clone(), temporary, lead.clone())
+        let group_key = (table.name.clone(), item.index.name.clone(), temporary, group.lower.clone())
         if refs.deferred_groups.insert(group_key) {
-            let group = catalog.index_group(table.name, item.index.name, table.columns[item.index.column].kind, lead)?
-            if item.index.tail.is_empty() && item.index.predicate.is_empty() {
-                let ids = by_key.remove(ukey) ?? Set.new()
-                for entry in e.reference_rows(tx, group.lower, group.upper, true)? {
-                    ids.insert(catalog.locator(entry.key)?)
-                }
-                if !ids.is_empty() { by_key.insert(ukey.clone(), move ids) }
-            } else {
-                for entry in e.reference_rows(tx, group.lower, group.upper, true)? {
-                    let .Some(heap) = entry.value else { continue }
-                    let .Some(bytes) = e.reference_value(tx, heap, true)? else { continue }
-                    let existing = Record { id: catalog.locator(heap)?, values: catalog.decode_row(table, bytes)? }
-                    let .Some(k) = uniqueness_key(table, item, existing, mut bound)? else { continue }
-                    let ids = by_key.remove(k) ?? Set.new()
-                    ids.insert(existing.id)
-                    by_key.insert(move k, move ids)
-                }
+            let ids = by_key.remove(ukey.clone()) ?? Set.new()
+            for entry in e.reference_rows(tx, group.lower, group.upper, true)? {
+                let .Some(heap) = entry.value else { continue }
+                ids.insert(catalog.locator(heap)?)
             }
+            if !ids.is_empty() { by_key.insert(ukey.clone(), move ids) }
         } else {
             let cur_ids = by_key.remove(ukey.clone()) ?? Set.new()
             cur_ids.insert(row.id)
@@ -624,7 +616,7 @@ priv fn queue_unique(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
         let conflicted = by_key.get_view(ukey) is .Some(ids) && ids.len() > 1
         refs.deferred_keys.insert(cache_key.clone(), move by_key)
         if !conflicted { continue }
-        add_unique_group(mut refs, cache_key, move lead)
+        add_unique_group(mut refs, cache_key, (move group.lower, move group.upper))
         if refs.mode ?? item.index.deferred {
             if refs.pending_uniques.insert(cache_key) {
                 refs.pending.push(.Unique { table: table.name.clone(), index: item.index.clone(), temporary })
@@ -677,9 +669,8 @@ priv fn check_unique(mut e: transactions.Engine, tx: u64, owner: str, index: cat
         let item = WriteIndex { oid: 0, primary, index: index.clone() }
         let cache_key = (owner.clone(), index.name.clone(), temporary)
         if refs.groups.get_view(cache_key) is .Some(groups) {
-            for value in groups {
-                let group = catalog.index_group(owner, index.name, table.columns[index.column].kind, value)?
-                let entries = e.reference_rows(tx, group.lower, group.upper, true)?
+            for (lower, upper) in groups {
+                let entries = e.reference_rows(tx, lower, upper, true)?
                 if entries.len() < 2 { continue }
                 let seen: Set<Vec<u8>> = Set.new()
                 for entry in entries {

@@ -397,7 +397,8 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
 }
 
 priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move input: CatalogRows, query: std.json.Value,
-    bind_only: bool, rest: [CatalogRows] = [], defer_errors: bool = false, demand: Option<u64> = .None, ignore_sort: bool = false) -> CatalogRows
+    bind_only: bool, rest: [CatalogRows] = [], defer_errors: bool = false, demand: Option<u64> = .None, ignore_sort: bool = false,
+    dedup_top: bool = false) -> CatalogRows
     fails { NotFound, Diagnostic } {
     // Bind against every source before filtering even an empty prefix.
     let columns = input.columns.clone()
@@ -484,7 +485,7 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     // expressions which can refer to outer variables, including sort keys
     // that are not already represented by the target list.
     if bind_only {
-        let bind_aggregate = for expr in values { if contains_aggregate(expr) { break true } } else { false }
+        let bind_aggregate = for expr in values { if contains_aggregate(expr) || bound_has_outer_aggregate(expr) { break true } } else { false }
         if bind_aggregate || (try query.get("havingClause")) is .Ok(_) || (try query.get("groupClause")) is .Ok(_) {
             let terms = query.get("groupClause") ?? std.json.Value.Null
             let having: Option<Scalar> = .None
@@ -523,7 +524,7 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     let (page_limit, page_offset) = query_page_bounds(query)?
     let having: Option<Scalar> = .None
     if (try query.get("havingClause")) is .Ok(clause) { having = .Some(catalog_truth(catalog_expr(data, columns, clause)?)?) }
-    let aggregate = for expr in values { if contains_aggregate(expr) { break true } } else { false }
+    let aggregate = for expr in values { if contains_aggregate(expr) || bound_has_outer_aggregate(expr) { break true } } else { false }
     let has_window = for expr in values { if expr.op is .Window(_) { break true } } else { false }
     if ignore_sort && distinct_slots.is_empty() && (attribute(query, "limitOption") ?? "") != "LIMIT_OPTION_WITH_TIES" &&
         !aggregate && !has_window && having.is_none() && (try query.get("groupClause")) is .Err(_) {
@@ -600,6 +601,8 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     } else if for expr in values { if expr.op is .Window(_) { break true } } else { false } {
         window_rows(mut effects, data, move input, filters, values, mut output)?
     } else {
+        let stream_dedup = dedup_top && can_stream && page_limit.is_none() && page_offset == 0 && !defer_post_sort
+        if stream_dedup { effects.recursive_deduped = true }
         let consumed = prior_settings
         for row in move input.rows {
             if stream_limit is .Some(bound) && output.rows.len() >= bound { break }
@@ -631,6 +634,9 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 projected.push(move cell)
             }
             if generators && !emitted { continue }
+            if stream_dedup && !effects.recursive_seen.insert(set_key(projected, effects.recursive_cols)?) {
+                continue
+            }
             if defer_post_sort {
                 kept_inputs.push(move row)
             } else {
@@ -1023,16 +1029,49 @@ priv fn catalog_page(move result: CatalogRows, query: std.json.Value) -> Catalog
     result
 }
 
+priv fn json_has_sublink(node: std.json.Value) -> bool {
+    if node.is_array() {
+        for i in 0..node.len() {
+            if (try node.at(i)) is .Ok(item) && json_has_sublink(item) { return true }
+        }
+        return false
+    }
+    let .Object { keys, .. } = node else { return false }
+    if (try node.get("SubLink")) is .Ok(_) { return true }
+    for i in 0..keys.len() {
+        if (try node.get(keys.get(i))) is .Ok(child) && json_has_sublink(child) { return true }
+    }
+    false
+}
+
+priv fn range_binds_without_outer_agg(data: CatalogData, query: std.json.Value, source: std.json.Value,
+    implicit: bool, outer: [CatalogColumn], check_sort: bool) -> bool {
+    let targets = query.get("targetList") ?? std.json.Value.Null
+    let sorts = if check_sort { query.get("sortClause") ?? std.json.Value.Null } else { std.json.Value.Null }
+    if !json_has_sublink(targets) && !json_has_sublink(sorts) { return true }
+    let scratch = ScalarEffects {}
+    let probe_aliases: Set<str> = Set.new()
+    let probe_opt: Option<CatalogRows> = try catalog_range_with(mut scratch, data, source, mut probe_aliases, implicit, outer, [], std.json.Value.Null, .Some(0))
+    let .Some(probe_in) = move probe_opt else { return false }
+    let rest: Vec<CatalogRows> = if outer.is_empty() { [] } else { [.{ columns: outer.to_vec() }] }
+    let bound_opt: Option<CatalogRows> = try catalog_project_with(mut scratch, data, move probe_in, query, true, rest)
+    let .Some(bound_q) = move bound_opt else { return false }
+    for expr in bound_q.bindings {
+        if bound_has_outer_aggregate(expr) || expr.op is .Window(_) || expr.op is .KeySet(_) { return false }
+    }
+    true
+}
+
 priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None, bind_only: bool = false, for_exists: bool = false)
     -> CatalogRows fails { NotFound, Diagnostic } {
     let effects = ScalarEffects {}
     catalog_select_with(mut effects, data, query, outer, row, implicit, scoped, defer_errors, demand, bind_only, for_exists)?
 }
 
-priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None, bind_only: bool = false, for_exists: bool = false)
+priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None, bind_only: bool = false, for_exists: bool = false, dedup_top: bool = false)
     -> CatalogRows fails { NotFound, Diagnostic } {
     if !scoped && (try query.get("withClause")) is .Ok(clause) {
-        return with_query(mut effects, data, query, clause, outer, row, implicit, demand, bind_only, for_exists)?
+        return with_query(mut effects, data, query, clause, outer, row, implicit, demand, bind_only, for_exists, dedup_top)?
     }
     if (try query.get("valuesLists")) is .Ok(lists) { return value_rows(mut effects, data, query, lists, if bind_only { .Some(0) } else { demand })? }
     let operation = attribute(query, "op")?
@@ -1066,7 +1105,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
             input.columns = outer.to_vec()
             input.rows = if bind_only || row.is_empty() { [] } else { [row.to_vec()] }
         }
-        let result = catalog_project_with(mut effects, data, move input, query, bind_only || (!outer.is_empty() && row.is_empty()), [], false, demand, nf_ignore_sort)?
+        let result = catalog_project_with(mut effects, data, move input, query, bind_only || (!outer.is_empty() && row.is_empty()), [], false, demand, nf_ignore_sort, dedup_top)?
         return if bind_only { move result } else { catalog_page(move result, query)? }
     }
     let from = query.get("fromClause")?
@@ -1086,13 +1125,15 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
     let (p_lim, p_off) = query_page_bounds(query)?
     let ignore_sort = for_exists && (try query.get("limitOffset")) is .Err(_) &&
         attribute(query, "limitOption")? != "LIMIT_OPTION_WITH_TIES"
-    let sort_droppable = (try query.get("sortClause")) is .Err(_) ||
+    let has_sort = (try query.get("sortClause")) is .Ok(_)
+    let sort_droppable = !has_sort ||
         (ignore_sort && non_expanding_target(query.get("sortClause") ?? std.json.Value.Null))
     let range_streamable = from.len() == 1 && (try query.get("whereClause")) is .Err(_) &&
         sort_droppable && (try query.get("groupClause")) is .Err(_) &&
         (try query.get("havingClause")) is .Err(_) && (try query.get("distinctClause")) is .Err(_) &&
         (try query.get("windowClause")) is .Err(_) && attribute(query, "limitOption")? != "LIMIT_OPTION_WITH_TIES" &&
-        non_expanding_target(query.get("targetList") ?? std.json.Value.Null)
+        non_expanding_target(query.get("targetList") ?? std.json.Value.Null) &&
+        (bind_only || range_binds_without_outer_agg(data, query, from.at(0)?, implicit, outer, has_sort && ignore_sort))
     let range_demand: Option<u64> = if bind_only || demand == .Some(0) || p_lim == .Some(0) { .Some(0) }
         else if range_streamable {
             let own: Option<u64> = if p_lim is .Some(lim) { .Some(if lim > std.u64.MAX - p_off { std.u64.MAX } else { p_off + lim }) } else { .None }
@@ -1120,7 +1161,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
     }
     let result = catalog_project_with(mut effects, data, move input, query, bind_only || (!outer.is_empty() && row.is_empty()), rest,
         defer_errors && (try query.get("sortClause")) is .Err(_) && (try query.get("limitCount")) is .Err(_) &&
-        (try query.get("limitOffset")) is .Err(_) && (try query.get("distinctClause")) is .Err(_), demand, ignore_sort)?
+        (try query.get("limitOffset")) is .Err(_) && (try query.get("distinctClause")) is .Err(_), demand, ignore_sort, dedup_top)?
     effects.settings.truncate(range_base)
     if bind_only { return result }
     let paged = catalog_page(move result, query)?

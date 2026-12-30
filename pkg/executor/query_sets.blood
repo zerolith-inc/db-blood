@@ -188,35 +188,6 @@ priv fn check_recursive_refs(node: std.json.Value, name: str, mut count: u64, in
     }
 }
 
-priv fn json_has_aggregate(node: std.json.Value) -> bool {
-    if node.is_array() {
-        for i in 0..node.len() {
-            if (try node.at(i)) is .Ok(item) && json_has_aggregate(item) { return true }
-        }
-        return false
-    }
-    let .Object { keys, .. } = node else { return false }
-    if (try node.get("GroupingFunc")) is .Ok(_) { return true }
-    if (try node.get("FuncCall")) is .Ok(call) {
-        if (try call.get("agg_star")) is .Ok(_) || (try call.get("agg_order")) is .Ok(_) ||
-            (try call.get("agg_filter")) is .Ok(_) || (try call.get("agg_distinct")) is .Ok(_) {
-            return true
-        }
-        if (try call.get("funcname")) is .Ok(names) && names.len() > 0 {
-            if (try { attribute(names.at(names.len() - 1)?.get("String")?, "sval")? }) is .Ok(last) {
-                let lower = std.text.ascii_lower_str(last)
-                if aggregate_function_name(lower) || lower == "bool_or" || lower == "every" {
-                    return true
-                }
-            }
-        }
-    }
-    for i in 0..keys.len() {
-        if (try node.get(keys.get(i))) is .Ok(child) && json_has_aggregate(child) { return true }
-    }
-    false
-}
-
 priv fn non_expanding_target(node: std.json.Value) -> bool {
     if node.is_array() {
         for i in 0..node.len() {
@@ -229,8 +200,7 @@ priv fn non_expanding_target(node: std.json.Value) -> bool {
     if (try node.get("GroupingFunc")) is .Ok(_) { return false }
     if (try node.get("SubLink")) is .Ok(sub) {
         if (try sub.get("testexpr")) is .Ok(te) && !non_expanding_target(te) { return false }
-        let .Ok(subsel) = try sub.get("subselect") else { return false }
-        return !json_has_aggregate(subsel)
+        return (try sub.get("subselect")) is .Ok(_)
     }
     if (try node.get("FuncCall")) is .Ok(call) {
         if (try call.get("over")) is .Ok(_) || (try call.get("agg_star")) is .Ok(_) ||
@@ -255,8 +225,24 @@ priv fn non_expanding_target(node: std.json.Value) -> bool {
     true
 }
 
-priv fn simple_cte_limit(query: std.json.Value, name: str, demand: Option<u64> = .None, ignore_sort: bool = false) -> Option<u64> {
+priv fn derived_cte_limit(bind_scope: CatalogData, query: std.json.Value, name: str) -> Option<u64> {
     if (attribute(query, "op") ?? "") != "SETOP_NONE" { return .None }
+    for clause in ["targetList", "whereClause", "groupClause", "havingClause", "sortClause", "distinctClause", "windowClause"] {
+        if (try query.get(clause)) is .Ok(node) && (references_cte(node, name, false) ?? true) { return .None }
+    }
+    let .Ok(from) = try query.get("fromClause") else { return .None }
+    if from.len() != 1 { return .None }
+    let .Ok(derived) = try { from.at(0)?.get("RangeSubselect")? } else { return .None }
+    if (try derived.get("lateral")) is .Ok(lat) && lat.as_bool() == .Some(true) { return .None }
+    let .Ok(sub) = try { derived.get("subquery")?.get("SelectStmt")? } else { return .None }
+    simple_cte_limit(bind_scope, [], true, sub, name, .None, false)
+}
+
+priv fn simple_cte_limit(bind_scope: CatalogData, outer: [CatalogColumn], implicit: bool, query: std.json.Value, name: str, demand: Option<u64> = .None, ignore_sort: bool = false) -> Option<u64> {
+    if (attribute(query, "op") ?? "") != "SETOP_NONE" { return .None }
+    if (try query.get("fromClause")) is .Ok(from_check) && from_check.len() == 1 && (try { from_check.at(0)?.get("RangeSubselect")? }) is .Ok(_) {
+        return derived_cte_limit(bind_scope, query, name)
+    }
     let skip_sort = ignore_sort && (try query.get("limitOffset")) is .Err(_) &&
         (attribute(query, "limitOption") ?? "") != "LIMIT_OPTION_WITH_TIES" &&
         non_expanding_target(query.get("sortClause") ?? std.json.Value.Null)
@@ -276,6 +262,15 @@ priv fn simple_cte_limit(query: std.json.Value, name: str, demand: Option<u64> =
     for i in 0..targets.len() {
         let .Ok(val) = try { targets.at(i)?.get("ResTarget")?.get("val")? } else { return .None }
         if !non_expanding_target(val) { return .None }
+    }
+    let sort_node = if skip_sort { query.get("sortClause") ?? std.json.Value.Null } else { std.json.Value.Null }
+    if json_has_sublink(targets) || json_has_sublink(sort_node) {
+        let scratch = ScalarEffects {}
+        let bound_opt: Option<CatalogRows> = try catalog_select_with(mut scratch, bind_scope, query, outer, [], implicit, true, false, .Some(0), true)
+        let .Some(bound_q) = move bound_opt else { return .None }
+        for expr in bound_q.bindings {
+            if bound_has_outer_aggregate(expr) || expr.op is .Window(_) || expr.op is .KeySet(_) { return .None }
+        }
     }
     let own_lim: Option<u64> = if (try query.get("limitCount")) is .Ok(lim_node) {
         let .Ok(lim_const) = try lim_node.get("A_Const") else { return .None }
@@ -362,6 +357,15 @@ priv fn validate_recursive_step_columns(step_cols: [CatalogColumn], target_cols:
     }
 }
 
+priv fn single_cte_step(step: std.json.Value, name: str, ref_count: u64) -> bool {
+    if ref_count != 1 || (attribute(step, "op") ?? "") != "SETOP_NONE" { return false }
+    if (try step.get("withClause")) is .Ok(_) || (try step.get("valuesLists")) is .Ok(_) { return false }
+    let .Ok(from) = try step.get("fromClause") else { return false }
+    if from.len() != 1 { return false }
+    let .Ok(var) = try { from.at(0)?.get("RangeVar")? } else { return false }
+    (try var.get("schemaname")) is .Err(_) && (attribute(var, "relname") ?? "") == name
+}
+
 priv fn recursive_rows(mut effects: ScalarEffects, mut data: CatalogData, name: str, aliases: std.json.Value, query: std.json.Value, cap: Option<u64>)
     -> CatalogRows fails { NotFound, Diagnostic } {
     parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "all"])?
@@ -374,7 +378,6 @@ priv fn recursive_rows(mut effects: ScalarEffects, mut data: CatalogData, name: 
     let ref_count = 0u64
     check_recursive_refs(step, name, mut ref_count, false, false, false)?
     let all = (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true)
-    let seen: Set<Vec<u8>> = Set.new()
     let seed_cap: Option<u64> = if cap == .Some(0) { .Some(0) } else if all { cap } else { .None }
     let seed = catalog_select_with(mut effects, data, larg, [], [], true, false, false, seed_cap)?
     flatten_catalog_settings(mut effects.settings, mut seed)
@@ -394,55 +397,82 @@ priv fn recursive_rows(mut effects: ScalarEffects, mut data: CatalogData, name: 
     let deduped = false
     let total_bytes = 0u64
     if cap == .Some(0) { seed.rows.clear() }
+    let single_step = single_cte_step(step, name, ref_count)
+    let step_no_page = (try step.get("limitCount")) is .Err(_) && (try step.get("limitOffset")) is .Err(_)
+    let saved_epoch = data.step_epoch
+    data.step_epoch = if (try step.get("withClause")) is .Err(_) { std.sync.next_unique_id() } else { 0 }
+    let saved_deduped = effects.recursive_deduped
+    let saved_cols = std.mem.replace(mut effects.recursive_cols, result.columns.clone())
+    let saved_seen = std.mem.replace(mut effects.recursive_seen, Set.new())
     effects.recursive_depth += 1
-    while !seed.rows.is_empty() {
-        if !all && !deduped { filter_seen(mut seed, mut seen)? }
-        deduped = false
-        if seed.rows.is_empty() { break }
-        let working: Vec<Vec<Option<str>>> = []
-        for row in move seed.rows {
-            for cell in row {
-                if cell is .Some(v) { total_bytes += v.len() }
-                total_bytes += 16
-            }
-            if result.rows.len() >= 100000 || total_bytes >= 67108864 { fail Diagnostic { code: "54000" } }
-            result.rows.push(row.clone())
-            working.push(move row)
-            if cap is .Some(limit) && result.rows.len() >= limit { break }
-        }
-        if cap is .Some(limit) && result.rows.len() >= limit { break }
-        if cap is .Some(limit) && row_streaming_step(step, ref_count) {
-            let needed = limit - result.rows.len()
-            let next_seed = CatalogRows { columns: result.columns.clone() }
-            for w_row in move working {
-                data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone(), rows: [move w_row] })
-                let rem: Option<u64> = if all { .Some(needed - next_seed.rows.len()) } else { .None }
-                let part = catalog_select_with(mut effects, data, step, [], [], true, false, false, rem)?
-                flatten_catalog_settings(mut effects.settings, mut part)
-                if !validated_step {
-                    validate_recursive_step_columns(part.columns, result.columns, larg)?
-                    validated_step = true
+    try {
+        while !seed.rows.is_empty() {
+            if !all && !deduped { filter_seen(mut seed, mut effects.recursive_seen)? }
+            deduped = false
+            if seed.rows.is_empty() { break }
+            let working: Vec<Vec<Option<str>>> = []
+            for row in move seed.rows {
+                for cell in row {
+                    if cell is .Some(v) { total_bytes += v.len() }
+                    total_bytes += 16
                 }
-                part.columns = result.columns.clone()
-                if !all { filter_seen(mut part, mut seen)? }
-                for p_row in move part.rows {
-                    next_seed.rows.push(move p_row)
+                if result.rows.len() >= 100000 || total_bytes >= 67108864 { fail Diagnostic { code: "54000" } }
+                result.rows.push(row.clone())
+                working.push(move row)
+                if cap is .Some(limit) && result.rows.len() >= limit { break }
+            }
+            if cap is .Some(limit) && result.rows.len() >= limit { break }
+            if !single_step && cap is .Some(limit) && row_streaming_step(step, ref_count) {
+                let needed = limit - result.rows.len()
+                let next_seed = CatalogRows { columns: result.columns.clone() }
+                for w_row in move working {
+                    data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone(), rows: [move w_row] })
+                    let rem: Option<u64> = if all || step_no_page { .Some(needed - next_seed.rows.len()) } else { .None }
+                    effects.recursive_deduped = false
+                    let part = catalog_select_with(mut effects, data, step, [], [], true, false, false, rem, false, false, !all && rem.is_some())?
+                    flatten_catalog_settings(mut effects.settings, mut part)
+                    if !validated_step {
+                        validate_recursive_step_columns(part.columns, result.columns, larg)?
+                        validated_step = true
+                    }
+                    part.columns = result.columns.clone()
+                    if !all && !effects.recursive_deduped { filter_seen(mut part, mut effects.recursive_seen)? }
+                    for p_row in move part.rows {
+                        next_seed.rows.push(move p_row)
+                        if next_seed.rows.len() >= needed { break }
+                    }
                     if next_seed.rows.len() >= needed { break }
                 }
-                if next_seed.rows.len() >= needed { break }
+                deduped = !all
+                seed = move next_seed
+            } else {
+                let step_cap: Option<u64> = if cap is .Some(limit) && (all || (single_step && step_no_page)) {
+                    .Some(limit - result.rows.len())
+                } else { .None }
+                effects.recursive_deduped = false
+                data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone(), rows: move working })
+                seed = catalog_select_with(mut effects, data, step, [], [], true, false, false, step_cap, false, false, !all && step_cap.is_some())?
+                flatten_catalog_settings(mut effects.settings, mut seed)
+                validate_recursive_step_columns(seed.columns, result.columns, larg)?
+                seed.columns = result.columns.clone()
+                deduped = !all && effects.recursive_deduped
             }
-            deduped = !all
-            seed = move next_seed
-        } else {
-            let step_cap: Option<u64> = if all && cap is .Some(limit) { .Some(limit - result.rows.len()) } else { .None }
-            data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone(), rows: move working })
-            seed = catalog_select_with(mut effects, data, step, [], [], true, false, false, step_cap)?
-            flatten_catalog_settings(mut effects.settings, mut seed)
-            validate_recursive_step_columns(seed.columns, result.columns, larg)?
-            seed.columns = result.columns.clone()
         }
+    } catch {
+        err => {
+            effects.recursive_depth -= 1
+            effects.recursive_deduped = saved_deduped
+            effects.recursive_cols = move saved_cols
+            effects.recursive_seen = move saved_seen
+            data.step_epoch = saved_epoch
+            fail err
+        },
     }
     effects.recursive_depth -= 1
+    effects.recursive_deduped = saved_deduped
+    effects.recursive_cols = move saved_cols
+    effects.recursive_seen = move saved_seen
+    data.step_epoch = saved_epoch
     result
 }
 
@@ -478,8 +508,9 @@ priv fn cte_min_pop(mut heap: Vec<u64>) -> u64 {
 }
 
 priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, clause: std.json.Value, outer: [CatalogColumn],
-    row: [Option<str>], implicit: bool, demand: Option<u64> = .None, bind_only: bool = false, for_exists: bool = false) -> CatalogRows fails { NotFound, Diagnostic } {
+    row: [Option<str>], implicit: bool, demand: Option<u64> = .None, bind_only: bool = false, for_exists: bool = false, dedup_top: bool = false) -> CatalogRows fails { NotFound, Diagnostic } {
     let scoped = data.clone()
+    scoped.step_epoch = 0
     let recursive = (try clause.get("recursive")) is .Ok(flag) && flag.as_bool() == .Some(true)
     let list = clause.get("ctes")?
     let cte_names: Vec<str> = []
@@ -560,6 +591,36 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
     }
     let cte_caps: Vec<Option<u64>> = Vec.filled(list.len(), Option<u64>.None)
     if !bind_only {
+        let bind_scope = scoped.clone()
+        for i in order {
+            if !needed[i] { continue }
+            let cte = list.at(i)?.get("CommonTableExpr")?
+            let name = cte_names[i].clone()
+            let names = cte.get("aliascolnames") ?? std.json.Value.Null
+            if bind_scope.changes.get_cloned(name) is .Some(changed) {
+                let ren: Option<()> = try rename_columns(mut changed, names)
+                if ren.is_some() {
+                    bind_scope.ctes.insert(name, CatalogRows { columns: move changed.columns })
+                }
+                continue
+            }
+            let child = cte.get("ctequery")?.get("SelectStmt")?
+            let scratch = ScalarEffects {}
+            let bound_cte: Option<CatalogRows> = if self_refs[i] {
+                try {
+                    let larg = child.get("larg")?
+                    catalog_select_with(mut scratch, bind_scope, larg, [], [], true, false, false, .Some(0), true)?
+                }
+            } else {
+                try catalog_select_with(mut scratch, bind_scope, child, [], [], true, false, false, .Some(0), true)
+            }
+            if move bound_cte is .Some(cols_only) {
+                let ren: Option<()> = try rename_columns(mut cols_only, names)
+                if ren.is_some() {
+                    bind_scope.ctes.insert(name, CatalogRows { columns: move cols_only.columns })
+                }
+            }
+        }
         let ord_pos = order.len()
         while ord_pos > 0 {
             ord_pos -= 1
@@ -573,12 +634,12 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
             }
             let cname = cte_names[i]
             if roots.contains(cname) && needed_dependents[i].is_empty() {
-                cte_caps[i] = simple_cte_limit(query, cname, demand, for_exists)
+                cte_caps[i] = simple_cte_limit(bind_scope, outer, implicit, query, cname, demand, for_exists)
             } else if !roots.contains(cname) && needed_dependents[i].len() == 1 {
                 let consumer = needed_dependents[i][0]
                 if !scoped.changes.contains(cte_names[consumer]) {
                     let consumer_child = list.at(consumer)?.get("CommonTableExpr")?.get("ctequery")?.get("SelectStmt")?
-                    cte_caps[i] = simple_cte_limit(consumer_child, cname, cte_caps[consumer], false)
+                    cte_caps[i] = simple_cte_limit(bind_scope, [], true, consumer_child, cname, cte_caps[consumer], false)
                 }
             }
         }
@@ -628,7 +689,7 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
     for s_idx in cte_base..effects.settings.len() {
         cte_changes.push(effects.settings[s_idx].clone())
     }
-    let out = catalog_select_with(mut effects, scoped, query, outer, row, implicit, true, false, demand, bind_only, for_exists)?
+    let out = catalog_select_with(mut effects, scoped, query, outer, row, implicit, true, false, demand, bind_only, for_exists, dedup_top)?
     if bind_only && !ctes_cacheable {
         out.bind_simple = false
         out.independent_set = false
