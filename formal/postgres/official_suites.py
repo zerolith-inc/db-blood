@@ -391,7 +391,7 @@ def evaluate(
     *,
     calibrate=False,
     workers=None,
-    suite_timeout=6.0,
+    suite_timeout=None,
     artifacts_dir=None,
     report=None,
     only=None,
@@ -421,7 +421,10 @@ def evaluate(
 
     os.environ.pop("PGREQUIREAUTH", None)
 
+    explicit_workers = workers is not None
     workers = max(1, min(workers or min(8, os.cpu_count() or 4), 16))
+    regress_timeout = 6.0 if suite_timeout is None else suite_timeout
+    iso_timeout = 60.0 if suite_timeout is None else suite_timeout
     if not calibrate and not executable:
         raise ValueError("executable path is required unless --calibrate is set")
     resolved_exe = None if calibrate else Path(executable).resolve(strict=True)
@@ -465,7 +468,7 @@ def evaluate(
             env_base.pop("PGREQUIREAUTH", None)
 
             if calibrate:
-                cal_timeout = max(suite_timeout, 60.0)
+                cal_timeout = 60.0 if suite_timeout is None else max(suite_timeout, 60.0)
                 cal_env = dict(
                     env_base,
                     PGDATESTYLE="Postgres, MDY",
@@ -630,7 +633,7 @@ def evaluate(
                             name = entry["name"]
                             key = f"regress/{name}"
                             timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
-                                entry, dsn, cand_env, reg_build_dir, regress_dir, isolation_bin, suite_timeout
+                                entry, dsn, cand_env, reg_build_dir, regress_dir, isolation_bin, regress_timeout
                             )
                             last_regress_key = key
                             last_regress_args = (entry, raw_bytes, exp_files)
@@ -649,7 +652,7 @@ def evaluate(
                                 last_regress_key = None
                             else:
                                 merged[key] = finalize_direct_suite(
-                                    entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
+                                    entry, timed_out, raw_bytes, rc, exp_files, regress_timeout, artifacts_dir
                                 )
                                 if timed_out:
                                     late_exit = stop_zerolith(proc)
@@ -678,8 +681,11 @@ def evaluate(
                                 exit_code=final_exit,
                             )
 
-                iso_timeout = max(suite_timeout, 60.0)
-                iso_workers = min(workers, 4, max(1, len(isolation_entries)))
+                iso_workers = (
+                    min(workers, max(1, len(isolation_entries)))
+                    if explicit_workers
+                    else min(workers, 4, max(1, len(isolation_entries)))
+                )
 
                 def run_cand_isolation_shard(shard_id, entries):
                     out = {}
@@ -1085,7 +1091,7 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, default=None)
     parser.add_argument("--markdown", type=Path, default=None)
     parser.add_argument("--workers", type=int, default=None)
-    parser.add_argument("--suite-timeout", type=float, default=6.0)
+    parser.add_argument("--suite-timeout", type=float, default=None)
     parser.add_argument("--only", help="Comma-separated suite names or kind/name keys for targeted runs")
     args = parser.parse_args(argv)
 

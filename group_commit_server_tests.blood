@@ -273,6 +273,21 @@ priv layer GroupProbe(
     }
 }
 
+// Hold the reactor after the first complete UPDATE has been read. The other
+// seven connections were idle at poll time and become readable before dispatch.
+priv layer InFlightNet(entered: std.sync.Channel<()>, release: std.sync.Channel<()>): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, spare)?
+        if pgwire.buffered_query_size(into.view_of()).is_some() &&
+            contains_subslice(into.view_of(), std.bytes.of_str("UPDATE inflight SET v=v+1 WHERE id=0")) {
+            let _ = entered.send(())
+            let _ = try release.recv()
+        }
+        n
+    }
+    ..
+}
+
 priv layer ListeningFs(
     listening_ch: std.sync.Channel<()>,
     move probe: std.sync.Shared<ServerProbeState>
@@ -341,6 +356,23 @@ priv fn run_test_clients(
     send_query_frame(a.fd, "CREATE TABLE ctl_gate(id bigint PRIMARY KEY, v bigint); INSERT INTO ctl_gate VALUES (1, 0); CREATE TABLE items(id bigint PRIMARY KEY, tag text); CREATE INDEX items_tag_idx ON items(tag); CREATE TABLE serial_items(id SERIAL PRIMARY KEY, tag text); CREATE INDEX serial_items_tag_idx ON serial_items(tag)")?
     let .Ok(created_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "create tags") }
     assert created_tags == ["CREATE TABLE", "INSERT 0 1", "CREATE TABLE", "CREATE INDEX", "CREATE TABLE", "CREATE INDEX"]
+
+    send_query_frame(ctl.fd, "CREATE TABLE inflight(id bigint PRIMARY KEY,v bigint); INSERT INTO inflight VALUES (0,0),(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0)")?
+    let .Ok(setup) = try command_tags(read_until_ready(mut ctl)?) else { fail std.sys.io(.Invalid, "inflight setup") }
+    assert setup == ["CREATE TABLE", "INSERT 0 8"]
+    let writers: Vec<SqlClient> = []
+    defer { for w in move writers { std.sys.Net.close_quiet(move w.fd) } }
+    for _ in 0..8 { writers.push(connect_sql(port, password, salt_b64, iterations)?) }
+    let before_updates = probe.with { s => s.wal_syncs.load(.Acquire) }
+    send_query_frame(writers[0].fd, "UPDATE inflight SET v=v+1 WHERE id=0")?
+    let _ = try entered_ch.recv()
+    for i in 1..8 { send_query_frame(writers[i].fd, "UPDATE inflight SET v=v+1 WHERE id=$i")? }
+    let _ = release_ch.send(())
+    for w in mut writers {
+        let .Ok(tags) = try command_tags(read_until_ready(mut w)?) else { fail std.sys.io(.Invalid, "inflight update") }
+        assert tags == ["UPDATE 1"]
+    }
+    assert (probe.with { s => s.wal_syncs.load(.Acquire) }) == before_updates + 1
 
     // 1. Four concurrent multi-row SERIAL inserts coalesce both shared sequence advances
     // and row+index commits under a single WAL durability sync.
@@ -606,7 +638,9 @@ test "server batches concurrent SQL commits under one sync, withholds acks on fl
                     defer release_probe(move client_probe)
                     run_test_clients(port, password, salt_b64, iterations, listening_ch, entered_ch, release_ch, client_probe)?
                 }
-                let server_outcome: Option<()> = try serve_sql(mut local.engine, false, network, .None, signals, verifier, operator, .None, work, replies, mut progress, false)
+                let server_outcome: Option<()> = provide { InFlightNet(entered_ch, release_ch) } {
+                    try serve_sql(mut local.engine, false, network, .None, signals, verifier, operator, .None, work, replies, mut progress, false)
+                }
                 std.tasks.Task.join(move clients_task)?
                 assert server_outcome.is_none()
             }
@@ -619,6 +653,8 @@ test "server batches concurrent SQL commits under one sync, withholds acks on fl
             assert recovered.database == database
             let now = wall_seconds()
             let s = executor.Session.new(0)
+            let updates = s.query(mut recovered.engine, now, "SELECT count(*) FROM inflight WHERE v=1")?
+            assert updates.results[0] is .Rows { rows: changed, .. } && changed == [[.Some("8")]]
             let heap = s.query(mut recovered.engine, now, "SELECT id, tag FROM items ORDER BY id")?
             let .Rows { rows: heap_rows, .. } = heap.results[0] else { assert false; return }
             assert heap_rows == [

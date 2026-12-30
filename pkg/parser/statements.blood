@@ -100,7 +100,7 @@ pub enum Statement {
     Insert { alias: str = "", table: str, schema: str = "", targets: Vec<(str, i32)> = [], rows: Vec<Vec<Literal>>, conflict: Option<Conflict> = .None, source: Option<std.json.Value> = .None, returning: Vec<ResultTarget> = [] }
     Update { alias: str = "", condition: str = "", source: Option<std.json.Value> = .None, extra: Vec<(str, Literal, i32, i32)> = [], table: str, schema: str = "", column: str, value: Literal, predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
     Delete { alias: str = "", condition: str = "", source: Option<std.json.Value> = .None, table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
-    Select { table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, order: Option<str>, descending: bool = false, page: Page = .{}, targets: Vec<ResultTarget> = [.Star], count: bool = false }
+    Select { table: str, schema: str = "", predicate: Option<Comparison>, conjuncts: Vec<Comparison> = [], excluded: bool = false, order: Option<str>, descending: bool = false, page: Page = .{}, targets: Vec<ResultTarget> = [.Star], count: bool = false }
     JoinRows(Join)
     ObjectIds(Vec<ObjectRef>)
     ConnectionValues(Vec<ConnectionTarget>)
@@ -137,11 +137,40 @@ pub fn batch(sql: str) -> Vec<Statement> needs { PgQuery } fails { Error } {
     out
 }
 
+@derive(Copy, Eq, Show)
+pub struct TermLocation { filter: i32 = 0, comparison: i32 = 0, operand: i32 = 0 }
+
+// Keep the original single-predicate layout. Build complete SELECT filters
+// before attaching locations so a rejected suffix cannot leak a partial plan.
+priv struct SelectFilters {
+    first: Option<Comparison> = .None, rest: Vec<Comparison> = [],
+    head: TermLocation = .{}, tail: Vec<TermLocation> = [],
+}
+
+priv fn add_filter(mut filters: SelectFilters, move term: Comparison, pos: TermLocation) {
+    if filters.first.is_none() {
+        filters.first = .Some(move term)
+        filters.head = pos
+    } else {
+        filters.rest.push(move term)
+        filters.tail.push(pos)
+    }
+}
+
+priv fn finish_filters(move filters: SelectFilters, mut at: Locations) -> (Option<Comparison>, Vec<Comparison>) {
+    at.filter = filters.head.filter
+    at.comparison = filters.head.comparison
+    at.operand = filters.head.operand
+    at.conjunct_locations = move filters.tail
+    (move filters.first, move filters.rest)
+}
+
 // Keep syntax offsets beside the typed operands. libpg_query uses byte
 // offsets. Reserve zero for absent positions and convert to characters
 // once when emitting an error, including any preceding statements.
 @derive(Eq)
 pub struct Locations {
+    conjunct_locations: Vec<TermLocation> = [],
     returning_exprs: Option<std.json.Value> = .None,
     subscripts: Vec<Literal> = [],
     target_alias: str = "", target_columns: Vec<str> = [], condition: str = "",
@@ -196,6 +225,22 @@ pub fn located(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
 
 priv fn located_json(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
     decode_json(parse(sql)?)?
+}
+
+// Re-parse a single non-locking SELECT into its full JSON AST representation
+// when wire Parse supplies explicit parameter OIDs requiring general operator resolution.
+pub fn catalog_select_fallback(sql: str) -> Option<Located> needs { PgQuery } {
+    let .Ok(json) = try parse(sql) else { return .None }
+    let .Ok(doc) = try std.json.Doc.parse(json) else { return .None }
+    let .Some(nodes) = doc.root().get("stmts") else { return .None }
+    if !nodes.is_array() || nodes.len() != 1 { return .None }
+    let .Some(item) = nodes.at(0) else { return .None }
+    let .Some(stmt) = item.get("stmt") else { return .None }
+    let .Some(query) = stmt.get("SelectStmt") else { return .None }
+    if query.get("lockingClause").is_some() { return .None }
+    let at = Locations { values: [] }
+    match try statement(stmt, mut at) { .Ok(_) | .Err(_) => {} }
+    .Some(.{ statement: .Catalog(query.to_value()), at })
 }
 
 priv fn decode_json(json: str) -> Vec<Located> fails { Error } {

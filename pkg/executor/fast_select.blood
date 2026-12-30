@@ -1,0 +1,367 @@
+namespace executor
+
+// Only push down comparisons in the stored key representation. Retain the
+// complete filter for lock rechecks, widened IN lists and other residuals.
+priv fn add_select_terms(scan: RowFilter, mut terms: Vec<BoundTerm>) {
+    match scan {
+        .And(items) => for item in items { add_select_terms(item, mut terms) },
+        .Column(slot, _, cell, op) => {
+            if bound_operator(op) is .Some(symbol) {
+                terms.push(.{ slot, op: symbol, values: [cell.clone()] })
+            }
+        },
+        .Any(slot, _, values, _, false) => terms.push(.{ slot, op: "=", values: values.clone() }),
+        _ => {},
+    }
+}
+
+priv fn equality_term(terms: [BoundTerm], slot: u64) -> Option<u64> {
+    for i in 0..terms.len() {
+        if terms[i].slot == slot && terms[i].op == "=" && terms[i].rhs_oid == 0 { return .Some(i) }
+    }
+    .None
+}
+
+// Single-column IN lists scale linearly with the query text, whereas independent
+// IN lists across multiple composite-key columns form a Cartesian product. Cap
+// multi-list point enumeration so large products fall back to bounded range scans.
+priv fn point_lookup_ready(slots: [u64], terms: [BoundTerm]) -> bool {
+    if slots.is_empty() { return false }
+    let product = 1u64
+    let multi = 0u64
+    for slot in slots {
+        let .Some(i) = equality_term(terms, slot) else { return false }
+        let count = terms[i].values.len()
+        if count == 0 { return true }
+        if count > 1 {
+            multi += 1
+            if product > 64 / count { product = 65 } else { product *= count }
+        }
+    }
+    multi <= 1 || product <= 64
+}
+
+priv fn unique_slots(idx: catalog.Index) -> Vec<u64> {
+    if !idx.unique || idx.deferrable { return [] }
+    let slots = [idx.column]
+    for slot in idx.tail { slots.push(slot) }
+    slots
+}
+
+priv fn primary_prefix_rank(primary: [u64], terms: [BoundTerm], sort: SortKey) -> u64 {
+    if primary.is_empty() { return 0 }
+    let leading = 0u64
+    for slot in primary {
+        let .Some(i) = equality_term(terms, slot) else { break }
+        if terms[i].values.len() != 1 { break }
+        leading += 1
+    }
+    let next = primary[std.num.min(leading, primary.len() - 1)]
+    let matches_order = sort is .Column(pos) && (pos == primary[0] || (leading > 0 && pos == next))
+    if leading > 0 { return if matches_order { 5u64 } else { 3u64 } }
+    if (for term in terms { if term.slot == primary[0] && term.op != "=" && term.rhs_oid == 0 { break true } } else { false }) {
+        return if matches_order { 4u64 } else { 2u64 }
+    }
+    if sort is .Column(pos) && pos == primary[0] { 1u64 } else { 0u64 }
+}
+
+priv fn select_path(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm],
+    sort: SortKey, mut cache: SchemaCache, allow_index: bool = true, allow_order_index: bool = true) -> Path
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    if !allow_index { return .Heap }
+    let effective_sort = if allow_order_index { sort } else { SortKey.Constant }
+    if !table.view.is_empty() || (terms.is_empty() && !(effective_sort is .Column(_))) { return .Heap }
+    let primary = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
+    if point_lookup_ready(primary, terms) { return .Heap }
+    let selected = Path.Heap
+    let best = primary_prefix_rank(primary, terms, effective_sort)
+    let can_improve = if best >= 4 {
+        for term in terms { if term.op == "=" && term.rhs_oid == 0 && !primary.contains(term.slot) { break true } } else { false }
+    } else if best == 3 {
+        (for term in terms { if term.rhs_oid == 0 && !primary.contains(term.slot) { break true } } else { false }) ||
+            (effective_sort is .Column(pos) && !primary.contains(pos))
+    } else { true }
+    if !can_improve { return .Heap }
+    for idx in read_indexes(mut e, tx, table, mut cache)? {
+        if idx.gist || idx.lower || !idx.predicate.is_empty() { continue }
+        let equality = equality_term(terms, idx.column).is_some()
+        if equality && point_lookup_ready(unique_slots(idx), terms) { return .Index(idx.name.clone()) }
+        let ordered = !idx.hash && idx.pattern.is_empty()
+        let matches_order = ordered && effective_sort is .Column(pos) && pos == idx.column
+        let rank = if equality { if matches_order { 5u64 } else { 3u64 } }
+            else if !ordered { 0u64 }
+            else if (for term in terms { if term.slot == idx.column && term.rhs_oid == 0 { break true } } else { false }) {
+                if matches_order { 4u64 } else { 2u64 }
+            }
+            else if matches_order { 1u64 }
+            else { 0u64 }
+        if rank > best { selected = .Index(idx.name.clone()); best = rank }
+    }
+    selected
+}
+
+// point_rows handles single choices and one IN directly. With independent
+// IN lists, enumerate distinct tuples without materializing the product.
+priv fn select_points(mut e: transactions.Engine, tx: u64, table: catalog.Table, owner: str,
+    slots: [u64], terms: [BoundTerm]) -> Candidates
+    needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if point_rows(mut e, tx, table, owner, slots, terms)? is .Some(rows) { return move rows }
+    let choices: Vec<Vec<keys.Value>> = []
+    let kinds: Vec<keys.Kind> = []
+    let values: Vec<keys.Value> = []
+    for slot in slots {
+        let i = equality_term(terms, slot) ?? fail catalog.Error.Corrupt
+        let seen: Set<keys.Value> = Set.new()
+        let items: Vec<keys.Value> = []
+        for cell in terms[i].values { if seen.insert(cell.clone()) { items.push(cell.clone()) } }
+        if items.is_empty() { return .{} }
+        kinds.push(table.columns[slot].kind)
+        values.push(items[0].clone())
+        choices.push(move items)
+    }
+    let cursors = Vec.filled(slots.len(), 0u64)
+    let result = Candidates {}
+    loop {
+        check_time(e.deadline())?
+        let point = point_candidate(mut e, tx, catalog.composite(owner, kinds, values)?)?
+        for entry in move point.entries { result.entries.push(move entry) }
+        let i = slots.len()
+        loop {
+            if i == 0 {
+                if result.entries.len() > 1 { result.entries.sort_by { a, b => a.key.cmp(b.key) } }
+                return move result
+            }
+            i -= 1
+            cursors[i] = (cursors[i] + 1) % choices[i].len()
+            values[i] = choices[i][cursors[i]].clone()
+            if cursors[i] != 0 { break }
+        }
+    }
+}
+
+// A secondary posting group ends after every locator for that value.
+// For a composite mapping the same operation skips all trailing columns.
+priv fn intersect_bound(mut span: keys.Group, op: str, move group: keys.Group) fails { catalog.Error } {
+    let bound = if op == ">" || op == "<=" { group.upper ?? fail catalog.Error.Corrupt } else { move group.lower }
+    if op == ">" || op == ">=" {
+        if bound.cmp(span.lower) is .Greater { span.lower = move bound }
+    } else if span.upper.is_none() || (span.upper is .Some(end) && bound.cmp(end) is .Less) {
+        span.upper = .Some(move bound)
+    }
+}
+
+priv struct SelectInput {
+    points: Candidates = .{}, spans: Vec<keys.Group> = [], kind: EntryKind = .Heap, ordered: bool = false,
+    nulls_first: bool = false,
+}
+
+// All type tags precede the tuple. Strip the encoded NULL placeholders
+// from a valid mapping to recover the typed prefix, then append key parts.
+priv fn primary_prefix_span(table: catalog.Table, slots: [u64], terms: [BoundTerm]) -> Option<(u64, keys.Group)>
+    fails { catalog.Error } {
+    let leading: Vec<keys.Value> = []
+    for slot in slots {
+        let .Some(i) = equality_term(terms, slot) else { break }
+        if terms[i].values.len() != 1 { break }
+        leading.push(terms[i].values[0].clone())
+    }
+    if leading.len() == slots.len() { return .None }
+    let next = slots[leading.len()]
+    if leading.is_empty() && !(for term in terms { if term.slot == next && term.op != "=" && term.rhs_oid == 0 { break true } } else { false }) {
+        return .None
+    }
+    let kinds: Vec<keys.Kind> = []
+    let columns: Vec<keys.Column> = []
+    let empty: Vec<keys.Value> = []
+    for slot in slots {
+        let kind = table.columns[slot].kind
+        kinds.push(kind)
+        columns.push(.{ kind })
+        empty.push(.Null)
+    }
+    let key = catalog.composite(table.name, kinds, empty)?
+    let .Ok(suffix) = try keys.encode(columns, empty) else { fail catalog.Error.Corrupt }
+    key.truncate(key.len() - suffix.len())
+    let .Ok(prefix) = try keys.encode(columns[..leading.len()], leading) else { fail catalog.Error.Corrupt }
+    key.push_bytes(prefix)
+    let span = keys.prefix_group(key.clone())
+    for term in terms {
+        if term.slot != next || term.op == "=" || term.rhs_oid != 0 { continue }
+        if term.values.is_empty() {
+            return .Some((leading.len(), .{ lower: [1], upper: .Some([0]) }))
+        }
+        let .Ok(part) = try keys.encode([columns[leading.len()]], [term.values[0].clone()]) else { fail catalog.Error.Corrupt }
+        let bound = key.clone()
+        bound.push_bytes(part)
+        intersect_bound(mut span, term.op, keys.prefix_group(move bound))?
+    }
+    .Some((leading.len(), move span))
+}
+
+priv fn primary_input(table: catalog.Table, slots: [u64], terms: [BoundTerm], sort: SortKey) -> SelectInput
+    fails { catalog.Error } {
+    let ordered = sort is .Column(slot) && slot == slots[0]
+    if primary_prefix_span(table, slots, terms)? is .Some((leading_len, span)) {
+        if sort is .Column(slot) && slot == slots[leading_len] { ordered = true }
+        return .{ kind: .Mapping, ordered, spans: [move span] }
+    }
+    if slots.len() > 1 && equality_term(terms, slots[0]) is .Some(i) &&
+        terms[i].values.len() > 0 && terms[i].values.len() <= 64 {
+        let kinds: Vec<keys.Kind> = []
+        let columns: Vec<keys.Column> = []
+        let empty: Vec<keys.Value> = []
+        for slot in slots {
+            let kind = table.columns[slot].kind
+            kinds.push(kind)
+            columns.push(.{ kind })
+            empty.push(.Null)
+        }
+        let base = catalog.composite(table.name, kinds, empty)?
+        let .Ok(suffix) = try keys.encode(columns, empty) else { fail catalog.Error.Corrupt }
+        base.truncate(base.len() - suffix.len())
+        let spans: Vec<keys.Group> = []
+        let seen: Set<Vec<u8>> = Set.new()
+        for cell in terms[i].values {
+            let .Ok(part) = try keys.encode([columns[0]], [cell.clone()]) else { fail catalog.Error.Corrupt }
+            let prefix = base.clone()
+            prefix.push_bytes(part)
+            let group = keys.prefix_group(move prefix)
+            if seen.insert(group.lower.clone()) { spans.push(move group) }
+        }
+        if ordered { spans.sort_by { a, b => a.lower.cmp(b.lower) } }
+        return .{ kind: .Mapping, ordered, spans: move spans }
+    }
+    if ordered { return .{ kind: .Mapping, ordered, spans: [catalog.primary_group(table.name)?] } }
+    .{ spans: [catalog.heap_group(table.name)?] }
+}
+
+priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm],
+    path: Path, sort: SortKey, descending: bool, forced_heap: bool, bitmap_only: bool = false) -> SelectInput
+    needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if forced_heap { return .{ spans: [catalog.heap_group(table.name)?] } }
+    let effective_sort = if bitmap_only { SortKey.Constant } else { sort }
+    if path is .Heap {
+        let slots = if table.primary_deferrable { [] } else { catalog.primary_columns(table)? }
+        if slots.is_empty() { return .{ spans: [catalog.heap_group(table.name)?] } }
+        if point_lookup_ready(slots, terms) {
+            return .{ points: select_points(mut e, tx, table, table.name, slots, terms)? }
+        }
+        return primary_input(table, slots, terms, effective_sort)?
+    }
+    let .Index(name) = path else { fail Diagnostic { code: "0A000" } }
+    let key = catalog.definition(table.name, name)?
+    let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
+    let idx = catalog.read_index(table, key, bytes)?
+    if idx.gist || idx.lower || !idx.predicate.is_empty() { fail Diagnostic { code: "0A000" } }
+    let slots = unique_slots(idx)
+    if point_lookup_ready(slots, terms) {
+        return .{ points: select_points(mut e, tx, table, name, slots, terms)? }
+    }
+    let kind = table.columns[idx.column].kind
+    let ordered = effective_sort is .Column(slot) && slot == idx.column
+    if equality_term(terms, idx.column) is .Some(i) {
+        let spans: Vec<keys.Group> = []
+        let seen: Set<Vec<u8>> = Set.new()
+        for cell in terms[i].values {
+            let group = catalog.index_group(table.name, name, kind, cell)?
+            if seen.insert(group.lower.clone()) { spans.push(move group) }
+        }
+        if ordered { spans.sort_by { a,b => a.lower.cmp(b.lower) } }
+        return .{ kind: .Posting, spans: move spans, ordered }
+    }
+    if idx.hash || !idx.pattern.is_empty() { fail Diagnostic { code: "0A000" } }
+    let span = catalog.postings(table.name, name, kind)?
+    let bounded = false
+    for term in terms {
+        if term.slot != idx.column || term.rhs_oid != 0 { continue }
+        if !bounded {
+            span.upper = .Some(catalog.index_group(table.name, name, kind, .Null)?.lower)
+            bounded = true
+        }
+        intersect_bound(mut span, term.op, catalog.index_group(table.name, name, kind, term.values[0])?)?
+    }
+    if !bounded && !ordered { fail Diagnostic { code: "0A000" } }
+    // PostgreSQL DESC places NULLs first. Read that peer group forward
+    // and reverse only the non-NULL interval, sharing one LIMIT budget.
+    let field = table.columns[idx.column]
+    if !bounded && descending && !field.primary && !field.required {
+        let nulls = catalog.index_group(table.name, name, kind, .Null)?
+        span.upper = .Some(nulls.lower.clone())
+        return .{ kind: .Posting, ordered, spans: [move span, move nulls], nulls_first: true }
+    }
+    .{ kind: .Posting, ordered, spans: [move span] }
+}
+
+priv fn bitmap_heap_candidates(table_name: str, move input: Candidates) -> Candidates fails { catalog.Error } {
+    if input.kind is .Heap { return move input }
+    let ids: Vec<u64> = Vec.with_capacity(input.entries.len())
+    for entry in move input.entries {
+        let key = if input.kind is .Mapping { entry.value.clone() ?? fail catalog.Error.Corrupt } else { entry.key }
+        ids.push(catalog.locator(key)?)
+    }
+    ids.sort()
+    let bitmap_entries: Vec<types.Change> = Vec.with_capacity(ids.len())
+    let prev = 0u64
+    let has_prev = false
+    for id in ids {
+        if has_prev && id == prev { continue }
+        prev = id
+        has_prev = true
+        bitmap_entries.push(.{ key: catalog.heap(table_name, id)?, value: .None })
+    }
+    .{ kind: .Posting, entries: move bitmap_entries }
+}
+
+// Start at OFFSET + LIMIT even for residual filters. If a row was rejected,
+// advance past the last examined key and grow the batch on the same cut.
+priv fn read_select(mut e: transactions.Engine, tx: u64, table: catalog.Table, scan: RowFilter, terms: [BoundTerm],
+    path: Path, sort: SortKey, access: RowAccess, stop: u64, count: bool, descending: bool, forced_heap: bool,
+    mask: Option<[bool]>, bitmap_only: bool = false)
+    -> (Vec<Record>, u64, bool) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if scan is .Never { return ([], 0, false) }
+    if !table.view.is_empty() {
+        let (rows, size) = view_rows(mut e, tx, table, scan, access, if sort is .Constant { stop } else { std.u64.MAX }, count)?
+        return (move rows, size, false)
+    }
+    let input = select_input(mut e, tx, table, terms, path, sort, descending, forced_heap, bitmap_only)?
+    let limit = if input.ordered || sort is .Constant { stop } else { std.u64.MAX }
+    let out: Vec<Record> = []
+    if input.spans.is_empty() {
+        let points = if bitmap_only { bitmap_heap_candidates(table.name, move input.points)? } else { move input.points }
+        let size = decode_candidates(mut e, tx, table, scan, access, "select", move points, limit, count, mask, mut out)?
+        return (move out, size, false)
+    }
+    if bitmap_only && !(input.kind is .Heap) {
+        let collected = Candidates { kind: input.kind }
+        for span in move input.spans {
+            if span.upper is .Some(end) && !(span.lower.cmp(end) is .Less) { continue }
+            for entry in move e.scan(tx, span.lower, span.upper)? { collected.entries.push(move entry) }
+        }
+        let sorted_bitmap = bitmap_heap_candidates(table.name, move collected)?
+        let size = decode_candidates(mut e, tx, table, scan, access, "select", move sorted_bitmap, limit, count, mask, mut out)?
+        return (move out, size, false)
+    }
+    if input.ordered && descending { input.spans.reverse() }
+    let total = 0u64
+    for span in move input.spans {
+        let reverse = input.ordered && descending && !input.nulls_first
+        input.nulls_first = false
+        let batch = limit - total
+        loop {
+            if span.upper is .Some(end) && !(span.lower.cmp(end) is .Less) { break }
+            let entries = e.scan_bounded(tx, span.lower, span.upper, batch, reverse)?
+            let more = entries.len() == batch
+            if more {
+                let last = entries[entries.len()-1].key.clone()
+                if reverse { span.upper = .Some(move last) }
+                else { last.push(0); span.lower = move last }
+            }
+            let rows = Candidates { kind: input.kind, entries: move entries }
+            total += decode_candidates(mut e, tx, table, scan, access, "select", move rows, limit - total, count, mask, mut out)?
+            if total == limit || !more { break }
+            batch = std.num.max(32u64, std.num.min(batch, 2048u64) * 2)
+        }
+        if total == limit { break }
+    }
+    (move out, total, input.ordered)
+}
