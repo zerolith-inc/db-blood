@@ -225,36 +225,25 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
             e.start_at(tx, now)?
             if owned_target {
                 let table = read_schema(mut e, tx, name, key, 0)?
-                if find_owned_sequence(table, input).is_none() {
+                let .Some(pos) = find_owned_sequence(table, input) else {
                     e.end_statement(tx)?
                     if cmd.missing_ok { continue }
                     fail Diagnostic { code: "42P01" }
                 }
                 let _ = row_access(mut e, s, table, "owner", false, space.is_empty(), 0)?
+                if !cmd.cascade {
+                    let owner_oid = object_id(mut e, tx, name)?
+                    let seq_oid = serial_oid(owner_oid, attribute_number(table, pos))
+                    let (owner_space, _) = relation_parts(name)
+                    let full_seq_name = relation_name(owner_space, input)
+                    check_sequence_default_dependents(mut e, tx, seq_oid, full_seq_name, input, temporary, cmd.targets.len() > 1, .Some((name.clone(), pos)))?
+                }
             } else if cmd.tag == "DROP SEQUENCE" {
                 let seq_bytes = e.get(tx, catalog.sequence_key(name)?)? ?? fail Diagnostic { code: "42809" }
                 if !temporary && current_user(s) != login_name(s) && !catalog.owns(catalog.authorization(e.get(tx,catalog.authorization_key())?)?,current_user(s),name) { fail Diagnostic { code: "42501" } }
                 let seq_oid = decode_sequence(seq_bytes)?.oid
                 if !cmd.cascade {
-                    for table in all_tables(mut e,tx)? {
-                        for pos in 0..table.columns.len() {
-                            if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, name)? {
-                                fail sequence_dependency(table,pos,input,cmd.targets.len()>1)
-                            }
-                        }
-                    }
-                    if !temporary && e.temporary_visible(tx, catalog.temporary_namespace())? {
-                        e.use_temporary(tx, true)?
-                        for table in all_tables(mut e, tx)? {
-                            for pos in 0..table.columns.len() {
-                                if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, name)? {
-                                    e.use_temporary(tx, false)?
-                                    fail sequence_dependency(table,pos,input,cmd.targets.len()>1)
-                                }
-                            }
-                        }
-                        e.use_temporary(tx, false)?
-                    }
+                    check_sequence_default_dependents(mut e, tx, seq_oid, name, input, temporary, cmd.targets.len() > 1, .None)?
                 }
             } else {
                 let table = read_schema(mut e, tx, name, key, 0)?
@@ -364,7 +353,33 @@ priv fn clear_table_sequence_defaults(mut table: catalog.Table, seqs: [(u32, str
     changed
 }
 
-priv fn owned_sequences_for_tables(mut e: transactions.Engine, tx: u64, oids: Set<u32>) -> Vec<(u32, str)>
+priv fn check_sequence_default_dependents(mut e: transactions.Engine, tx: u64,
+    seq_oid: u32, seq_name: str, input: str, temporary: bool, multiple: bool,
+    skip_owner: Option<(str, u64)>)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    for table in all_tables(mut e, tx)? {
+        for pos in 0..table.columns.len() {
+            if skip_owner is .Some((owner_name, owner_pos)) && table.name == owner_name && pos == owner_pos { continue }
+            if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, seq_name)? {
+                fail sequence_dependency(table, pos, input, multiple)
+            }
+        }
+    }
+    if !temporary && e.temporary_visible(tx, catalog.temporary_namespace())? {
+        e.use_temporary(tx, true)?
+        for table in all_tables(mut e, tx)? {
+            for pos in 0..table.columns.len() {
+                if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, seq_name)? {
+                    e.use_temporary(tx, false)?
+                    fail sequence_dependency(table, pos, input, multiple)
+                }
+            }
+        }
+        e.use_temporary(tx, false)?
+    }
+}
+
+priv fn owned_sequences_for_tables(mut e: transactions.Engine, tx: u64, names: [str], oids: Set<u32>) -> Vec<(u32, str)>
     fails { catalog.Error, transactions.Error, branches.Error } {
     if oids.is_empty() { return [] }
     let result: Vec<(u32, str)> = []
@@ -373,6 +388,22 @@ priv fn owned_sequences_for_tables(mut e: transactions.Engine, tx: u64, oids: Se
         let seq = decode_sequence(entry.value.clone() ?? fail catalog.Error.Corrupt)?
         if seq.owner_table != 0 && oids.contains(seq.owner_table) {
             result.push((seq.oid, catalog.sequence_name(entry.key)?))
+        }
+    }
+    for name in names {
+        let .Some(tb) = e.get(tx, catalog.table_key(name)?)? else { continue }
+        if tb.is_empty() { continue }
+        let .Some(ob) = e.get(tx, catalog.relation_oid(name)?)? else { continue }
+        let table_oid = decode_oid(ob)?
+        let table = catalog.decode(tb)?
+        let (space, _) = relation_parts(table.name)
+        for pos in 0..table.columns.len() {
+            let col = table.columns[pos]
+            if col.serial || !col.identity.is_empty() {
+                let seq_oid = serial_oid(table_oid, attribute_number(table, pos))
+                let seq_name = relation_name(space, sequence_label(table, pos))
+                result.push((seq_oid, seq_name))
+            }
         }
     }
     result
@@ -394,7 +425,7 @@ priv fn drop_dependents(mut e: transactions.Engine, s: Session, names: Vec<str>,
             let _ = parent_oids.insert(decode_oid(ob)?)
         }
     }
-    let owned_seqs = owned_sequences_for_tables(mut e, tx, parent_oids)?
+    let owned_seqs = owned_sequences_for_tables(mut e, tx, names, parent_oids)?
     if !target_temporary {
         let dropped_children: Vec<str> = []
         e.use_temporary(tx, false)?
@@ -549,6 +580,12 @@ priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, 
         fail sequence_dependency(table,pos,seq_name,multiple)
     }
     let oid = relation_identity(mut e, tx, owner)?.oid
+    let seq_oid = serial_oid(oid, attribute_number(table, pos))
+    if cascade {
+        let (owner_space, _) = relation_parts(owner)
+        clear_sequence_default_dependents(mut e, s, tx, seq_oid, relation_name(owner_space, seq_name), temporary)?
+        e.use_temporary(tx, temporary)?
+    }
     put(mut e, tx, sequence_key(table, oid, pos), .None)?
     table.columns[pos].serial = false
     table.columns[pos].no_default = false
