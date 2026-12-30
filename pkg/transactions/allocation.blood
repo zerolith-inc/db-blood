@@ -197,6 +197,30 @@ priv fn changes_of_ends(ends: Map<Vec<u8>, u64>) -> Vec<types.Change> fails { Er
     move changes
 }
 
+priv fn branch_high_water(db: branches.Database, branch: u64, key: Vec<u8>) -> u64 fails { branches.Error } {
+    let .Some(bytes) = db.latest(branch, key)? else { return 0 }
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(value) = reader.u64_be() else { fail branches.Error.Corrupt }
+    if !reader.is_empty() { fail branches.Error.Corrupt }
+    value
+}
+
+priv fn monotonic_counter_changes(db: branches.Database, branch: u64,
+    mut batch_high_water: Map<(u64, Vec<u8>), u64>, ends: Map<Vec<u8>, u64>)
+    -> Vec<types.Change> fails { branches.Error } {
+    let changes: Vec<types.Change> = Vec.with_capacity(ends.len())
+    for key in ends.keys_view() {
+        let end = ends.lookup(key) ?? fail branches.Error.Corrupt
+        let hw = std.num.max(branch_high_water(db, branch, key)?, batch_high_water.lookup((branch, key.clone())) ?? 0)
+        if end <= hw { continue }
+        batch_high_water.insert((branch, key.clone()), end)
+        let value = Vec.with_capacity_u8(8)
+        value.push_u64_be(end)
+        changes.push(.{ key: key.clone(), value: .Some(move value) })
+    }
+    move changes
+}
+
 priv fn counter_batch_write(e: Engine, account: Option<u64>, cost: LogicalCost, branch: u64,
     changes: [types.Change]) -> branches.BatchWrite {
     let charge: Option<branches.WorkCharge> = if account is .Some(slot) && (cost.rows != 0 || cost.write_bytes != 0) {
@@ -211,28 +235,40 @@ pub fn Engine.flush_tx_counters(mut e: Engine, id: u64, now: u64 = 0)
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     if e.pending.owner == id { flush_counters(mut e)? }
     let i = index(e, id)?
-    let .Some(sc) = std.mem.replace(mut e.active[i].pending_shared, .None) else { return }
-    let changes = changes_of_ends(sc.ends)?
+    let .Some(preview) = e.active[i].pending_shared else { return }
     let account = e.active[i].account
     let branch = e.active[i].branch
-    let at_now = std.num.max(std.num.max(now, sc.now), e.db.observed_time())
-    let version = try { publish_charged(mut e, account, sc.cost, branch, move changes, at_now)? } catch {
-        err => {
-            e.reject(id)?
-            fail err
-        },
+    let at_now = std.num.max(std.num.max(now, preview.now), e.db.observed_time())
+    let seen_hw: Map<(u64, Vec<u8>), u64> = Map.new()
+    let changes = monotonic_counter_changes(e.db, branch, mut seen_hw, preview.ends)?
+    if changes.is_empty() {
+        let .Some(sc) = std.mem.replace(mut e.active[i].pending_shared, .None) else { return }
+        if account is .Some(slot) && (sc.cost.rows != 0 || sc.cost.write_bytes != 0) {
+            refund(mut e.accounts[slot].usage, sc.cost)
+        }
+        return
     }
-    if sc.exempt { let _ = e.active[i].own_allocations.insert(version) }
+    let write = counter_batch_write(e, account, preview.cost, branch, changes)
+    if !e.db.can_write_batch(at_now, [write])? { fail branches.Error.Capacity }
+    let slot = index(e, id)?
+    let .Some(sc) = std.mem.replace(mut e.active[slot].pending_shared, .None) else { return }
+    let version = publish_charged(mut e, account, sc.cost, branch, move changes, at_now)?
+    if sc.exempt { let _ = e.active[slot].own_allocations.insert(version) }
+}
+
+priv fn flush_staged_shared(mut e: Engine, now: u64 = 0)
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    let ids: Vec<u64> = []
+    for tx in e.active {
+        if tx.pending_shared.is_some() { ids.push(tx.id) }
+    }
+    for id in ids { e.flush_tx_counters(id, now)? }
 }
 
 priv fn flush_all_counters(mut e: Engine)
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     flush_counters(mut e)?
-    let ids: Vec<u64> = []
-    for tx in e.active {
-        if tx.pending_shared.is_some() { ids.push(tx.id) }
-    }
-    for id in ids { e.flush_tx_counters(id)? }
+    flush_staged_shared(mut e)?
 }
 
 priv fn observe_all_counters(mut e: Engine) needs { std.sys.Fs, commit.Events } fails { branches.Error } {
@@ -305,25 +341,6 @@ priv fn flush_counters(mut e: Engine) needs { std.sys.Fs, commit.Events }
                 fail err
             },
         }
-        if !fits && tentative.len() > 1 {
-            let other_ids: Vec<u64> = []
-            for other in e.active {
-                if other.id != id && other.pending_shared.is_some() { other_ids.push(other.id) }
-            }
-            try {
-                for oid in other_ids { e.flush_tx_counters(oid, check_now)? }
-                let retry_now = std.num.max(merged.now, e.db.observed_time())
-                fits = e.db.can_write_batch(retry_now, [own_write])?
-            } catch {
-                err => {
-                    if account is .Some(slot) && (merged.cost.rows != 0 || merged.cost.write_bytes != 0) {
-                        refund(mut e.accounts[slot].usage, merged.cost)
-                    }
-                    e.reject(id)?
-                    fail err
-                },
-            }
-        }
         if !fits {
             if account is .Some(slot) && (merged.cost.rows != 0 || merged.cost.write_bytes != 0) {
                 refund(mut e.accounts[slot].usage, merged.cost)
@@ -336,26 +353,39 @@ priv fn flush_counters(mut e: Engine) needs { std.sys.Fs, commit.Events }
         finish_statement(mut e, slot)?
         return
     }
-    if e.active[i].pending_shared.is_some() {
-        try { e.flush_tx_counters(id, batch.now)? } catch {
-            err => {
-                if account is .Some(slot) && (batch.cost.rows != 0 || batch.cost.write_bytes != 0) {
-                    refund(mut e.accounts[slot].usage, batch.cost)
-                }
-                if batch.cleanup is .Abort { e.abort(id)? } else { e.reject(id)? }
-                fail err
-            },
-        }
-        i = index(e, id)?
-    }
-    let changes = changes_of_ends(batch.ends)?
-    let version = try { publish_charged(mut e, account, batch.cost, branch, move changes, batch.now)? } catch {
+    try { flush_staged_shared(mut e, batch.now)? } catch {
         err => {
+            if account is .Some(slot) && (batch.cost.rows != 0 || batch.cost.write_bytes != 0) {
+                refund(mut e.accounts[slot].usage, batch.cost)
+            }
             if batch.cleanup is .Abort { e.abort(id)? } else { e.reject(id)? }
             fail err
         },
     }
-    if batch.exempt { let _ = e.active[i].own_allocations.insert(version) }
+    i = index(e, id)?
+    let seen_hw: Map<(u64, Vec<u8>), u64> = Map.new()
+    let changes = try { monotonic_counter_changes(e.db, branch, mut seen_hw, batch.ends)? } catch {
+        err => {
+            if account is .Some(slot) && (batch.cost.rows != 0 || batch.cost.write_bytes != 0) {
+                refund(mut e.accounts[slot].usage, batch.cost)
+            }
+            if batch.cleanup is .Abort { e.abort(id)? } else { e.reject(id)? }
+            fail err
+        },
+    }
+    if changes.is_empty() {
+        if account is .Some(slot) && (batch.cost.rows != 0 || batch.cost.write_bytes != 0) {
+            refund(mut e.accounts[slot].usage, batch.cost)
+        }
+    } else {
+        let version = try { publish_charged(mut e, account, batch.cost, branch, move changes, batch.now)? } catch {
+            err => {
+                if batch.cleanup is .Abort { e.abort(id)? } else { e.reject(id)? }
+                fail err
+            },
+        }
+        if batch.exempt { let _ = e.active[i].own_allocations.insert(version) }
+    }
     match batch.cleanup {
         .End => finish_statement(mut e, i)?,
         .Abort => e.abort(id)?,
@@ -380,7 +410,7 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
     if e.pending.owner != 0 && (e.pending.owner != id || e.pending.now != now) { flush_counters(mut e)? }
     let i = require_state(e, id, true)?
     if e.active[i].level is .Serializable {
-        flush_all_counters(mut e)?
+        flush_staged_shared(mut e, now)?
         i = require_state(e, id, true)?
     }
     let branch = e.active[i].branch

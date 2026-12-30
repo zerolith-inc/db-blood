@@ -471,10 +471,22 @@ pub fn Engine.can_batch_commit(e: Engine, id: u64) -> bool fails { Error } {
     !tx.edits.entries.is_empty() || has_durable_ranges(tx) || tx.pending_shared.is_some()
 }
 
-priv fn run_single_commit(mut e: Engine, id: u64, now: u64, actor: Option<branches.Actor>)
+priv enum CommitStepOp {
+    Flush,
+    Commit(u64, u64, Option<branches.Actor>),
+    Abort(u64),
+}
+
+priv fn run_commit_step(mut e: Engine, op: CommitStepOp)
     -> Result<Resolution, CommitError>
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
-    try { .Ok(e.commit_tx(id, now, actor)?) } catch {
+    try {
+        match op {
+            .Commit(id, now, actor) => .Ok(e.commit_tx(id, now, actor)?),
+            .Flush => { flush_counters(mut e)?; .Ok(.ReadOnly) },
+            .Abort(id) => { e.abort(id)?; .Ok(.RolledBack) },
+        }
+    } catch {
         Error.Invalid => .Err(.Tx(.Invalid)),
         Error.Failed => .Err(.Tx(.Failed)),
         Error.Serialization => .Err(.Tx(.Serialization)),
@@ -491,6 +503,12 @@ priv fn run_single_commit(mut e: Engine, id: u64, now: u64, actor: Option<branch
         branches.Error.Corrupt => .Err(.Branch(.Corrupt)),
         _ => ?,
     }
+}
+
+priv fn run_single_commit(mut e: Engine, id: u64, now: u64, actor: Option<branches.Actor>)
+    -> Result<Resolution, CommitError>
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    run_commit_step(mut e, .Commit(id, now, actor.clone()))?
 }
 
 priv fn remove_batch_tx(mut e: Engine, i: u64) -> Option<branches.Error> {
@@ -535,19 +553,19 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
         match try e.db.readmit(e.active[i].access, at_now, .Some(e.active[i].reader)) {
             .Ok(access) => e.active[i].access = access,
             .Err(berr) => {
-                outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id) ?? .Branch(berr))
+                outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id)? ?? .Branch(berr))
                 continue
             },
         }
         let range_changes: Vec<types.Change> = []
         if (try publish_ranges_batch(e.db, mut batch_high_water, e.active[i], mut range_changes)) is .Err(berr) {
-            outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id) ?? .Branch(berr))
+            outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id)? ?? .Branch(berr))
             continue
         }
         let changes = e.active[i].edits.entries.clone()
         for item in move range_changes { changes.push(move item) }
         if changes.is_empty() && e.active[i].pending_shared.is_none() {
-            outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id) is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
+            outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             continue
         }
         let account = e.active[i].account
@@ -555,15 +573,27 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
         let counter_idx: Option<u64> = .None
         let counter_cost = LogicalCost {}
         if e.active[i].pending_shared is .Some(sc) {
-            let .Ok(counter_changes) = try changes_of_ends(sc.ends) else {
-                outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id) ?? .Tx(.Invalid))
+            let .Ok(counter_changes) = try monotonic_counter_changes(e.db, branch, mut batch_high_water, sc.ends) else {
+                outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id)? ?? .Branch(.Corrupt))
                 continue
             }
-            counter_idx = .Some(writes.len())
             counter_cost = sc.cost
-            writes.push(counter_batch_write(e, account, sc.cost, branch, counter_changes))
+            if !counter_changes.is_empty() {
+                counter_idx = .Some(writes.len())
+                writes.push(counter_batch_write(e, account, sc.cost, branch, counter_changes))
+            }
         }
         if changes.is_empty() {
+            if counter_idx.is_none() {
+                if e.active[i].pending_shared.is_some() {
+                    e.active[i].pending_shared = .None
+                    if account is .Some(slot) && (counter_cost.rows != 0 || counter_cost.write_bytes != 0) {
+                        refund(mut e.accounts[slot].usage, counter_cost)
+                    }
+                }
+                outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
+                continue
+            }
             // A transaction with only shared counter advances has no private commit frame.
             active_entries.push(.{
                 pos: entry.pos, id: entry.id, actor: entry.actor.clone(),
@@ -597,7 +627,7 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
             fail commit.Error.Unknown
         },
         err => {
-            for entry in active_entries { let _ = abort_batch_tx(mut e, entry.id) }
+            for entry in active_entries { let _ = abort_batch_tx(mut e, entry.id)? }
             fail err
         },
     }
@@ -625,7 +655,8 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
                             continue
                         }
                         if account is .Some(slot) && (entry.counter_cost.rows != 0 || entry.counter_cost.write_bytes != 0) {
-                            settle(mut e.accounts[slot].usage, entry.counter_cost)
+                            if entry.counter_idx.is_some() { settle(mut e.accounts[slot].usage, entry.counter_cost) }
+                            else { refund(mut e.accounts[slot].usage, entry.counter_cost) }
                         }
                         remember_commit(mut e, move witness)
                         outcomes[entry.pos] = .Ok(.ReadOnly)
@@ -644,7 +675,8 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
                     }
                     if account is .Some(slot) {
                         if entry.counter_cost.rows != 0 || entry.counter_cost.write_bytes != 0 {
-                            settle(mut e.accounts[slot].usage, entry.counter_cost)
+                            if entry.counter_idx.is_some() { settle(mut e.accounts[slot].usage, entry.counter_cost) }
+                            else { refund(mut e.accounts[slot].usage, entry.counter_cost) }
                         }
                         if cost.rows != 0 || cost.write_bytes != 0 {
                             settle(mut e.accounts[slot].usage, cost)
@@ -662,7 +694,7 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
                     commit.Error.Unknown => fail commit.Error.Unknown,
                     err => {
                         for rest in m + 1..active_entries.len() {
-                            let _ = abort_batch_tx(mut e, active_entries[rest].id)
+                            let _ = abort_batch_tx(mut e, active_entries[rest].id)?
                         }
                         fail err
                     },
@@ -671,38 +703,25 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
         },
         .Err(berr) => {
             for entry in active_entries {
-                outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id) ?? .Branch(berr))
+                outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id)? ?? .Branch(berr))
             }
         },
     }
 }
 
-priv fn abort_batch_tx(mut e: Engine, id: u64) -> Option<CommitError> {
-    try {
-        e.abort(id)?
-        .None
-    } catch {
-        Error.Invalid => .Some(.Tx(.Invalid)),
-        Error.Failed => .Some(.Tx(.Failed)),
-        Error.Serialization => .Some(.Tx(.Serialization)),
-        Error.BudgetExceeded => .Some(.Tx(.BudgetExceeded)),
-        Error.ReadOnly => .Some(.Tx(.ReadOnly)),
-        Error.LockUnavailable => .Some(.Tx(.LockUnavailable)),
-        Error.Waiting => .Some(.Tx(.Waiting)),
-        Error.Deadlock => .Some(.Tx(.Deadlock)),
-        Error.MissingSavepoint => .Some(.Tx(.MissingSavepoint)),
-        branches.Error.Invalid => .Some(.Branch(.Invalid)),
-        branches.Error.Unavailable => .Some(.Branch(.Unavailable)),
-        branches.Error.Corrupt => .Some(.Branch(.Corrupt)),
-        branches.Error.Conflict => .Some(.Branch(.Conflict)),
-        branches.Error.Capacity => .Some(.Branch(.Capacity)),
+priv fn abort_batch_tx(mut e: Engine, id: u64) -> Option<CommitError>
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    match run_commit_step(mut e, .Abort(id))? {
+        .Ok(_) => .None,
+        .Err(cerr) => .Some(cerr),
     }
 }
 
-priv fn abort_batch_items(mut e: Engine, items: [CommitItem], fallback: CommitError) -> Vec<Result<Resolution, CommitError>> {
+priv fn abort_batch_items(mut e: Engine, items: [CommitItem], fallback: CommitError) -> Vec<Result<Resolution, CommitError>>
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
     let out: Vec<Result<Resolution, CommitError>> = Vec.with_capacity(items.len())
     for item in items {
-        let err = abort_batch_tx(mut e, item.id) ?? fallback
+        let err = abort_batch_tx(mut e, item.id)? ?? fallback
         out.push(.Err(err))
     }
     move out
@@ -714,22 +733,8 @@ pub fn Engine.commit_batch(mut e: Engine, now: u64, items: [CommitItem]) -> Vec<
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
     if items.is_empty() { return [] }
     if e.pending.owner != 0 {
-        try { flush_counters(mut e)? } catch {
-            Error.Invalid => return abort_batch_items(mut e, items, .Tx(.Invalid)),
-            Error.Failed => return abort_batch_items(mut e, items, .Tx(.Failed)),
-            Error.Serialization => return abort_batch_items(mut e, items, .Tx(.Serialization)),
-            Error.BudgetExceeded => return abort_batch_items(mut e, items, .Tx(.BudgetExceeded)),
-            Error.ReadOnly => return abort_batch_items(mut e, items, .Tx(.ReadOnly)),
-            Error.LockUnavailable => return abort_batch_items(mut e, items, .Tx(.LockUnavailable)),
-            Error.Waiting => return abort_batch_items(mut e, items, .Tx(.Waiting)),
-            Error.Deadlock => return abort_batch_items(mut e, items, .Tx(.Deadlock)),
-            Error.MissingSavepoint => return abort_batch_items(mut e, items, .Tx(.MissingSavepoint)),
-            branches.Error.Capacity => return abort_batch_items(mut e, items, .Branch(.Capacity)),
-            branches.Error.Invalid => return abort_batch_items(mut e, items, .Branch(.Invalid)),
-            branches.Error.Unavailable => return abort_batch_items(mut e, items, .Branch(.Unavailable)),
-            branches.Error.Corrupt => return abort_batch_items(mut e, items, .Branch(.Corrupt)),
-            branches.Error.Conflict => return abort_batch_items(mut e, items, .Branch(.Conflict)),
-            _ => ?,
+        if run_commit_step(mut e, .Flush)? is .Err(cerr) {
+            return abort_batch_items(mut e, items, cerr)?
         }
     }
     let outcomes: Vec<Result<Resolution, CommitError>> = Vec.filled(items.len(), .Ok(.ReadOnly))
@@ -760,7 +765,7 @@ pub fn Engine.commit_batch(mut e: Engine, now: u64, items: [CommitItem]) -> Vec<
             continue
         }
         if !has_w && e.active[i].pending_shared.is_none() {
-            outcomes[pos] = if abort_batch_tx(mut e, id) is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
+            outcomes[pos] = if abort_batch_tx(mut e, id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             continue
         }
         chunk.push(.{ pos, id, actor })
