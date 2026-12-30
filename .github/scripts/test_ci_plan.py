@@ -25,6 +25,13 @@ def test_stages_cover_all_required_observations():
     assert "stress-fuzz" in covered
 
 
+def test_blood_evidence_uses_the_engine_disk_pool():
+    workflow = jobs("verify.yml")
+    # The base comparison runs uncached live journal tests for Blood diffs.
+    assert workflow["evidence"]["runs-on"] == workflow["engine"]["runs-on"]
+    assert "nix" in workflow["evidence"]["runs-on"]
+
+
 def test_engine_runs_outside_matrix_but_stays_in_collection():
     workflow = jobs("verify.yml")
     assert "needs.plan.outputs.has_matrix_checks == 'true'" in workflow["checks"]["if"]
