@@ -1,0 +1,116 @@
+namespace branches
+
+test "checkpoint detects a changed payload even without the manifest checksum" {
+    let c = initial()
+    let data = Vec.filled(8192, 37u8)
+    publish(mut c, 1, 1, .Write { branch: 0, changes: [.{ key: [0], value: .Some(data.clone()) }] })?
+    let blocks = encode_blocks(checkpoint(c, 2)?)?
+    assert get(decode_blocks(blocks, true)?, 1, [0]) == .Some(data)
+    let pos = blocks[2].len() - 8
+    blocks[2][pos] = 38
+    assert (try decode_blocks(blocks, true)) is .Err(Error.Corrupt)
+}
+
+test "a fork delta omits restored values and insert delete pairs on either side" {
+    let c = initial()
+    let rows: Vec<types.Change> = []
+    for i in 0..5000u64 {
+        rows.push(.{ key: [(i / 256).to_u8(), (i % 256).to_u8()], value: .Some([42]) })
+    }
+    publish(mut c, 1, 1, .Write { branch: 0, changes: move rows })?
+    publish(mut c, 2, 2, .Fork { source: 1, name: [98] })?
+    publish(mut c, 3, 3, .Write { branch: 0, changes: [
+        .{ key: [0, 0], value: .None }, .{ key: [10, 0], value: .None }, .{ key: [255], value: .Some([]) },
+    ] })?
+    publish(mut c, 4, 4, .Write { branch: 0, changes: [
+        .{ key: [0, 0], value: .Some([42]) }, .{ key: [255], value: .None },
+    ] })?
+    publish(mut c, 5, 5, .Write { branch: 2, changes: [.{ key: [0, 0], value: .Some([]) }] })?
+    let want = Diff { base: 1, left: 4, right: 5,
+        lhs: [.{ key: [10, 0], before: .Some([42]), after: .None }],
+        rhs: [.{ key: [0, 0], before: .Some([42]), after: .Some([]) }] }
+    assert diff(c, 4, 5) == want
+    let saved = decode_blocks(encode_blocks(checkpoint(c, 90000)?)?, true)?
+    assert diff(saved, 4, 5) == want
+    assert diff(saved, 1, 4).rhs == want.lhs
+}
+
+priv fn reseal_run(mut bytes: Vec<u8>) {
+    let end = bytes.len() - 4
+    let crc = std.hash.crc32c(bytes[..end])
+    bytes.put_u32_le(end, crc)
+}
+
+test "recovery rejects noncanonical runs even with a matching CRC" {
+    let c = initial()
+    publish(mut c, 1, 1, .Write { branch: 0, changes: [
+        .{ key: [0], value: .Some(Vec.filled(257, 42u8)) },
+        .{ key: [1], value: .Some([]) }, .{ key: [2], value: .None },
+    ] })?
+    let blocks = encode_blocks(checkpoint(c, 2)?)?
+    let saved = decode_blocks(blocks, true)?
+    assert encode_blocks(saved)? == blocks
+    assert encoded_size(saved.nodes[1])? == blocks[2].len()
+    assert scan(saved, 1, [], .None) == c.nodes[1].changes.slice(0, 2)
+    // Magic, zone endpoints, first block row and offset, filter, external
+    // offset, and the second key (duplicate of the first).
+    for pos in [8u64, 11, 48, 53, 54, 58, 66, 83, 99] {
+        let bad = blocks.clone()
+        bad[2][pos] ^= 1
+        reseal_run(mut bad[2])
+        assert (try decode_blocks(bad, true)) is .Err(Error.Corrupt)
+    }
+}
+
+@tag("native")
+test "bounded comparison pages keep their pinned cuts across a checkpoint and later writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let big = Vec.filled(8192, 5u8)
+        let actor = Actor { principal: "writer" }
+        let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some(big.clone()) }] }, .Some(actor))?
+        let _ = db.apply(2, .Write { branch: 0, changes: [
+            .{ key: [1], value: .None }, .{ key: [2], value: .Some([]) },
+        ] })?
+        let pinned = db.compare(2, .Branch { id: 0, at: .Version(1) }, .Branch { id: 0, at: .Head })?
+        let _ = db.apply(3, .Write { branch: 0, changes: [.{ key: [1], value: .Some(big.clone()) }] })?
+        let _ = db.apply(90000, .Checkpoint)?
+        assert db.creation(pinned.left, [1])? == .Some(.{ branch: 0, cut: 1 })
+        let .Some(by) = db.attribution(pinned.left, [1])? else { fail Error.Invalid }
+        assert by.principal == "writer" && by.version == 1
+        let page = db.changes(pinned, [1], .Some([2]))?
+        assert page.base == 1 && page.left == 1 && page.right == 2 && page.lhs.is_empty()
+        assert page.rhs == [.{ key: [1], before: .Some(big), after: .None }]
+        assert db.changes(pinned, [2], .None)?.rhs == [.{ key: [2], before: .None, after: .Some([]) }]
+        assert db.changes(pinned, [2], .Some([1]))?.rhs.is_empty()
+        db.finish_comparison(pinned)?
+        assert (try db.changes(pinned, [], .None)) is .Err(Error.Invalid)
+    }
+}
+
+test "overlapping checkpoint and WAL runs retain large values and shadowed deletions at every cut" {
+    let c = initial()
+    for id in 1..=12u64 {
+        let changes: Vec<types.Change> = [
+            .{ key: [0], value: if id % 3 == 0 { .None } else { .Some(Vec.filled(257, id.to_u8())) } },
+            .{ key: [id.to_u8()], value: .Some(Vec.filled(512, id.to_u8())) },
+        ]
+        publish(mut c, id, id, .Write { branch: 0, changes: move changes })?
+    }
+    let saved = decode_blocks(encode_blocks(checkpoint(c, 12)?)?, true)?
+    publish(mut saved, 14, 14, .Write { branch: 0, changes: [.{ key: [0], value: .Some([]) }] })?
+    for cut in 1..=12u64 {
+        assert get(saved, cut, [0]) == c.nodes[cut].changes[0].value
+        assert scan(saved, cut, [], .None) == scan(c, cut, [], .None)
+    }
+    let edits: Vec<types.Change> = [
+        .{ key: [1], value: .Some([]) }, .{ key: [1], value: .None }, .{ key: [2], value: .Some([99]) },
+    ]
+    assert merged(saved, 14, [], .Some([3]), edits) == [
+        .{ key: [0], value: .Some([]) }, .{ key: [2], value: .Some([99]) },
+    ]
+    let next = decode_blocks(encode_blocks(checkpoint(saved, 100000)?)?, true)?
+    assert scan(next, 14, [], .None) == scan(saved, 14, [], .None)
+}

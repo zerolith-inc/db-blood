@@ -1,0 +1,92 @@
+namespace storage
+
+pub const INLINE_LIMIT: u64 = 256
+priv const BLOCK_BYTES: u64 = 32768
+
+// Offsets are relative to the value section. A zero-width span has no
+// external value, so an inline empty put stays distinct from a tombstone.
+@derive(Eq, Show)
+pub struct Payload { ends: Vec<u64> = [], bytes: Vec<u8> = [] }
+
+pub fn Payload.length(p: Payload, row: u64) -> u64 {
+    if p.ends.is_empty() { return 0 }
+    p.ends[row + 1] - p.ends[row]
+}
+
+pub fn Payload.value(p: Payload, rows: Vec<types.Change>, row: u64) -> Option<Vec<u8>> {
+    if p.length(row) == 0 { return rows[row].value.clone() }
+    .Some(p.bytes.slice(p.ends[row], p.ends[row + 1]))
+}
+
+pub fn Payload.split(mut rows: Vec<types.Change>) -> Payload {
+    let p = Payload {}
+    for i in 0..rows.len() {
+        if rows[i].value is .Some(data) && data.len() > INLINE_LIMIT {
+            if p.ends.is_empty() { p.ends = Vec.filled(i + 1, 0u64) }
+            p.bytes.push_bytes(data)
+            rows[i].value = .None
+        }
+        if !p.ends.is_empty() { p.ends.push(p.bytes.len()) }
+    }
+    move p
+}
+
+@derive(Copy, Eq, Show)
+pub struct Block { row: u64, offset: u64 }
+
+@derive(Eq, Show)
+pub struct RunIndex { blocks: Vec<Block> = [], words: Vec<u64> = [], key_bytes: u64 = 0, value_bytes: u64 = 0 }
+
+// Four independent 16-bit lanes in one 64-bit Bloom block. The high bits
+// select the block, disjoint from the four low nibbles selecting its bits.
+priv fn bloom(key: Vec<u8>, count: u64) -> (u64, u64) {
+    let h = std.hash.wyhash(key, 0)
+    let bits = (1u64 << (h & 15)) | (1u64 << (16 + ((h >> 4) & 15))) |
+        (1u64 << (32 + ((h >> 8) & 15))) | (1u64 << (48 + ((h >> 12) & 15)))
+    ((h >> 16) % count, bits)
+}
+
+pub fn RunIndex.build(rows: Vec<types.Change>, p: Payload) -> RunIndex {
+    let index = RunIndex { words: Vec.filled((rows.len() + 4) / 5, 0u64) }
+    let start = 0u64
+    for i in 0..rows.len() {
+        let key = rows[i].key
+        let (word, bits) = bloom(key, index.words.len())
+        index.words[word] |= bits
+        let n = if rows[i].value is .Some(data) { data.len() } else { p.length(i) }
+        if n > INLINE_LIMIT { index.value_bytes += n }
+        let size = 8 + key.len() + (if n > INLINE_LIMIT { 8u64 } else { n })
+        // A single oversized key gets a block of its own.
+        if i == 0 || index.key_bytes - start + size > BLOCK_BYTES {
+            start = index.key_bytes
+            index.blocks.push(.{ row: i, offset: start })
+        }
+        index.key_bytes += size
+    }
+    move index
+}
+
+// The first and last keys are the run's zone map. Block fences reference
+// the first row directly, without keeping another copy of long keys.
+pub fn RunIndex.lower_bound(index: RunIndex, rows: Vec<types.Change>, key: Vec<u8>) -> u64 {
+    if rows.is_empty() || std.bytes.cmp(rows[0].key, key) != .Less { return 0 }
+    if std.bytes.cmp(rows[rows.len() - 1].key, key) == .Less { return rows.len() }
+    seek(index, rows, key)
+}
+
+priv fn seek(index: RunIndex, rows: Vec<types.Change>, key: Vec<u8>) -> u64 {
+    let end = index.blocks.view_of().partition_point { b => std.bytes.cmp(rows[b.row].key, key) != .Greater }
+    let lo = index.blocks[end - 1].row
+    let hi = if end == index.blocks.len() { rows.len() } else { index.blocks[end].row }
+    lo + rows.view_of()[lo..hi].partition_point { row => std.bytes.cmp(row.key, key) == .Less }
+}
+
+pub fn RunIndex.find(index: RunIndex, rows: Vec<types.Change>, key: Vec<u8>) -> Option<u64> {
+    if rows.is_empty() || std.bytes.cmp(key, rows[0].key) == .Less ||
+        std.bytes.cmp(key, rows[rows.len() - 1].key) == .Greater { return .None }
+    let (word, bits) = bloom(key, index.words.len())
+    if index.words[word] & bits != bits { return .None }
+    let i = seek(index, rows, key)
+    if i < rows.len() && std.bytes.eq(rows[i].key, key) { return .Some(i) }
+    .None
+}
