@@ -16,6 +16,8 @@ pub struct Proposal {
     priv lookup: Vec<(Vec<u8>, str, u64)> = [],
     priv relations: Vec<Vec<u8>> = [],
     priv clashes: Vec<(str, Vec<keys.Value>)> = [],
+    priv blocked_moves: Set<(str, str, str)> = Set.new(),
+    priv blocked_constraints: Set<(str, Option<str>)> = Set.new(),
     origins: Vec<branches.ApprovedRow> = [],
     base: u64, status: str = "ready", edits: Vec<types.Change> = [],
     cost: transactions.LogicalCost = .{}, effects: Vec<std.json.Value> = [],
@@ -28,9 +30,14 @@ pub struct Proposal {
 // extracts its own target columns (primary key or standalone unique index).
 priv struct RowMove { parent: str, old: Vec<keys.Value>, new: Vec<keys.Value> }
 
-// The storage slot of a source row on the target. A row keeps its slot
-// when its key moves, so that a later review can follow it further.
-priv struct Placement { key: Vec<keys.Value>, id: u64 }
+// Row slots remain stable while applying a table's ordered delta. A
+// placement identifies the target locator of a moved source key.
+priv struct ReviewRows {
+    positions: Vec<u64>,
+    by_key: Map<Vec<keys.Value>, u64> = Map.new(),
+    by_locator: Map<u64, u64> = Map.new(),
+    places: Map<Vec<keys.Value>, u64> = Map.new(),
+}
 
 priv fn supported(images: Vec<Image>) -> bool {
     for image in images { if (try catalog.primary_columns(image.table)) is .Err(_) { return false } }
@@ -55,24 +62,33 @@ priv fn stored_key(field: catalog.Field, value: keys.Value) -> keys.Value fails 
     cell
 }
 
-priv fn find_row(image: Image, key: [keys.Value]) -> Option<u64> fails { catalog.Error } {
-    let pos = find_row_at(image, catalog.primary_columns(image.table)?, key)?
-    return pos
+priv fn normalized_key(table: catalog.Table, positions: [u64], key: [keys.Value]) -> Vec<keys.Value> fails { catalog.Error } {
+    let result: Vec<keys.Value> = []
+    for i in 0..positions.len { result.push(stored_key(table.columns[positions[i]], key[i])?) }
+    result
 }
 
-priv fn find_row_at(image: Image, positions: [u64], key: [keys.Value]) -> Option<u64> fails { catalog.Error } {
+priv fn review_rows(image: Image, locators: bool = false) -> ReviewRows fails { catalog.Error } {
+    let index = ReviewRows { positions: catalog.primary_columns(image.table)? }
+    if index.positions.is_empty() { return index }
     for i in 0..image.rows.len() {
-        let same = for j in 0..positions.len {
-            let col = positions[j]
-            let cell = if col < image.rows[i].len() { image.rows[i][col].clone() } else { keys.Value.Null }
-            if cell == key[j] { continue }
-            // Equal numerics can differ in scale.
-            let field = image.table.columns[col]
-            if !custom_field(field) || stored_key(field, cell)? != stored_key(field, key[j])? { break false }
-        } else { true }
-        if same { return .Some(i) }
+        let key = normalized_key(image.table, index.positions, positions_key(index.positions, image.rows[i]))?
+        if !index.by_key.contains(key) { index.by_key.insert(move key, i) }
+        if locators { index.by_locator.insert(image.locators[i], i) }
     }
-    .None
+    index
+}
+
+priv fn compact_review(mut image: Image) {
+    if image.deleted.len() == 0 { return }
+    let rows = std.mem.replace(mut image.rows, [])
+    let ids = std.mem.replace(mut image.locators, [])
+    for i in 0..rows.len() {
+        if image.deleted.contains(i) { continue }
+        image.rows.push(std.mem.replace(mut rows[i], []))
+        image.locators.push(ids[i])
+    }
+    image.deleted = Set.new()
 }
 
 priv fn fk_parent_positions(parent: catalog.Table, fk: catalog.ForeignKey) -> Vec<u64> fails { catalog.Error } {
@@ -130,8 +146,8 @@ priv fn mutate(mut p: Proposal, mut image: Image, pos: Option<u64>, after: Vec<k
         },
         .Delete => {
             let i = pos ?? fail catalog.Error.Corrupt
-            let _ = image.rows.try_remove(i)
-            let _ = image.locators.try_remove(i)
+            image.deleted.insert(i)
+            image.rows[i] = []
             p.removed.push((image.table.name.clone(), before.clone()))
             .Delete(before.clone())
         },
@@ -159,7 +175,7 @@ priv fn mutate(mut p: Proposal, mut image: Image, pos: Option<u64>, after: Vec<k
 // A fixed primary key makes deletion and absence distinct from a tuple
 // of NULLs. Compare complete logical values, never branch heap locators.
 // Columns that only the target has keep their current value.
-priv fn merge_row(mut p: Proposal, mut image: Image, source: catalog.Table, change: catalog.RowChange, places: [Placement] = [])
+priv fn merge_row(mut p: Proposal, mut image: Image, source: catalog.Table, change: catalog.RowChange, mut index: ReviewRows)
     fails { catalog.Error } {
     let (before, after): (Vec<keys.Value>, Vec<keys.Value>) = match change {
         .Insert(row) => ([], row.clone()),
@@ -168,8 +184,9 @@ priv fn merge_row(mut p: Proposal, mut image: Image, source: catalog.Table, chan
         .Count { .. } => { block_review(mut p, "unsupported_key"); return },
     }
     let width = source.columns.len()
-    let key = row_key(source, if before.is_empty() { after } else { before })?
-    let pos = find_row(image, key)?
+    let key = positions_key(index.positions, if before.is_empty() { after } else { before })
+    let normalized = normalized_key(image.table, index.positions, key)?
+    let pos = index.by_key.get_cloned(normalized)
     let current: Vec<keys.Value> = if pos is .Some(i) { image.rows[i][..width].to_vec() } else { [] }
     if current == after { return }
     let unseen = if pos is .Some(i) && after.is_empty() {
@@ -189,19 +206,19 @@ priv fn merge_row(mut p: Proposal, mut image: Image, source: catalog.Table, chan
         else { next = widen(after, image.table)? }
         if width < image.table.columns.len() { regenerate(image.table, mut next)? }
     }
-    let place: Option<u64> = .None
-    for item in places { if item.key == key { place = .Some(item.id) } }
-    let known = pos.is_some()
+    let place = index.places.get_cloned(normalized)
+    let slot = pos ?? image.rows.len()
     mutate(mut p, mut image, pos, next, "", place)?
-    if after.is_empty() { return }
-    let id = if known { image.locators[pos ?? 0] } else { image.locators[image.locators.len()-1] }
-    let kinds: Vec<keys.Kind> = []
-    let cells: Vec<keys.Value> = []
-    for i in catalog.primary_columns(source)? {
-        kinds.push(source.columns[i].kind)
-        cells.push(stored_key(source.columns[i], key[cells.len()])?)
+    if after.is_empty() {
+        let _ = index.by_key.remove(normalized)
+        return
     }
-    p.lookup.push((catalog.composite(source.name, kinds, cells)?, image.table.name.clone(), id))
+    if slot == image.rows.len() { return } // Locator exhaustion blocked the insertion.
+    if pos.is_none() { index.by_key.insert(normalized.clone(), slot) }
+    let id = image.locators[slot]
+    let kinds: Vec<keys.Kind> = []
+    for i in index.positions { kinds.push(source.columns[i].kind) }
+    p.lookup.push((catalog.composite(source.name, kinds, normalized)?, image.table.name.clone(), id))
 }
 
 priv fn regenerate(table: catalog.Table, mut row: Vec<keys.Value>) fails { catalog.Error } {
@@ -217,11 +234,11 @@ priv fn change_key(table: catalog.Table, change: catalog.RowChange) -> Option<Ve
 
 // Common views disagree on this row, so neither endpoint's value is known to
 // be older. Equal values need no change. Different ones need a person.
-priv fn settle_row(mut p: Proposal, source: Image, dest: Image, key: Vec<keys.Value>) fails { catalog.Error } {
+priv fn settle_row(mut p: Proposal, source: Image, dest: Image, key: Vec<keys.Value>, incoming: ReviewRows, current_rows: ReviewRows) fails { catalog.Error } {
     if catalog.primary_columns(source.table)?.is_empty() { return }
     let table = if source.table.columns.len() > dest.table.columns.len() { source.table } else { dest.table }
-    let after: Vec<keys.Value> = if find_row(source, key)? is .Some(i) { widen(source.rows[i], table)? } else { [] }
-    let current: Vec<keys.Value> = if find_row(dest, key)? is .Some(i) { widen(dest.rows[i], table)? } else { [] }
+    let after: Vec<keys.Value> = if incoming.by_key.get_cloned(normalized_key(source.table, incoming.positions, key)?) is .Some(i) { widen(source.rows[i], table)? } else { [] }
+    let current: Vec<keys.Value> = if current_rows.by_key.get_cloned(normalized_key(dest.table, current_rows.positions, key)?) is .Some(i) { widen(dest.rows[i], table)? } else { [] }
     if after == current { return }
     let kind = if after.is_empty() { "delete_update" } else if current.is_empty() { "update_delete" } else { "update_update" }
     block_row(mut p, dest.table, key, kind)?
@@ -242,29 +259,26 @@ priv fn untouched(old: Image, source: Image) -> bool fails { catalog.Error } {
 // Follow every row from the base to the source by its locator. Return the
 // updated rows and, on the target, the slot of each row whose primary key
 // moved or whose old primary key now belongs to another row.
-priv fn trace_keys(old: Image, source: Image, mut dest: Image) -> (Vec<RowMove>, Vec<Placement>) fails { catalog.Error } {
-    let moves: Vec<RowMove> = []
-    let places: Vec<Placement> = []
-    let slots: Map<u64, u64> = Map.new()
-    for i in 0..old.locators.len() { slots.insert(old.locators[i], i) }
+priv fn trace_keys(mut p: Proposal, old: Image, source: Image, mut dest: Image, mut index: ReviewRows, referenced: bool)
+    fails { catalog.Error } {
+    let base = review_rows(old, true)?
     for i in 0..source.locators.len() {
-        let key = row_key(source.table, source.rows[i])?
-        let .Some(j) = slots.get_cloned(source.locators[i]) else {
-            if find_row(old, key)?.is_some() { dest.high += 1; places.push(.{ key, id: dest.high }) }
+        let key = normalized_key(source.table, base.positions, positions_key(base.positions, source.rows[i]))?
+        let .Some(j) = base.by_locator.get_cloned(source.locators[i]) else {
+            if base.by_key.contains(key) {
+                if dest.high == std.u64.MAX { block_review(mut p, "locator_exhausted"); return }
+                dest.high += 1
+                index.places.insert(key, dest.high)
+            }
             continue
         }
-        if widen(old.rows[j], source.table)? != source.rows[i] {
-            moves.push(.{ parent: old.table.name.clone(), old: old.rows[j].clone(), new: source.rows[i].clone() })
+        if referenced && old.rows[j] != source.rows[i] && (old.rows[j].len() == source.rows[i].len() || widen(old.rows[j], source.table)? != source.rows[i]) {
+            p.moves.push(.{ parent: old.table.name.clone(), old: old.rows[j].clone(), new: source.rows[i].clone() })
         }
-        let prior = row_key(old.table, old.rows[j])?
-        if same_key(old.table, prior, key)? { continue }
-        if find_row(dest, prior)? is .Some(at) { places.push(.{ key, id: dest.locators[at] }) }
+        let prior = normalized_key(old.table, base.positions, positions_key(base.positions, old.rows[j]))?
+        if prior == key { continue }
+        if index.by_key.get_cloned(prior) is .Some(at) { index.places.insert(key, dest.locators[at]) }
     }
-    (moves, places)
-}
-
-priv fn same_key(table: catalog.Table, a: [keys.Value], b: [keys.Value]) -> bool fails { catalog.Error } {
-    same_positions_key(table, catalog.primary_columns(table)?, a, b)?
 }
 
 // An approval gave the rows of the base other locators than the source has.
@@ -273,19 +287,26 @@ priv fn uncertain_fk_keys(old: Image, source: Image, parent: catalog.Table, posi
     for pos in positions {
         if pos >= old.table.columns.len() || pos >= source.table.columns.len() { return [] }
     }
-    let added = for row in source.rows {
-        let key = positions_key(positions, row)
-        if !key.contains(.Null) && find_row_at(old, positions, key)?.is_none() { break true }
-    } else { false }
-    let keys_out: Vec<Vec<keys.Value>> = []
-    if !added { return keys_out }
+    let before: Set<Vec<keys.Value>> = Set.new()
+    let after: Set<Vec<keys.Value>> = Set.new()
     for row in old.rows {
         let key = positions_key(positions, row)
+        if !key.contains(.Null) { before.insert(normalized_key(parent, positions, key)?) }
+    }
+    let added = false
+    for row in source.rows {
+        let key = positions_key(positions, row)
         if key.contains(.Null) { continue }
-        if find_row_at(source, positions, key)?.is_none() &&
-            !(for existing in keys_out { if same_positions_key(parent, positions, existing, key)? { break true } } else { false }) {
-            keys_out.push(move key)
-        }
+        let normalized = normalized_key(parent, positions, key)?
+        if !before.contains(normalized) { added = true }
+        after.insert(move normalized)
+    }
+    let keys_out: Vec<Vec<keys.Value>> = []
+    if !added { return keys_out }
+    // Keep the first spelling and original order of each missing key.
+    for row in old.rows {
+        let key = positions_key(positions, row)
+        if !key.contains(.Null) && after.insert(normalized_key(parent, positions, key)?) { keys_out.push(move key) }
     }
     keys_out
 }
@@ -300,28 +321,38 @@ priv fn merge_table(mut p: Proposal, mut plan: RelationPlan, old: Image, source:
             return
         }
     }
-    let changes: Vec<catalog.RowChange> = []
-    for change in catalog.row_diff(source.table, conform(old.rows, source.table)?, source.table, source.rows)? {
-        if change_key(source.table, change)? is .Some(key) && old.clashes.contains(key) { continue }
-        changes.push(change.clone())
+    let changes = if old.table.columns.len() == source.table.columns.len() {
+        catalog.row_diff(old.table, old.rows, source.table, source.rows)?
+    } else {
+        catalog.row_diff(source.table, conform(old.rows, source.table)?, source.table, source.rows)?
     }
     if !old.clashes.is_empty() && !same_table(dest.table, source.table) && !same_table(old.table, dest.table) &&
         (altered || incompatible(old.table, dest.table).is_some()) {
         block_relation(mut p, "schema_conflict", dest.table.name, .Some(describe(source)?), .Some(describe(dest)?))
         return
     }
-    for key in old.clashes { settle_row(mut p, source, dest, key)? }
+    let index = review_rows(dest)?
+    if !old.clashes.is_empty() {
+        let incoming = review_rows(source)?
+        let clashes: Set<Vec<keys.Value>> = Set.new()
+        for key in old.clashes {
+            settle_row(mut p, source, dest, key, incoming, index)?
+            clashes.insert(key.clone())
+        }
+        let all = std.mem.replace(mut changes, [])
+        for change in move all {
+            if change_key(source.table, change)? is .Some(key) && clashes.contains(key) { continue }
+            changes.push(move change)
+        }
+    }
     if old.primary != source.primary && source.primary != dest.primary {
         block_relation(mut p, "schema_conflict", dest.table.name, .Some(describe(source)?), .Some(describe(dest)?))
         return
     }
-    let places: Vec<Placement> = []
     if !catalog.primary_columns(old.table)?.is_empty() {
         if source.traced {
-            let (found, slots) = trace_keys(old, source, mut dest)?
-            places = move slots
-            if referenced { for item in found { p.moves.push(item.clone()) } }
-        } else if referenced {
+            trace_keys(mut p, old, source, mut dest, mut index, referenced)?
+        } else if referenced && old.rows != source.rows {
             p.untraced.push((old.clone(), source.clone()))
         }
     }
@@ -354,7 +385,7 @@ priv fn merge_table(mut p: Proposal, mut plan: RelationPlan, old: Image, source:
         return
     }
     merge_indexes(mut p, mut plan, old, source, mut dest)?
-    for change in changes { merge_row(mut p, mut dest, source.table, change, places)? }
+    for change in changes { merge_row(mut p, mut dest, source.table, change, mut index)? }
     record_schema(mut p, .Some(shown), dest)?
     record_constraints(mut p, defined, dest)?
 }
@@ -365,8 +396,56 @@ priv fn same_relation(source: Image, dest: Image) -> bool fails { catalog.Error 
         same_indexes(source, dest) && catalog.row_diff(dest.table, dest.rows, source.table, source.rows)?.is_empty()
 }
 
+// A relation can share its target image through validation and checks if
+// neither endpoint changed it. Include the entire connected FK component
+// of every changed table, since cascades can cross several relations.
+priv fn unchanged_relations(base: [Image], source: [Image], target: [Image], move delta: Option<branches.Diff>) -> Set<str> fails { catalog.Error } {
+    let by_name: Map<str, u64> = Map.new()
+    let unchanged: Set<str> = Set.new()
+    let edges: Map<str, Vec<str>> = Map.new()
+    let pending: Vec<str> = []
+    for i in 0..base.len {
+        by_name.insert(base[i].storage.clone(), i)
+        if delta is .Some(changes) {
+            let (a, b) = heap_delta_range(changes.lhs, base[i].storage)?
+            let (c, d) = heap_delta_range(changes.rhs, base[i].storage)?
+            if a != b || c != d { pending.push(base[i].storage.clone()); continue }
+        }
+        unchanged.insert(base[i].storage.clone())
+    }
+    for images in [source, target] {
+        let seen: Set<str> = Set.new()
+        for image in images {
+            let name = image.storage
+            seen.insert(name.clone())
+            if image.table.reference is .Some(fk) {
+                edges.push_entry(name.clone(), fk.parent.clone())
+                edges.push_entry(fk.parent.clone(), name.clone())
+            }
+            if by_name.get_cloned(name) is .Some(at) {
+                let old = base[at]
+                if !old.unsettled && old.clashes.is_empty() && old.created == image.created &&
+                    old.id == image.id && old.table == image.table && old.primary == image.primary &&
+                    old.indexes == image.indexes && (delta.is_some() ||
+                        (old.locators == image.locators && old.rows == image.rows)) { continue }
+            }
+            let _ = unchanged.remove(name)
+            pending.push(name.clone())
+        }
+        for image in base {
+            if !seen.contains(image.storage) && unchanged.remove(image.storage) { pending.push(image.storage.clone()) }
+        }
+    }
+    while !pending.is_empty() {
+        let name = pending.pop() ?? break
+        let .Some(neighbors) = edges.get_view(name) else { continue }
+        for other in neighbors { if unchanged.remove(other) { pending.push(other.clone()) } }
+    }
+    unchanged
+}
+
 // Apply what changed on the source since the base to the target images.
-priv fn merge_images(mut p: Proposal, mut plan: RelationPlan, base: Vec<Image>, source: Vec<Image>, mut target: Vec<Image>)
+priv fn merge_images(mut p: Proposal, mut plan: RelationPlan, base: Vec<Image>, source: Vec<Image>, mut target: Vec<Image>, unchanged: Set<str> = Set.new())
     fails { catalog.Error } {
     for image in target {
         plan.names.insert(image.table.name.clone())
@@ -377,6 +456,7 @@ priv fn merge_images(mut p: Proposal, mut plan: RelationPlan, base: Vec<Image>, 
     for image in source { if image.table.reference is .Some(fk) { parents.insert(fk.parent.clone()) } }
     for image in target { if image.table.reference is .Some(fk) { parents.insert(fk.parent.clone()) } }
     for old in base {
+        if unchanged.contains(old.storage) { continue }
         let .Some(i) = find_table(source, old.table.name) else {
             if find_table(target, old.table.name) is .Some(j) {
                 block_relation(mut p, "schema_conflict", old.table.name, .None, .Some(describe(target[j])?))
@@ -397,7 +477,7 @@ priv fn merge_images(mut p: Proposal, mut plan: RelationPlan, base: Vec<Image>, 
         }
     }
     for table in source {
-        if find_table(base, table.table.name).is_some() { continue }
+        if unchanged.contains(table.storage) || find_table(base, table.table.name).is_some() { continue }
         if find_table(target, table.table.name) is .Some(j) {
             if !same_relation(table, target[j])? {
                 block_relation(mut p, "relation_conflict", table.table.name, .Some(describe(table)?), .Some(describe(target[j])?))
@@ -425,6 +505,7 @@ priv fn common_images(db: branches.Database, readers: branches.Comparison, views
     let plan = relation_plan(db, last)?
     merge_images(mut scratch, mut plan, base, source, mut result)?
     for i in 0..result.len() {
+        compact_review(mut result[i])
         let name = result[i].table.name.clone()
         let label = display_name(name)
         let rows: Vec<Vec<keys.Value>> = []
@@ -434,7 +515,9 @@ priv fn common_images(db: branches.Database, readers: branches.Comparison, views
             for key in source[j].clashes { rows.push(key.clone()) }
             if source[j].unsettled { result[i].unsettled = true }
         }
-        for key in rows { if !result[i].clashes.contains(key) { result[i].clashes.push(key.clone()) } }
+        let seen: Set<Vec<keys.Value>> = Set.new()
+        for key in result[i].clashes { seen.insert(key.clone()) }
+        for key in rows { if seen.insert(key.clone()) { result[i].clashes.push(key.clone()) } }
     }
     result
 }
@@ -448,58 +531,139 @@ priv fn note_action(mut p: Proposal, table: str, fk: catalog.ForeignKey, event: 
     p.actions.push(.{ constraint: fk.name.clone(), table: label, event: event.clone(), action, rows: 1 })
 }
 
-// A row that the source never wrote still names the key as it was. The keys
-// of the source moved together, so a row follows one move at most, even
-// when its new reference is the old key of another move.
-priv fn follow_moves(mut p: Proposal, mut target: Vec<Image>) fails { catalog.Error } {
-    let moves = p.moves.clone()
-    let untraced = p.untraced.clone()
-    let written = p.written.clone()
-    let followed: Set<(str, u64)> = Set.new()
+// One index per child constraint. Parent counts include alternate rows
+// that now own a key. Child slots follow heap order, independently of the
+// iteration order of the hash maps. Each table has at most one outgoing FK.
+priv struct ReviewLink {
+    parent: u64, child: u64, fk: catalog.ForeignKey, positions: Vec<u64>,
+    parents: Map<Vec<keys.Value>, u64> = Map.new(),
+    children: Map<Vec<keys.Value>, Vec<u64>> = Map.new(),
+    moved: Set<Vec<keys.Value>> = Set.new(),
+    reordered: Set<Vec<keys.Value>> = Set.new(),
+}
+
+priv struct ReviewLinks {
+    incoming: Map<str, Vec<u64>> = Map.new(),
+    links: Vec<ReviewLink> = [],
+}
+
+priv fn child_bucket(table: catalog.Table, fk: catalog.ForeignKey, key: [keys.Value]) -> Vec<keys.Value> fails { catalog.Error } {
+    let .Ok((_, bucket)) = try reference_bucket(table, fk, key) else { fail catalog.Error.Invalid }
+    bucket
+}
+
+priv fn count_parent(mut link: ReviewLink, parent: catalog.Table, row: [keys.Value], adding: bool) fails { catalog.Error } {
+    let key = positions_key(link.positions, row)
+    if key.contains(.Null) { return }
+    let normalized = normalized_key(parent, link.positions, key)?
+    let count = link.parents.get_cloned(normalized) ?? 0
+    if adding { link.parents.insert(move normalized, count+1) }
+    else if count > 1 { link.parents.insert(move normalized, count-1) }
+    else { let _ = link.parents.remove(normalized) }
+}
+
+priv fn review_links(target: [Image], unchanged: Set<str>) -> ReviewLinks fails { catalog.Error } {
+    let index = ReviewLinks {}
+    let tables: Map<str, u64> = Map.new()
+    for i in 0..target.len { tables.insert(target[i].table.name.clone(), i) }
+    for c in 0..target.len {
+        let child = target[c]
+        if unchanged.contains(child.storage) { continue }
+        let .Some(fk) = child.table.reference else { continue }
+        let .Some(at) = tables.get_cloned(fk.parent) else { continue }
+        let parent = target[at]
+        let link = ReviewLink { parent: at, child: c, fk: fk.clone(), positions: fk_parent_positions(parent.table, fk)? }
+        for i in 0..parent.rows.len() {
+            if !parent.deleted.contains(i) { count_parent(mut link, parent.table, parent.rows[i], true)? }
+        }
+        for i in 0..child.rows.len() {
+            if child.deleted.contains(i) { continue }
+            let key = key_values(child.rows[i], fk.column, fk.tail)
+            if !key.contains(.Null) { link.children.push_entry(child_bucket(child.table, fk, key)?, i) }
+        }
+        index.incoming.push_entry(fk.parent.clone(), index.links.len())
+        index.links.push(move link)
+    }
+    index
+}
+
+// Keep parent survival live across cascades, including self references.
+// Moves use the initial child buckets. Deletes also see rows redirected by
+// an earlier action, and recheck stale bucket entries before acting.
+priv fn apply_action(mut p: Proposal, mut index: ReviewLinks, edge: u64, mut child: Image, i: u64, row: Vec<keys.Value>)
+    fails { catalog.Error } {
+    let fk = index.links[edge].fk.clone()
+    if index.incoming.get_view(child.table.name) is .Some(incoming) {
+        for j in incoming {
+            count_parent(mut index.links[j], child.table, child.rows[i], false)?
+            if !row.is_empty() { count_parent(mut index.links[j], child.table, row, true)? }
+        }
+    }
+    if !row.is_empty() {
+        let key = key_values(row, fk.column, fk.tail)
+        if !key.contains(.Null) {
+            let bucket = child_bucket(child.table, fk, key)?
+            if bucket != child_bucket(child.table, fk, key_values(child.rows[i], fk.column, fk.tail))? {
+                index.links[edge].reordered.insert(bucket.clone())
+                index.links[edge].children.push_entry(move bucket, i)
+            }
+        }
+    }
+    mutate(mut p, mut child, .Some(i), row, fk.name)?
+}
+
+priv fn reviewed_row(p: Proposal, child: Image, slot: u64) -> bool {
+    p.written.get_view(child.table.name) is .Some(ids) && ids.contains(child.locators[slot])
+}
+
+// A source-written row already refers to the final key. The first action
+// also marks its row written, so a swap cannot follow the same row twice.
+priv fn follow_moves(mut p: Proposal, mut target: Vec<Image>, mut index: ReviewLinks) fails { catalog.Error } {
+    let untraced = std.mem.replace(mut p.untraced, [])
     for (old_img, src_img) in untraced {
-        let .Some(at) = find_table(target, old_img.table.name) else { continue }
-        let parent = target[at].table.clone()
-        for c in 0..target.len() {
-            let .Some(fk) = target[c].table.reference.clone() else { continue }
-            if fk.parent != parent.name { continue }
-            let positions = fk_parent_positions(parent, fk)?
-            let known = written.get_cloned(target[c].table.name) ?? Set.new()
-            for old_key in uncertain_fk_keys(old_img, src_img, parent, positions)? {
-                for i in 0..target[c].rows.len() {
-                    let row = target[c].rows[i].clone()
-                    if known.contains(target[c].locators[i]) || followed.contains((target[c].table.name.clone(), target[c].locators[i])) { continue }
-                    let .Ok(matched) = try references_row(target[c].table, fk, row, old_key) else { fail catalog.Error.Invalid }
-                    if !matched { continue }
-                    block_move(mut p, parent, positions, old_key, target[c].table.name, fk)?
+        let .Some(edges) = index.incoming.get_view(old_img.table.name) else { continue }
+        for edge in edges {
+            let c = index.links[edge].child
+            let parent = target[index.links[edge].parent].table
+            let fk = index.links[edge].fk
+            let positions = index.links[edge].positions
+            for key in uncertain_fk_keys(old_img, src_img, parent, positions)? {
+                index.links[edge].moved.insert(normalized_key(parent, positions, key)?)
+                let bucket = child_bucket(target[c].table, fk, key)?
+                let .Some(slots) = index.links[edge].children.get_view(bucket) else { continue }
+                for i in slots {
+                    if reviewed_row(p, target[c], i) { continue }
+                    block_move(mut p, parent, positions, key, target[c].table.name, fk)?
                     break
                 }
             }
         }
     }
+    let moves = std.mem.replace(mut p.moves, [])
     for item in moves {
-        let .Some(at) = find_table(target, item.parent) else { continue }
-        let parent = target[at].table.clone()
-        for c in 0..target.len() {
-            let .Some(fk) = target[c].table.reference.clone() else { continue }
-            if fk.parent != item.parent { continue }
-            let positions = fk_parent_positions(parent, fk)?
+        let .Some(edges) = index.incoming.get_cloned(item.parent) else { continue }
+        for edge in edges {
+            let c = index.links[edge].child
+            let parent = target[index.links[edge].parent].table.clone()
+            let fk = index.links[edge].fk.clone()
+            let positions = index.links[edge].positions
             let old_key = positions_key(positions, item.old)
             if old_key.contains(.Null) { continue }
             let new_key = positions_key(positions, item.new)
             if same_positions_key(parent, positions, old_key, new_key)? { continue }
-            let known = written.get_cloned(target[c].table.name) ?? Set.new()
-            for i in 0..target[c].rows.len() {
-                let row = target[c].rows[i].clone()
-                if known.contains(target[c].locators[i]) || followed.contains((target[c].table.name.clone(), target[c].locators[i])) { continue }
-                let .Ok(matched) = try references_row(target[c].table, fk, row, old_key) else { fail catalog.Error.Invalid }
-                if !matched { continue }
-                // NO ACTION accepts another row that took over the key.
-                if fk.update == "a" && find_row_at(target[at], positions, old_key)?.is_some() { continue }
+            let normalized = normalized_key(parent, positions, old_key)?
+            index.links[edge].moved.insert(normalized.clone())
+            if fk.update == "a" && index.links[edge].parents.contains(normalized) { continue }
+            let bucket = child_bucket(target[c].table, fk, old_key)?
+            let .Some(slots) = index.links[edge].children.get_cloned(bucket) else { continue }
+            for i in slots {
+                if reviewed_row(p, target[c], i) { continue }
                 note_action(mut p, target[c].table.name, fk, "UPDATE")
                 if fk.update == "a" || fk.update == "r" {
                     block_constraint(mut p, foreign_error(target[c].table.name, fk, if fk.update == "r" { "23001" } else { "23503" }))
                     break
                 }
+                let row = target[c].rows[i].clone()
                 for j in 0..new_key.len() {
                     let pos = if j == 0 { fk.column } else { fk.tail[j-1] }
                     row[pos] = if fk.update == "c" && !new_key.contains(.Null) {
@@ -508,59 +672,45 @@ priv fn follow_moves(mut p: Proposal, mut target: Vec<Image>) fails { catalog.Er
                     } else if fk.update == "d" { column_default(target[c].table.columns[pos])? } else { keys.Value.Null }
                 }
                 regenerate(target[c].table, mut row)?
-                followed.insert((target[c].table.name.clone(), target[c].locators[i]))
-                mutate(mut p, mut target[c], .Some(i), row, fk.name)?
+                apply_action(mut p, mut index, edge, mut target[c], i, row)?
             }
         }
     }
 }
 
-priv fn moved_fk_key(p: Proposal, parent: catalog.Table, positions: [u64], key: [keys.Value]) -> bool fails { catalog.Error } {
-    for item in p.moves {
-        if item.parent != parent.name { continue }
-        let old_key = positions_key(positions, item.old)
-        let new_key = positions_key(positions, item.new)
-        if !old_key.contains(.Null) && same_positions_key(parent, positions, old_key, key)? &&
-            !same_positions_key(parent, positions, old_key, new_key)? { return true }
-    }
-    for (old_img, src_img) in p.untraced {
-        if old_img.table.name != parent.name { continue }
-        for uncertain in uncertain_fk_keys(old_img, src_img, parent, positions)? {
-            if same_positions_key(parent, positions, uncertain, key)? { return true }
-        }
-    }
-    false
-}
-
-// A deletion on the source reaches rows that only the target contains. A
-// moved key is not a deletion and never triggers ON DELETE. Run after every
-// source change so that a key or reference that the source restored or
-// moved is already in place.
-priv fn follow_references(mut p: Proposal, mut target: Vec<Image>) fails { catalog.Error } {
-    follow_moves(mut p, mut target)?
+// Process deletes in the original queue order and matching children in
+// reverse heap order. A moved key never triggers ON DELETE.
+priv fn follow_references(mut p: Proposal, mut target: Vec<Image>, unchanged: Set<str>) fails { catalog.Error } {
+    if p.moves.is_empty() && p.untraced.is_empty() && p.removed.is_empty() { return }
+    let index = review_links(target, unchanged)?
+    follow_moves(mut p, mut target, mut index)?
     let next = 0u64
     while next < p.removed.len() {
         let (parent_name, removed_row) = p.removed[next].clone()
         next += 1
-        let .Some(at) = find_table(target, parent_name) else { continue }
-        let parent = target[at].table.clone()
-        for c in 0..target.len() {
-            let .Some(fk) = target[c].table.reference.clone() else { continue }
-            if fk.parent != parent_name { continue }
-            let positions = fk_parent_positions(parent, fk)?
+        let .Some(edges) = index.incoming.get_cloned(parent_name) else { continue }
+        for edge in edges {
+            let c = index.links[edge].child
+            let fk = index.links[edge].fk.clone()
+            let positions = index.links[edge].positions
             let key = positions_key(positions, removed_row)
-            if key.contains(.Null) || moved_fk_key(p, parent, positions, key)? { continue }
-            if find_row_at(target[at], positions, key)?.is_some() { continue }
-            // Deletion shifts later positions, so walk backwards.
-            let i = target[c].rows.len()
-            while i > 0 {
-                i -= 1
+            if key.contains(.Null) { continue }
+            let normalized = normalized_key(target[index.links[edge].parent].table, positions, key)?
+            if index.links[edge].moved.contains(normalized) || index.links[edge].parents.contains(normalized) { continue }
+            let bucket = child_bucket(target[c].table, fk, key)?
+            let .Some(slots) = index.links[edge].children.get_cloned(bucket) else { continue }
+            if index.links[edge].reordered.contains(bucket) { slots.sort_by { a, b => a.cmp(b) } }
+            let j = slots.len()
+            while j > 0 {
+                j -= 1
+                let i = slots[j]
+                if target[c].deleted.contains(i) || (j > 0 && slots[j-1] == i) { continue }
                 let row = target[c].rows[i].clone()
                 let .Ok(matched) = try references_row(target[c].table, fk, row, key) else { fail catalog.Error.Invalid }
                 if !matched { continue }
                 note_action(mut p, target[c].table.name, fk, "DELETE")
                 match fk.delete {
-                    "c" => mutate(mut p, mut target[c], .Some(i), [], fk.name)?,
+                    "c" => apply_action(mut p, mut index, edge, mut target[c], i, [])?,
                     "n" | "d" => {
                         let child_positions: Vec<u64> = [fk.column]
                         for pos in fk.tail { child_positions.push(pos) }
@@ -568,7 +718,7 @@ priv fn follow_references(mut p: Proposal, mut target: Vec<Image>) fails { catal
                             row[pos] = if fk.delete == "d" { column_default(target[c].table.columns[pos])? } else { keys.Value.Null }
                         }
                         regenerate(target[c].table, mut row)?
-                        mutate(mut p, mut target[c], .Some(i), row, fk.name)?
+                        apply_action(mut p, mut index, edge, mut target[c], i, row)?
                     },
                     action => {
                         block_constraint(mut p, foreign_error(target[c].table.name, fk, if action == "r" { "23001" } else { "23503" }))
@@ -578,16 +728,20 @@ priv fn follow_references(mut p: Proposal, mut target: Vec<Image>) fails { catal
             }
         }
     }
+    p.removed = []
+    for i in 0..target.len() { compact_review(mut target[i]) }
 }
 
 // Branch sequences stay independent. Move the target's forward only past
 // values that the source rows bring along, never back.
 priv fn advance_sequences(mut p: Proposal, original: [Image], target: [Image], branch: u64) fails { catalog.Error } {
     for image in target {
-        let .Some(written) = p.written.get_cloned(image.table.name) else { continue }
+        let .Some(written) = p.written.get_view(image.table.name) else { continue }
+        let positions = sequence_columns(image.table)
+        if positions.is_empty() { continue }
         let rows: Vec<Vec<keys.Value>> = []
         for i in 0..image.rows.len() { if written.contains(image.locators[i]) { rows.push(image.rows[i].clone()) } }
-        for pos in sequence_columns(image.table) {
+        for pos in positions {
             let number = attribute_number(image.table,pos)
             let prior = image.sequences.get_cloned(number) ?? 0
             let floor = sequence_floor(image.table, rows, pos)
@@ -611,10 +765,11 @@ priv fn push_counter(mut p: Proposal, branch: u64, key: Vec<u8>, value: u64) fai
 // Derive storage from the two images instead of from the order of row
 // changes. Two rows can exchange a unique value, so every deletion must
 // precede every insertion across the whole target.
-priv fn physical_edits(mut p: Proposal, original: [Image], target: [Image]) fails { catalog.Error, Diagnostic } {
+priv fn physical_edits(mut p: Proposal, original: [Image], target: [Image], unchanged: Set<str>) fails { catalog.Error, Diagnostic } {
     let deleted: Vec<types.Change> = []
     let stored: Vec<types.Change> = []
     for image in target {
+        if unchanged.contains(image.storage) { continue }
         let table = image.table
         let prior = find_table(original, table.name)
         let written = p.written.get_cloned(table.name) ?? Set.new()
@@ -671,21 +826,40 @@ priv fn physical_edits(mut p: Proposal, original: [Image], target: [Image]) fail
 pub fn stage_review(db: branches.Database, readers: branches.Comparison, checks: Vec<Option<parser.Check>>)
     -> Proposal fails { branches.Error, catalog.Error } {
     db.check_comparison(readers)?
-    let source = images(db, readers.left)?.0
-    let target = images(db, readers.right)?.0
+    let source = schemas(db, readers.left)?.0
+    let target = schemas(db, readers.right)?.0
     let p = Proposal { base: db.cut(readers.base)? }
     // A malformed key on either side has no defined comparison.
     if !supported(source) || !supported(target) { block_review(mut p, "unsupported_schema"); return p }
-    let original = target.clone()
     let views = db.common_views(readers, [readers.left], [readers.right])?
-    let base = common_images(db, readers, views)?
+    // Only a physical common base supports comparing heap keys directly.
+    // For approved or merged ancestry compare the reconstructed rows.
+    let range = catalog.heaps()
+    let delta: Option<branches.Diff> = if views.len() == 1 && db.cut(views[0])? == p.base {
+        try { .Some(db.changes(readers, range.lower, range.upper)?) } catch {
+            branches.Error.Conflict => .None,
+            _ => ?,
+        }
+    } else { .None }
+    let physical = delta.is_some()
+    let base = if physical { schemas(db, views[0])?.0 } else { common_images(db, readers, views)? }
+    if !physical { load_images(db, readers.left, mut source, Set.new())? }
+    // The entire target remains available to checks and final validation.
+    load_images(db, readers.right, mut target, Set.new())?
+    let unchanged = unchanged_relations(base, source, target, move delta)?
+    if physical {
+        load_images(db, views[0], mut base, unchanged)?
+        load_images(db, readers.left, mut source, unchanged)?
+    }
+    let original: Vec<Image> = []
+    for image in target { if !unchanged.contains(image.storage) { original.push(image.clone()) } }
     // Several common views merge into one that no timeline has seen.
     if views.len() == 1 && db.inherits(readers.left, views[0])? { for i in 0..source.len() { source[i].traced = true } }
     let plan = relation_plan(db, readers.right)?
     let high = plan.high
     merge_catalog(mut p, mut plan, db, views[views.len()-1], readers.left, readers.right, target)?
-    merge_images(mut p, mut plan, base, source, mut target)?
-    follow_references(mut p, mut target)?
+    merge_images(mut p, mut plan, base, source, mut target, unchanged)?
+    follow_references(mut p, mut target, unchanged)?
     advance_sequences(mut p, original, target, plan.branch)?
     if plan.high != high { push_counter(mut p, plan.branch, catalog.oid_counter(), plan.high)? }
     for check in checks {
@@ -714,7 +888,7 @@ pub fn stage_review(db: branches.Database, readers: branches.Comparison, checks:
     p.origins = db.review_origins(readers.left, keys)?
     p.lookup = []
     if p.status == "ready" {
-        try { physical_edits(mut p, original, target)? } catch {
+        try { physical_edits(mut p, original, target, unchanged)? } catch {
             Diagnostic { .. } => block_review(mut p, "invalid_candidate"),
             _ => ?,
         }
