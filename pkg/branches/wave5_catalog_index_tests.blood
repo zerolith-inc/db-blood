@@ -1,5 +1,26 @@
 namespace branches
 
+priv fn approve_work(mut db: Database, at: u64, by: Actor, preview_id: str, approve_id: str,
+    source: u64, target: u64, deadline: u64, changes: Vec<types.Change>)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    let w = WorkDecision { kind: "preview", source, source_version: db.head(source)?, target,
+        target_version: db.head(target)?, deadline, status: 201 }
+    w.review = db.record_work(at, by, preview_id, w, [])?.version
+    w.kind = "approve"
+    w.status = 200
+    let _ = db.record_work(at, by, approve_id, w, changes)?
+}
+
+priv fn write_byte(mut db: Database, at: u64, branch: u64, key: u8, val: u8, by: Actor) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    db.apply(at, .Write { branch, changes: [.{ key: [key], value: .Some([val]) }] }, .Some(by.clone()))?
+}
+
+priv fn fork_branch(mut db: Database, at: u64, by: Actor, req: str, parent: u64, name: str) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    db.request(at, by, req, .Fork { branch: parent, at: .Head, name: name.clone(), ttl: .None })?.version
+}
+
 @tag("native")
 test "indexed deadlines retire 128 branches in creation order and survive replay" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
@@ -105,22 +126,16 @@ test "nested fork chain with approval scales linearly through retention and chec
         let db = open_db(.Create)?
         defer Database.close(move db)
         let by = Actor { principal: "admin" }
-        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([1]) }] }, .Some(by.clone()))? == 1
-        let side = db.request(2, by, "fork-side", .Fork { branch: 0, at: .Head, name: "side", ttl: .None })?.version
-        let _ = db.apply(3, .Write { branch: side, changes: [.{ key: [1], value: .Some([9]) }] }, .Some(by.clone()))?
-        let w = WorkDecision { kind: "preview", source: side, source_version: db.head(side)?, target: 0,
-            target_version: db.head(0)?, deadline: 5000, status: 201 }
-        w.review = db.record_work(4, by, "preview-side", w, [])?.version
-        w.kind = "approve"
-        w.status = 200
-        let _ = db.record_work(4, by, "approve-side", w, [.{ key: [1], value: .Some([9]) }])?
+        assert write_byte(mut db, 1, 0, 1, 1, by)? == 1
+        let side = fork_branch(mut db, 2, by, "fork-side", 0, "side")?
+        let _ = write_byte(mut db, 3, side, 1, 9, by)?
+        approve_work(mut db, 4, by, "preview-side", "approve-side", side, 0, 5000, [.{ key: [1], value: .Some([9]) }])?
         let parent = 0u64
         for step in 0..256u64 {
-            let _ = db.apply(5, .Write { branch: parent, changes: [.{ key: [2], value: .Some([step.to_u8()]) }] }, .Some(by.clone()))?
-            parent = db.request(5, by, "chain-$step", .Fork { branch: parent, at: .Head, name: "c$step", ttl: .None })?.version
+            let _ = write_byte(mut db, 5, parent, 2, step.to_u8(), by)?
+            parent = fork_branch(mut db, 5, by, "chain-$step", parent, "c$step")?
         }
-        let ret = db.retention(5)?
-        assert ret.roots.len() >= 258
+        assert db.retention(5)?.roots.len() >= 258
         let _ = db.apply(200000, .Checkpoint)?
         let cmp = db.compare(200000, .Branch { id: parent, at: .Head }, .Branch { id: side, at: .Head }, true)?
         assert db.get(cmp.base, [1])? == .Some([9])
@@ -135,30 +150,21 @@ test "approval chains and wide main siblings scale subquadratically through rete
         let db = open_db(.Create)?
         defer Database.close(move db)
         let by = Actor { principal: "admin" }
-        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([0]) }] }, .Some(by.clone()))? == 1
-        let work = db.request(2, by, "fork-work", .Fork { branch: 0, at: .Head, name: "work", ttl: .None })?.version
-        // Chain 48 alternating approvals between work and main.
+        assert write_byte(mut db, 1, 0, 1, 0, by)? == 1
+        let work = fork_branch(mut db, 2, by, "fork-work", 0, "work")?
         for step in 0..48u64 {
             let src = if (step & 1) == 0 { work } else { 0u64 }
             let dst = if (step & 1) == 0 { 0u64 } else { work }
             let val = (step + 1).to_u8()
-            let _ = db.apply(3, .Write { branch: src, changes: [.{ key: [1], value: .Some([val]) }] }, .Some(by.clone()))?
-            let w = WorkDecision { kind: "preview", source: src, source_version: db.head(src)?, target: dst,
-                target_version: db.head(dst)?, deadline: 5000, status: 201 }
-            w.review = db.record_work(3, by, "p-$step", w, [])?.version
-            w.kind = "approve"
-            w.status = 200
-            let _ = db.record_work(3, by, "a-$step", w, [.{ key: [1], value: .Some([val]) }])?
+            let _ = write_byte(mut db, 3, src, 1, val, by)?
+            approve_work(mut db, 3, by, "p-$step", "a-$step", src, dst, 5000, [.{ key: [1], value: .Some([val]) }])?
         }
-        // Fork 120 live siblings at distinct successive main commits.
         let siblings: Vec<u64> = []
         for s in 0..120u64 {
-            let _ = db.apply(4, .Write { branch: 0, changes: [.{ key: [3], value: .Some([s.to_u8()]) }] }, .Some(by.clone()))?
-            let sib = db.request(4, by, "sib-$s", .Fork { branch: 0, at: .Head, name: "s$s", ttl: .None })?.version
-            siblings.push(sib)
+            let _ = write_byte(mut db, 4, 0, 3, s.to_u8(), by)?
+            siblings.push(fork_branch(mut db, 4, by, "sib-$s", 0, "s$s")?)
         }
-        let ret = db.retention(4)?
-        assert ret.roots.len() >= 122
+        assert db.retention(4)?.roots.len() >= 122
         let _ = db.apply(200000, .Checkpoint)?
         let cmp = db.compare(200000, .Branch { id: siblings[0], at: .Head }, .Branch { id: siblings[119], at: .Head }, true)?
         assert db.get(cmp.base, [3])? == .Some([0])
@@ -176,39 +182,24 @@ test "interleaved main approvals and common donor siblings retain shared foreign
         let db = open_db(.Create)?
         defer Database.close(move db)
         let by = Actor { principal: "admin" }
-        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([0]) }] }, .Some(by.clone()))? == 1
-        let work = db.request(2, by, "fork-work", .Fork { branch: 0, at: .Head, name: "work", ttl: .None })?.version
-        let donor = db.request(2, by, "fork-donor", .Fork { branch: 0, at: .Head, name: "donor", ttl: .None })?.version
+        assert write_byte(mut db, 1, 0, 1, 0, by)? == 1
+        let work = fork_branch(mut db, 2, by, "fork-work", 0, "work")?
+        let donor = fork_branch(mut db, 2, by, "fork-donor", 0, "donor")?
         let donor_sibs: Vec<u64> = []
         for s in 0..36u64 {
             let val = (s + 1).to_u8()
-            let _ = db.apply(3, .Write { branch: work, changes: [.{ key: [8], value: .Some([val]) }] }, .Some(by.clone()))?
-            let mw = WorkDecision { kind: "preview", source: work, source_version: db.head(work)?, target: 0,
-                target_version: db.head(0)?, deadline: 5000, status: 201 }
-            mw.review = db.record_work(3, by, "mp-$s", mw, [])?.version
-            mw.kind = "approve"
-            mw.status = 200
-            let _ = db.record_work(3, by, "ma-$s", mw, [.{ key: [8], value: .Some([val]) }])?
-            let sib = db.request(3, by, "dsib-$s", .Fork { branch: 0, at: .Head, name: "ds$s", ttl: .None })?.version
-            if s == 0 {
-                // Write on donor after ds0 forks so donor's approved cut is newer than ds0's fork base on main.
-                let _ = db.apply(3, .Write { branch: donor, changes: [.{ key: [9], value: .Some([77]) }] }, .Some(by.clone()))?
-            }
-            let dw = WorkDecision { kind: "preview", source: donor, source_version: db.head(donor)?, target: sib,
-                target_version: db.head(sib)?, deadline: 5000, status: 201 }
-            dw.review = db.record_work(3, by, "dp-$s", dw, [])?.version
-            dw.kind = "approve"
-            dw.status = 200
-            let _ = db.record_work(3, by, "da-$s", dw, [.{ key: [9], value: .Some([77]) }])?
+            let _ = write_byte(mut db, 3, work, 8, val, by)?
+            approve_work(mut db, 3, by, "mp-$s", "ma-$s", work, 0, 5000, [.{ key: [8], value: .Some([val]) }])?
+            let sib = fork_branch(mut db, 3, by, "dsib-$s", 0, "ds$s")?
+            if s == 0 { let _ = write_byte(mut db, 3, donor, 9, 77, by)? }
+            approve_work(mut db, 3, by, "dp-$s", "da-$s", donor, sib, 5000, [.{ key: [9], value: .Some([77]) }])?
             donor_sibs.push(sib)
         }
-        // Advance donor past the shared approved cut so only review_history foreign-base retention preserves it.
-        let _ = db.apply(3, .Write { branch: donor, changes: [.{ key: [9], value: .Some([88]) }] }, .Some(by.clone()))?
-        // Write to donor_sibs in reverse order so label ages decrease as fork cuts increase.
+        let _ = write_byte(mut db, 3, donor, 9, 88, by)?
         let rev = donor_sibs.len()
         while rev > 0 {
             rev -= 1
-            let _ = db.apply(3, .Write { branch: donor_sibs[rev], changes: [.{ key: [10], value: .Some([rev.to_u8()]) }] }, .Some(by.clone()))?
+            let _ = write_byte(mut db, 3, donor_sibs[rev], 10, rev.to_u8(), by)?
         }
         assert db.retention(4)?.roots.len() >= 39
         let _ = db.apply(200000, .Checkpoint)?
@@ -225,104 +216,59 @@ priv fn run_adversarial_ancestry_fixture(n: u64, check_oracle: bool) -> (u64, u6
         let db = open_db(.Create)?
         defer Database.close(move db)
         let by = Actor { principal: "admin" }
-        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([0]) }] }, .Some(by.clone()))? == 1
-        let a_br = db.request(2, by, "fa", .Fork { branch: 0, at: .Head, name: "a", ttl: .None })?.version
-        let b_br = db.request(2, by, "fb", .Fork { branch: 0, at: .Head, name: "b", ttl: .None })?.version
-        let c_br = db.request(2, by, "fc", .Fork { branch: 0, at: .Head, name: "c", ttl: .None })?.version
-        let d_br = db.request(2, by, "fd", .Fork { branch: 0, at: .Head, name: "d", ttl: .None })?.version
-        let sink_br = db.request(2, by, "fsink", .Fork { branch: 0, at: .Head, name: "sink", ttl: .None })?.version
-        let work_br = db.request(2, by, "fwork", .Fork { branch: 0, at: .Head, name: "work", ttl: .None })?.version
+        assert write_byte(mut db, 1, 0, 1, 0, by)? == 1
+        let a_br = fork_branch(mut db, 2, by, "fa", 0, "a")?
+        let b_br = fork_branch(mut db, 2, by, "fb", 0, "b")?
+        let c_br = fork_branch(mut db, 2, by, "fc", 0, "c")?
+        let d_br = fork_branch(mut db, 2, by, "fd", 0, "d")?
+        let sink_br = fork_branch(mut db, 2, by, "fsink", 0, "sink")?
+        let work_br = fork_branch(mut db, 2, by, "fwork", 0, "work")?
 
-        // 1. Fork and write N early siblings on main, approving each into sink_br BEFORE the diamond ladder
-        // so their cuts and earliest source approvals predate the ladder.
         let early_sibs: Vec<u64> = []
         for s in 0..n {
             let val = (s + 1).to_u8()
-            let _ = db.apply(3, .Write { branch: 0, changes: [.{ key: [2], value: .Some([val]) }] }, .Some(by.clone()))?
-            let sib = db.request(3, by, "esib-$s", .Fork { branch: 0, at: .Head, name: "es$s", ttl: .None })?.version
-            let _ = db.apply(3, .Write { branch: sib, changes: [.{ key: [3], value: .Some([val]) }] }, .Some(by.clone()))?
-            let sw = WorkDecision { kind: "preview", source: sib, source_version: db.head(sib)?, target: sink_br,
-                target_version: db.head(sink_br)?, deadline: 50000, status: 201 }
-            sw.review = db.record_work(3, by, "esp-$s", sw, [])?.version
-            sw.kind = "approve"
-            sw.status = 200
-            let _ = db.record_work(3, by, "esa-$s", sw, [.{ key: [3], value: .Some([val]) }])?
+            let _ = write_byte(mut db, 3, 0, 2, val, by)?
+            let sib = fork_branch(mut db, 3, by, "esib-$s", 0, "es$s")?
+            let _ = write_byte(mut db, 3, sib, 3, val, by)?
+            approve_work(mut db, 3, by, "esp-$s", "esa-$s", sib, sink_br, 50000, [.{ key: [3], value: .Some([val]) }])?
             early_sibs.push(sib)
         }
 
-        // Approve main head into A, then run N rounds of D -> C -> B -> A diamonds, then approve early_sibs into B.
-        let mw0 = WorkDecision { kind: "preview", source: 0, source_version: db.head(0)?, target: a_br,
-            target_version: db.head(a_br)?, deadline: 50000, status: 201 }
-        mw0.review = db.record_work(4, by, "ma0-p", mw0, [])?.version
-        mw0.kind = "approve"
-        mw0.status = 200
-        let _ = db.record_work(4, by, "ma0-a", mw0, [.{ key: [2], value: .Some([n.to_u8()]) }])?
-
+        approve_work(mut db, 4, by, "ma0-p", "ma0-a", 0, a_br, 50000, [.{ key: [2], value: .Some([n.to_u8()]) }])?
         for r in 0..n {
             let val = (r + 1).to_u8()
-            let _ = db.apply(4, .Write { branch: d_br, changes: [.{ key: [4], value: .Some([val]) }] }, .Some(by.clone()))?
+            let _ = write_byte(mut db, 4, d_br, 4, val, by)?
             for (hop, src, dst) in [(0u64, d_br, c_br), (1u64, c_br, b_br), (2u64, b_br, a_br)] {
-                let w = WorkDecision { kind: "preview", source: src, source_version: db.head(src)?, target: dst,
-                    target_version: db.head(dst)?, deadline: 50000, status: 201 }
-                w.review = db.record_work(4, by, "lp-$r-$hop", w, [])?.version
-                w.kind = "approve"
-                w.status = 200
-                let _ = db.record_work(4, by, "la-$r-$hop", w, [.{ key: [4], value: .Some([val]) }])?
+                approve_work(mut db, 4, by, "lp-$r-$hop", "la-$r-$hop", src, dst, 50000, [.{ key: [4], value: .Some([val]) }])?
             }
         }
         for s in 0..n {
-            let bw = WorkDecision { kind: "preview", source: early_sibs[s], source_version: db.head(early_sibs[s])?,
-                target: b_br, target_version: db.head(b_br)?, deadline: 50000, status: 201 }
-            bw.review = db.record_work(5, by, "ebp-$s", bw, [])?.version
-            bw.kind = "approve"
-            bw.status = 200
-            let _ = db.record_work(5, by, "eba-$s", bw, [.{ key: [3], value: .Some([(s + 1).to_u8()]) }])?
+            approve_work(mut db, 5, by, "ebp-$s", "eba-$s", early_sibs[s], b_br, 50000, [.{ key: [3], value: .Some([(s + 1).to_u8()]) }])?
         }
 
-        // 2. Publish N work -> main approvals, then approve the final main head into N early-forked followers.
         let followers: Vec<u64> = []
-        for f in 0..n {
-            let fbr = db.request(6, by, "ff-$f", .Fork { branch: 0, at: .Head, name: "fl$f", ttl: .None })?.version
-            followers.push(fbr)
-        }
+        for f in 0..n { followers.push(fork_branch(mut db, 6, by, "ff-$f", 0, "fl$f")?) }
         for r in 0..n {
             let val = (r + 1).to_u8()
-            let _ = db.apply(6, .Write { branch: work_br, changes: [.{ key: [6], value: .Some([val]) }] }, .Some(by.clone()))?
-            let ww = WorkDecision { kind: "preview", source: work_br, source_version: db.head(work_br)?, target: 0,
-                target_version: db.head(0)?, deadline: 50000, status: 201 }
-            ww.review = db.record_work(6, by, "wp-$r", ww, [])?.version
-            ww.kind = "approve"
-            ww.status = 200
-            let _ = db.record_work(6, by, "wa-$r", ww, [.{ key: [6], value: .Some([val]) }])?
+            let _ = write_byte(mut db, 6, work_br, 6, val, by)?
+            approve_work(mut db, 6, by, "wp-$r", "wa-$r", work_br, 0, 50000, [.{ key: [6], value: .Some([val]) }])?
         }
         for f in 0..n {
-            let fw = WorkDecision { kind: "preview", source: 0, source_version: db.head(0)?, target: followers[f],
-                target_version: db.head(followers[f])?, deadline: 50000, status: 201 }
-            fw.review = db.record_work(6, by, "fp-$f", fw, [])?.version
-            fw.kind = "approve"
-            fw.status = 200
-            let _ = db.record_work(6, by, "fa-$f", fw, [.{ key: [6], value: .Some([n.to_u8()]) }])?
+            approve_work(mut db, 6, by, "fp-$f", "fa-$f", 0, followers[f], 50000, [.{ key: [6], value: .Some([n.to_u8()]) }])?
         }
 
-        // 3. Chained sibling approvals S_0 -> S_1 -> ... -> S_{N-1} across successive main cuts.
         let chain_sibs: Vec<u64> = []
         for s in 0..n {
             let val = (s + 1).to_u8()
-            let _ = db.apply(7, .Write { branch: 0, changes: [.{ key: [7], value: .Some([val]) }] }, .Some(by.clone()))?
-            let csib = db.request(7, by, "cs-$s", .Fork { branch: 0, at: .Head, name: "cs$s", ttl: .None })?.version
-            let _ = db.apply(7, .Write { branch: csib, changes: [.{ key: [11], value: .Some([val]) }] }, .Some(by.clone()))?
+            let _ = write_byte(mut db, 7, 0, 7, val, by)?
+            let csib = fork_branch(mut db, 7, by, "cs-$s", 0, "cs$s")?
+            let _ = write_byte(mut db, 7, csib, 11, val, by)?
             if s > 0 {
-                let prev = chain_sibs[s - 1]
-                let cw = WorkDecision { kind: "preview", source: prev, source_version: db.head(prev)?, target: csib,
-                    target_version: db.head(csib)?, deadline: 50000, status: 201 }
-                cw.review = db.record_work(7, by, "cp-$s", cw, [])?.version
-                cw.kind = "approve"
-                cw.status = 200
-                let _ = db.record_work(7, by, "ca-$s", cw, [.{ key: [11], value: .Some([s.to_u8()]) }])?
+                approve_work(mut db, 7, by, "cp-$s", "ca-$s", chain_sibs[s - 1], csib, 50000, [.{ key: [11], value: .Some([s.to_u8()]) }])?
             }
             chain_sibs.push(csib)
         }
-        let _ = db.apply(7, .Write { branch: 0, changes: [.{ key: [7], value: .Some([255]) }] }, .Some(by.clone()))?
+        let _ = write_byte(mut db, 7, 0, 7, 255, by)?
 
         let joins = merges(db.catalog)
         let roots: Vec<Position> = []
@@ -418,51 +364,34 @@ test "ancestry closure matches pairwise latest common fixed point on diamonds do
         let db = open_db(.Create)?
         defer Database.close(move db)
         let by = Actor { principal: "admin" }
-        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([0]) }] }, .Some(by.clone()))? == 1
-        let b_br = db.request(2, by, "fb", .Fork { branch: 0, at: .Head, name: "b", ttl: .None })?.version
-        let c_br = db.request(2, by, "fc", .Fork { branch: 0, at: .Head, name: "c", ttl: .None })?.version
-        let d_br = db.request(2, by, "fd", .Fork { branch: 0, at: .Head, name: "d", ttl: .None })?.version
-        let donor = db.request(2, by, "fdon", .Fork { branch: 0, at: .Head, name: "donor", ttl: .None })?.version
+        assert write_byte(mut db, 1, 0, 1, 0, by)? == 1
+        let b_br = fork_branch(mut db, 2, by, "fb", 0, "b")?
+        let c_br = fork_branch(mut db, 2, by, "fc", 0, "c")?
+        let d_br = fork_branch(mut db, 2, by, "fd", 0, "d")?
+        let donor = fork_branch(mut db, 2, by, "fdon", 0, "donor")?
         for r in 0..8u64 {
             let val = (r + 1).to_u8()
-            let _ = db.apply(3, .Write { branch: d_br, changes: [.{ key: [4], value: .Some([val]) }] }, .Some(by.clone()))?
+            let _ = write_byte(mut db, 3, d_br, 4, val, by)?
             for (hop, src, dst) in [(0u64, d_br, c_br), (1u64, c_br, b_br), (2u64, b_br, 0u64)] {
-                let w = WorkDecision { kind: "preview", source: src, source_version: db.head(src)?, target: dst,
-                    target_version: db.head(dst)?, deadline: 5000, status: 201 }
-                w.review = db.record_work(3, by, "op-$r-$hop", w, [])?.version
-                w.kind = "approve"
-                w.status = 200
-                let _ = db.record_work(3, by, "oa-$r-$hop", w, [.{ key: [4], value: .Some([val]) }])?
+                approve_work(mut db, 3, by, "op-$r-$hop", "oa-$r-$hop", src, dst, 5000, [.{ key: [4], value: .Some([val]) }])?
             }
         }
         let sibs: Vec<u64> = []
         for s in 0..10u64 {
             let val = (s + 1).to_u8()
-            let _ = db.apply(4, .Write { branch: b_br, changes: [.{ key: [8], value: .Some([val]) }] }, .Some(by.clone()))?
-            let mw = WorkDecision { kind: "preview", source: b_br, source_version: db.head(b_br)?, target: 0,
-                target_version: db.head(0)?, deadline: 5000, status: 201 }
-            mw.review = db.record_work(4, by, "omp-$s", mw, [])?.version
-            mw.kind = "approve"
-            mw.status = 200
-            let _ = db.record_work(4, by, "oma-$s", mw, [.{ key: [8], value: .Some([val]) }])?
-            let sib = db.request(4, by, "osib-$s", .Fork { branch: 0, at: .Head, name: "os$s", ttl: .None })?.version
-            if (s % 3) == 0 {
-                let _ = db.apply(4, .Write { branch: donor, changes: [.{ key: [9], value: .Some([val]) }] }, .Some(by.clone()))?
-            }
+            let _ = write_byte(mut db, 4, b_br, 8, val, by)?
+            approve_work(mut db, 4, by, "omp-$s", "oma-$s", b_br, 0, 5000, [.{ key: [8], value: .Some([val]) }])?
+            let sib = fork_branch(mut db, 4, by, "osib-$s", 0, "os$s")?
+            if (s % 3) == 0 { let _ = write_byte(mut db, 4, donor, 9, val, by)? }
             if (s & 1) == 0 {
-                let dw = WorkDecision { kind: "preview", source: donor, source_version: db.head(donor)?, target: sib,
-                    target_version: db.head(sib)?, deadline: 5000, status: 201 }
-                dw.review = db.record_work(4, by, "odp-$s", dw, [])?.version
-                dw.kind = "approve"
-                dw.status = 200
-                let _ = db.record_work(4, by, "oda-$s", dw, [.{ key: [9], value: .Some([val]) }])?
+                approve_work(mut db, 4, by, "odp-$s", "oda-$s", donor, sib, 5000, [.{ key: [9], value: .Some([val]) }])?
             }
             sibs.push(sib)
         }
         let rev = sibs.len()
         while rev > 0 {
             rev -= 1
-            let _ = db.apply(4, .Write { branch: sibs[rev], changes: [.{ key: [10], value: .Some([rev.to_u8()]) }] }, .Some(by.clone()))?
+            let _ = write_byte(mut db, 4, sibs[rev], 10, rev.to_u8(), by)?
         }
         let joins = merges(db.catalog)
         let roots: Vec<Position> = []

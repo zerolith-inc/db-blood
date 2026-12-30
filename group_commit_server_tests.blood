@@ -1463,6 +1463,32 @@ priv fn run_replicated_group_clients(
     assert sqlstate_of(lost_b_frames) == .Some("57P03") || sqlstate_of(lost_b_frames) == .Some("08007")
 }
 
+priv fn stub_client(pid: u32, until: u64) -> Client {
+    Client {
+        fd: -1, pid, login: pgwire.Handshake.new(.Refuse), session: executor.Session.new(0),
+        input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), until,
+    }
+}
+
+priv fn setup_ha_pair(tmp: std.r#test.TempDir) -> (str, str, std.os.Fd, replication.Peer)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, commit.Error } {
+    let leader_dir = tmp.join("leader")?
+    let voter_dir = tmp.join("voter")?
+    std.sys.Fs.create_dir_mode(leader_dir, 0o700)?
+    std.sys.Fs.create_dir_mode(voter_dir, 0o700)?
+    let voter_listener = std.sys.Net.listen(.localhost(0), .{})?
+    let .Ok(vport) = try std.sys.Net.local_port(voter_listener) else {
+        std.sys.Net.close_quiet(move voter_listener)
+        fail std.sys.io(.Invalid, "local_port")
+    }
+    let voter_addr = std.sys.SocketAddr.localhost(vport)
+    let .Ok(peer) = try replication.Peer.tcp(voter_addr, 3) else {
+        std.sys.Net.close_quiet(move voter_listener)
+        fail commit.Error.Invalid
+    }
+    (leader_dir, voter_dir, move voter_listener, peer)
+}
+
 @tag("live")
 test "replicated SQL server coalesces concurrent commits into grouped voter rounds" {
     provide {
@@ -1472,16 +1498,9 @@ test "replicated SQL server coalesces concurrent commits into grouped voter roun
     } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let leader_dir = tmp.join("leader")?
-        let voter_dir = tmp.join("voter")?
-        std.sys.Fs.create_dir_mode(leader_dir, 0o700)?
-        std.sys.Fs.create_dir_mode(voter_dir, 0o700)?
-        let db_id = types.DatabaseId { bytes: [9; 16] }
-
-        let voter_listener = std.sys.Net.listen(.localhost(0), .{})?
+        let (leader_dir, voter_dir, voter_listener, peer) = setup_ha_pair(tmp)?
         defer std.sys.Net.close_quiet(move voter_listener)
-        let voter_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(voter_listener)?)
-        let peer = replication.Peer.tcp(voter_addr, 3)?
+        let db_id = types.DatabaseId { bytes: [9; 16] }
 
         let (password, verifier_line) = pgwire.mint()?
         let verifier = pgwire.Verifier.parse(verifier_line)?
@@ -1568,16 +1587,9 @@ test "next_client refreshes remote quorum once across multiple credentialed cand
     } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let leader_dir = tmp.join("leader")?
-        let voter_dir = tmp.join("voter")?
-        std.sys.Fs.create_dir_mode(leader_dir, 0o700)?
-        std.sys.Fs.create_dir_mode(voter_dir, 0o700)?
-        let db_id = types.DatabaseId { bytes: [11; 16] }
-
-        let voter_listener = std.sys.Net.listen(.localhost(0), .{})?
+        let (leader_dir, voter_dir, voter_listener, peer) = setup_ha_pair(tmp)?
         defer std.sys.Net.close_quiet(move voter_listener)
-        let voter_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(voter_listener)?)
-        let peer = replication.Peer.tcp(voter_addr, 3)?
+        let db_id = types.DatabaseId { bytes: [11; 16] }
 
         let (_, verifier_line) = pgwire.mint()?
         let verifier = pgwire.Verifier.parse(verifier_line)?
@@ -1624,10 +1636,7 @@ test "next_client refreshes remote quorum once across multiple credentialed cand
             for idx in 0..cred_ids.len() {
                 let cid = cred_ids[idx]
                 let pid = (idx + 1).to_u32()
-                let c = Client {
-                    fd: -1, pid, login: pgwire.Handshake.new(.Refuse), session: executor.Session.new(0),
-                    input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), until: 0,
-                }
+                let c = stub_client(pid, 0)
                 let startup: Vec<u8> = [0, 0, 0, 0, 0, 3, 0, 0]
                 startup.push_str("user\0zdb_${cid}\0database\0main\0\0")
                 startup.put_u32_be(0, startup.len().to_u32())
@@ -1693,26 +1702,14 @@ test "next_client refreshes remote quorum once across multiple credentialed cand
             }
             assert idle_delay(clients, [], .None, op_chk, 1000000) == 5000
             let empty_op = Operator { scope: .{ database: std.enc.hex_str(db_id.bytes), principal: "admin" } }
-            let auth_client = Client {
-                fd: -1, pid: 9001, login: pgwire.Handshake.new(.Refuse), session: executor.Session.new(0),
-                input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), until: 2000000,
-            }
-            let budget_client = Client {
-                fd: -1, pid: 9002, login: pgwire.Handshake.new(.Refuse), session: executor.Session.new(0),
-                input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), until: 999999999,
-            }
+            let auth_client = stub_client(9001, 2000000)
+            let budget_client = stub_client(9002, 999999999)
             budget_client.meter = .Some(.{ start: 1000000, held: 1, available: 1, credit: 0, policy: 1 })
             budget_client.output.push_byte('D')
             let timer_clients: Vec<Client> = [move auth_client, move budget_client]
             assert idle_delay(timer_clients, [0], .None, empty_op, 1000000) == 1000000
             assert idle_delay(timer_clients, [1], .None, empty_op, 1500000) == 500000
-            let res_slot: Option<Reserved> = .Some(.{
-                client: Client {
-                    fd: -1, pid: 9003, login: pgwire.Handshake.new(.Refuse), session: executor.Session.new(0),
-                    input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), until: 999999999,
-                },
-                until: 1250000,
-            })
+            let res_slot: Option<Reserved> = .Some(.{ client: stub_client(9003, 999999999), until: 1250000 })
             assert idle_delay(timer_clients, [], res_slot, empty_op, 1000000) == 250000
 
             for idx in 0..clients.len() {
