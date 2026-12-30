@@ -2,6 +2,8 @@ namespace objectstore
 
 priv const LIST_BODY_LIMIT: u64 = 262144
 priv const MAX_XML_DEPTH: u64 = 64
+priv const XML_NS_URI: str = "http://www.w3.org/XML/1998/namespace"
+priv const XMLNS_NS_URI: str = "http://www.w3.org/2000/xmlns/"
 
 @derive(Copy, Eq, Show)
 priv enum ListField {
@@ -18,6 +20,71 @@ priv enum ListField {
 @derive(Copy, Eq, Show)
 priv enum ListXmlError { Invalid }
 
+priv fn is_xml_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_xml_space(raw: [u8], mut at: u64) -> u64 {
+    while at < raw.len() && is_xml_space(raw[at]) { at += 1 }
+    at
+}
+
+priv fn parse_pseudo_attr(raw: [u8], mut at: u64, name: str) -> Option<[u8]> {
+    let n = raw.len()
+    let start = at
+    at = skip_xml_space(raw, mut at)
+    if at == start || at + name.len() > n { return .None }
+    if !std.bytes.eq(raw[at..at + name.len()], name) { return .None }
+    at += name.len()
+    at = skip_xml_space(raw, mut at)
+    if at >= n || raw[at] != '=' { return .None }
+    at += 1
+    at = skip_xml_space(raw, mut at)
+    if at >= n { return .None }
+    let quote = raw[at]
+    if quote != '"' && quote != '\'' { return .None }
+    at += 1
+    let val_start = at
+    let val_end = std.bytes.find_byte(raw, val_start, n, quote)
+    if val_end == n { return .None }
+    at = val_end + 1
+    .Some(raw[val_start..val_end])
+}
+
+// Validate XML 1.0 §2.8 XMLDecl payload (after "<?xml", before "?>"):
+//   S VersionInfo EncodingDecl? SDDecl? S?
+priv fn valid_xml_decl(raw: [u8]) -> bool {
+    let at = 0u64
+    let .Some(ver) = parse_pseudo_attr(raw, mut at, "version") else { return false }
+    if ver.len() < 3 || ver[0] != '1' || ver[1] != '.' { return false }
+    for b in ver[2..ver.len()] {
+        if b < '0' || b > '9' { return false }
+    }
+    let after_ver = at
+    if parse_pseudo_attr(raw, mut at, "encoding") is .Some(enc) {
+        if enc.is_empty() { return false }
+        let b0 = enc[0]
+        if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')) { return false }
+        for b in enc[1..enc.len()] {
+            if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                || b == '.' || b == '_' || b == '-') {
+                return false
+            }
+        }
+        let .Ok(enc_str) = try std.text.from_utf8_slice(enc) else { return false }
+        if !std.text.eq_ignore_ascii_case(enc_str, "UTF-8") { return false }
+    } else {
+        at = after_ver
+    }
+    let after_enc = at
+    if parse_pseudo_attr(raw, mut at, "standalone") is .Some(sd) {
+        if !std.bytes.eq(sd, "yes") && !std.bytes.eq(sd, "no") { return false }
+    } else {
+        at = after_enc
+    }
+    skip_xml_space(raw, mut at) == raw.len()
+}
+
 // Validate that every '&' in raw XML text or attribute value is a well-formed
 // predefined entity or valid XML 1.0 numeric character reference. xml.decode_into
 // leaves unknown or malformed references verbatim, while every valid reference
@@ -29,12 +96,8 @@ priv fn validate_entities(raw: [u8]) -> bool {
     while i < n {
         let hit = std.bytes.find_byte(raw, i, n, '&')
         if hit == n { return true }
-        let end = hit + 1
-        while end < n && raw[end] != ';' {
-            if raw[end] == '&' { return false }
-            end += 1
-        }
-        if end >= n { return false }
+        let end = std.bytes.find_byte2(raw, hit + 1, n, ';', '&')
+        if end >= n || raw[end] != ';' { return false }
         let span = raw[hit..end + 1]
         scratch.clear()
         xml.decode_into(span, mut scratch)
@@ -73,50 +136,72 @@ priv fn decode_scalar_text(raw: [u8], mut scratch: std.bytes.Bytes) -> str fails
     text
 }
 
-priv fn contains_prefix(list: [str], prefix: [u8]) -> bool {
-    for bound in list {
-        if std.bytes.eq(std.bytes.of_str(bound), prefix) { return true }
-    }
-    false
+priv fn prefix_bound(counts: Map<str, u64>, prefix: [u8]) -> bool {
+    if prefix.is_empty() || std.bytes.eq(prefix, "xml") { return true }
+    let .Ok(key) = try std.text.from_utf8_slice(prefix) else { return false }
+    counts.contains(key)
 }
 
-priv fn has_prefix(scopes: [Vec<str>], prefix: [u8]) -> bool {
-    if prefix.is_empty() || std.bytes.eq(prefix, "xml") { return true }
-    let i = scopes.len()
-    while i > 0 {
-        i -= 1
-        if contains_prefix(scopes[i].view_of(), prefix) { return true }
+priv fn push_prefix_count(mut counts: Map<str, u64>, move name: str) {
+    let next = (counts.lookup(name) ?? 0u64) + 1
+    counts.insert(move name, next)
+}
+
+priv fn pop_prefix_counts(mut counts: Map<str, u64>, names: [str]) {
+    for name in names {
+        if counts.lookup(name) is .Some(n) {
+            if n <= 1 { let _ = counts.remove(name) } else { counts.insert(name.clone(), n - 1) }
+        }
     }
-    false
 }
 
 // Validate attribute entities and XML Namespaces 1.0 prefix bindings for one
-// StartTag or EmptyTag, returning prefixes newly bound by xmlns:* attributes.
-priv fn check_tag_namespaces(tok: xml.Token, buf: [u8], scopes: [Vec<str>])
+// StartTag or EmptyTag, recording newly bound prefixes into `counts` in O(1)
+// per prefix and returning them for scoped pop on tag exit.
+priv fn check_tag_namespaces(tok: xml.Token, buf: [u8], mut counts: Map<str, u64>)
     -> Vec<str> fails { ListXmlError } {
     let bound: Vec<str> = []
     let it = tok.attrs(buf)
     while it.next(buf) is .Some(attr) {
         let raw = attr.raw_value(buf)
-        if std.bytes.find_byte(raw, 0, raw.len(), '<') < raw.len() { fail .Invalid }
-        if !validate_entities(raw) { fail .Invalid }
+        if std.bytes.find_byte(raw, 0, raw.len(), '<') < raw.len() {
+            pop_prefix_counts(mut counts, bound.view_of())
+            fail .Invalid
+        }
+        if !validate_entities(raw) {
+            pop_prefix_counts(mut counts, bound.view_of())
+            fail .Invalid
+        }
         let aprefix = attr.prefix(buf)
         if std.bytes.eq(aprefix, "xmlns") {
             let local = attr.local(buf)
-            if local.is_empty() || std.bytes.eq(local, "xmlns") { fail .Invalid }
             let uri = attr.value(buf)
-            if uri.is_empty() { fail .Invalid }
-            if std.bytes.eq(local, "xml") && uri != "http://www.w3.org/XML/1998/namespace" {
+            let is_xml = std.bytes.eq(local, "xml")
+            if local.is_empty() || std.bytes.eq(local, "xmlns") || uri.is_empty()
+                || uri == XMLNS_NS_URI
+                || (is_xml && uri != XML_NS_URI)
+                || (!is_xml && uri == XML_NS_URI) {
+                pop_prefix_counts(mut counts, bound.view_of())
                 fail .Invalid
             }
-            let name = std.text.from_utf8_slice(local) ?? fail .Invalid
+            let .Ok(name) = try std.text.from_utf8_slice(local) else {
+                pop_prefix_counts(mut counts, bound.view_of())
+                fail .Invalid
+            }
+            push_prefix_count(mut counts, name.clone())
             bound.push(name)
+        } else if aprefix.is_empty() && std.bytes.eq(attr.local(buf), "xmlns") {
+            let uri = attr.value(buf)
+            if uri == XML_NS_URI || uri == XMLNS_NS_URI {
+                pop_prefix_counts(mut counts, bound.view_of())
+                fail .Invalid
+            }
         }
     }
     let tag_prefix = tok.prefix(buf)
     if !tag_prefix.is_empty() {
-        if std.bytes.eq(tag_prefix, "xmlns") { fail .Invalid }
-        if !has_prefix(scopes, tag_prefix) && !contains_prefix(bound.view_of(), tag_prefix) {
+        if std.bytes.eq(tag_prefix, "xmlns") || !prefix_bound(counts, tag_prefix) {
+            pop_prefix_counts(mut counts, bound.view_of())
             fail .Invalid
         }
     }
@@ -124,7 +209,8 @@ priv fn check_tag_namespaces(tok: xml.Token, buf: [u8], scopes: [Vec<str>])
     while check.next(buf) is .Some(attr) {
         let aprefix = attr.prefix(buf)
         if !aprefix.is_empty() && !std.bytes.eq(aprefix, "xmlns") {
-            if !has_prefix(scopes, aprefix) && !contains_prefix(bound.view_of(), aprefix) {
+            if !prefix_bound(counts, aprefix) {
+                pop_prefix_counts(mut counts, bound.view_of())
                 fail .Invalid
             }
         }
@@ -152,6 +238,7 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
 
     let stack: Vec<str> = []
     let scopes: Vec<Vec<str>> = []
+    let prefix_counts: Map<str, u64> = Map.new()
     let eol_scratch = std.bytes.Bytes.new()
     let saw_root = false
     let finished_root = false
@@ -178,7 +265,13 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
             .Token { token: tok } => {
                 match tok.kind {
                     .Declaration => fail .Invalid,
-                    .Pi | .Comment => {
+                    .Pi => {
+                        if active_field.is_some() { fail .Invalid }
+                        if std.bytes.eq(tok.qualified(buf), "xml") {
+                            if tok.start != 0 || !valid_xml_decl(tok.content(buf)) { fail .Invalid }
+                        }
+                    },
+                    .Comment => {
                         if active_field.is_some() { fail .Invalid }
                     },
                     .Cdata => {
@@ -199,7 +292,8 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
                     },
                     .EmptyTag => {
                         if finished_root || active_field.is_some() { fail .Invalid }
-                        let _ = check_tag_namespaces(tok, buf, scopes.view_of())?
+                        let bound = check_tag_namespaces(tok, buf, mut prefix_counts)?
+                        pop_prefix_counts(mut prefix_counts, bound.view_of())
                         if !saw_root {
                             if !tok.named(buf, "ListBucketResult") { fail .Invalid }
                             saw_root = true
@@ -214,7 +308,7 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
                         if finished_root || active_field.is_some() || stack.len() >= MAX_XML_DEPTH {
                             fail .Invalid
                         }
-                        let bound = check_tag_namespaces(tok, buf, scopes.view_of())?
+                        let bound = check_tag_namespaces(tok, buf, mut prefix_counts)?
                         let qname = std.text.from_utf8_slice(tok.qualified(buf)) ?? fail .Invalid
                         if !saw_root {
                             if !tok.named(buf, "ListBucketResult") { fail .Invalid }
@@ -257,8 +351,9 @@ priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_ke
                     },
                     .EndTag => {
                         let expected = stack.pop() ?? fail .Invalid
-                        let _ = scopes.pop() ?? fail .Invalid
-                        if !std.bytes.eq(std.bytes.of_str(expected), tok.qualified(buf)) { fail .Invalid }
+                        let popped = scopes.pop() ?? fail .Invalid
+                        pop_prefix_counts(mut prefix_counts, popped.view_of())
+                        if !std.bytes.eq(tok.qualified(buf), expected) { fail .Invalid }
                         if active_field is .Some(kind) {
                             let .Some(value) = std.mem.replace(mut pending_text, .None) else { fail .Invalid }
                             active_field = .None

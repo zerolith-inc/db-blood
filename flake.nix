@@ -139,18 +139,22 @@
               _zdb_cache_root="''${XDG_CACHE_HOME:-$HOME/.cache}/zerolith-db/blood-pkgs"
               _zdb_cache="$_zdb_cache_root/$(basename "${bloodPkgCache}")"
               if [ ! -f "$_zdb_cache/.ready" ]; then
-                mkdir -p "$_zdb_cache_root"
-                _zdb_stage="$(mktemp -d "$_zdb_cache_root/.stage.XXXXXX")"
-                cp -r "${bloodPkgCache}/." "$_zdb_stage/"
-                chmod -R u+w "$_zdb_stage"
-                : > "$_zdb_stage/.ready"
-                if [ ! -e "$_zdb_cache" ] && mv "$_zdb_stage" "$_zdb_cache" 2>/dev/null; then
-                  rm -rf "$_zdb_cache"/.stage.* 2>/dev/null || true
-                else
-                  rm -rf "$_zdb_stage"
+                if mkdir -p "$_zdb_cache_root" && _zdb_stage="$(mktemp -d "$_zdb_cache_root/.stage.XXXXXX")"; then
+                  if cp -r "${bloodPkgCache}/." "$_zdb_stage/" && chmod -R u+w "$_zdb_stage" && : > "$_zdb_stage/.ready"; then
+                    if [ -e "$_zdb_cache" ] && [ ! -f "$_zdb_cache/.ready" ]; then
+                      rm -rf "$_zdb_cache"
+                    fi
+                    if [ -e "$_zdb_cache" ] || ! mv "$_zdb_stage" "$_zdb_cache" 2>/dev/null; then
+                      rm -rf "$_zdb_stage"
+                    fi
+                  else
+                    rm -rf "$_zdb_stage"
+                  fi
                 fi
               fi
-              export BLOOD_PKG_CACHE="$_zdb_cache"
+              if [ -f "$_zdb_cache/.ready" ]; then
+                export BLOOD_PKG_CACHE="$_zdb_cache"
+              fi
               unset _zdb_cache_root _zdb_cache _zdb_stage
             fi
           '';
@@ -197,7 +201,7 @@
           };
         in
         {
-          inherit ael blood bloodDev bloodPkgCache bloodPkgShellHook harness pgQuery pgPglz bloodCC zerolith releaseDeps;
+          inherit ael blood bloodDev bloodPkgShellHook harness pgQuery pgPglz bloodCC zerolith releaseDeps;
         };
 
       mkContainer = pkgs: zerolith:
