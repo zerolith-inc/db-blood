@@ -34,7 +34,7 @@ portable Linux release archives (`linux-x86_64`, `linux-arm64`) are attached to
 tagged GitHub Releases.
 
 Use `--no-link` when building with Nix. A plain `nix build` creates a
-`result` symlink in the package root. Blood 0.0.25 refuses to load a package
+`result` symlink in the package root. Blood 0.0.28 refuses to load a package
 containing that link. If a previous build left one, inspect it with
 `ls -ld result` and remove the Nix output link with `unlink result`.
 

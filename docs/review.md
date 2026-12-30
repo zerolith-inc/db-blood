@@ -1,11 +1,12 @@
 # Independent pull request reviews
 
-**Fork PRs skip verification and automated review.** Contributors should [report local results](../CONTRIBUTING.md#open-a-pull-request). Maintainers handle the workflows below.
+**Fork PRs skip self-hosted verification and internal reviews until promoted.** External contributors should [report local results](../CONTRIBUTING.md#open-a-pull-request-and-automated-triage). Automated fork triage (`triage/fork`) screens incoming fork PRs on `main` without checking out fork commits: Stage 1 enforces the open-PR limit, DCO + Apache-2.0 agreement, verification report completion and `accepted` issue linkage on protected formal/test/CI surfaces without spending model quota, and Stage 2 runs a read-only quality check against fabricated test logs and unvetted submissions. Maintainers handle the workflows below.
 
-When a PR from a branch in this repository targets `main` and is ready for review, two checks run alongside CI.
+When a PR from a branch in this repository targets `main` and is ready for review, three checks run alongside CI.
 
 - `review/defect` checks for failures, data loss, concurrency bugs and gaps in verification.
 - `review/scope` checks acceptance criteria, unnecessary code and duplication.
+- `review/design` gives advisory (`neutral`) `[cost]` and `[design]` notes on cumulative complexity, Blood hot-path copies and split rule ownership using [`.agents/skills/db-design/SKILL.md`](../.agents/skills/db-design/SKILL.md).
 
 The workflow on main uses the official Python SDK to start a separate `codex app-server` for each role. Each process runs one turn in a temporary thread with a ten-minute timeout.
 
@@ -15,7 +16,7 @@ Each role can read files and search text at the reviewed head or base commit up 
 
 ## Maintainer checks before merging
 
-For a fork contribution, inspect the patch before allowing it to run on self-hosted runners. Once trusted, apply the reviewed changes to a branch in this repository, preserve attribution and open a PR linking the original. Run verification and both reviews on that PR and merge only the checked revision. Manual review dispatch also rejects fork PRs.
+For a fork contribution that passed triage (`triage/ready`), inspect the patch at its exact head SHA before allowing it to run on self-hosted runners. Once trusted, promote that pinned SHA to a branch in this repository (`tools/adopt-pr <pr> <40-char-sha> --open-pr`), which preserves Git author attribution and opens a linked internal PR. Run verification and the independent reviews on that PR and merge only the checked revision. Manual review dispatch also rejects fork PRs.
 
 For behavior or verifier changes, compare the [counterexample before implementation and the result afterward](preflight.md#before-implementation) with the PR record. Confirm that the same input detects the intended fault and that the expected result and verification scope stayed fixed. Distinguish reference model results from observations of the product.
 
