@@ -80,9 +80,11 @@ def detected(case, summary):
         if not any(path in location for path in case["expected_paths"]):
             continue
         body = body.strip().lower()
-        tag = re.match(r"\[(cost|design|defect)\]", body)
-        if tag and tag[1] not in case["tags"]:
-            continue
+        tag = re.match(r"\[(cost|design|defect)\]\s*", body)
+        if tag:
+            if tag[1] not in case["tags"]:
+                continue
+            body = body[tag.end():]
         if any(topic.lower() in body for topic in case["topics"]):
             return True
     return False

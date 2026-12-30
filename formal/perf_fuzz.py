@@ -177,6 +177,17 @@ def exercise(args, case, conn, pg, timings):
             check_time(max(elapsed, alt), args.max_query_ms, min(elapsed, alt))
 
 
+def measure_fork(args, env, timings):
+    entry = {"sql": "zerolith " + " ".join(FORK)}
+    timings.append(entry)
+    start = time.perf_counter_ns()
+    subprocess.run([args.bin, *FORK],
+                   env=local.server_env() | env, check=True, timeout=10, stdout=subprocess.DEVNULL)
+    elapsed = (time.perf_counter_ns() - start) / 1e6
+    entry["elapsed_ms"] = elapsed
+    check_time(elapsed, args.max_query_ms)
+
+
 def run_case(args, root, case, pg_dsn, timings):
     # A fresh store makes committed cases independent of all prior choices.
     port = local.free_port()
@@ -193,8 +204,7 @@ def run_case(args, root, case, pg_dsn, timings):
             conn = main
             if case.shape == "branch":
                 original = main.execute(PARENT_ROWS).fetchall()
-                subprocess.run([args.bin, *FORK],
-                               env=local.server_env() | env, check=True, timeout=10, stdout=subprocess.DEVNULL)
+                measure_fork(args, env, timings)
                 dsn = local_dsn(local.HOST, port, dbname="trial")
                 conn = stack.enter_context(closing(psycopg.connect(dsn, autocommit=True)))
             exercise(args, case, conn, pg, timings)

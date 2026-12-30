@@ -30,12 +30,14 @@ same number of commits. Tracing covers startup, setup, warmup and shutdown too.
 Check `strace` for `unavailable` on restricted hosts. Time separate untraced runs.
 
 The default report is `target/evidence/perf-profile.json`. Inspect p50/p95, QPS,
-VmHWM/VmRSS (KiB), context switches and I/O. One iteration is one query, one full
-portal drain, one update across eight clients, or one execution of a repeatable
-`--workload sql-file --sql-file PATH` script in an initially empty database.
-Use `blood profile --release --sample` on a bounded Blood reproducer, then
-`blood profile --release --alloc` to investigate allocation and copy costs.
-Locate the expensive function and explain the cumulative work before editing.
+VmHWM/VmRSS and `server_rusage.ru_maxrss_KiB`, context switches and I/O. One
+iteration is one query, one full portal drain, one update across eight clients,
+or one execution of a repeatable `--workload sql-file --sql-file PATH` script in
+an initially empty database. Pass `--blood-profile [ENTRY]` to capture `blood
+profile --release --alloc` (and `--sample` when `perf` is available) directly in
+`perf-profile.json`, or run `blood profile --release --sample` / `--alloc` on a
+bounded Blood reproducer. Locate the expensive function and explain the
+cumulative work before editing.
 
 ## Compare under identical conditions
 

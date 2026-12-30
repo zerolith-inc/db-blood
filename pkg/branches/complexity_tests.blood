@@ -1,5 +1,21 @@
 namespace branches
 
+priv fn populate_divergent_store(mut db: Database, inherited: u64)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    let rows: Vec<types.Change> = []
+    for i in 0..inherited {
+        let low = (i % 256).to_u8()
+        rows.push(.{ key: [(i / 256).to_u8(), low], value: .Some([low]) })
+    }
+    assert db.apply(1, .Write { branch: 0, changes: move rows })? == 1
+    assert db.apply(2, .Fork { branch: 0, at: .Head, name: [1] })? == 2
+    assert db.apply(3, .Write { branch: 2, changes: [
+        .{ key: [0,2], value: .Some([22]) }, .{ key: [0,255], value: .Some([33]) },
+        .{ key: [1,1], value: .None }, .{ key: [1,143], value: .Some([44]) },
+    ] })? == 3
+    assert db.apply(4, .Write { branch: 0, changes: [.{ key: [1,0], value: .Some([99]) }] })? == 4
+}
+
 priv fn check_small_delta(mut db: Database, now: u64)
     needs { std.sys.Fs, commit.Events } fails { Error } {
     let readers = db.compare(now, .Branch { id: 0, at: .Head }, .Branch { id: 2, at: .Head })?
@@ -11,19 +27,22 @@ priv fn check_small_delta(mut db: Database, now: u64)
             .{ key: [1,1], before: .Some([1]), after: .None },
             .{ key: [1,143], before: .Some([143]), after: .Some([44]) },
         ] }
+    let _ = take_diff_visits(db)
     assert db.diff(0, 2)? == expected
+    assert take_diff_visits(db) == 5
+
     assert db.changes(readers, [], .None)? == expected
+    assert take_diff_visits(db) == 5
+
     let middle = db.changes(readers, [0,255], .Some([1,2]))?
     assert middle.lhs == expected.lhs && middle.rhs == expected.rhs.slice(1, 3)
-    // Count the candidates visited by the diff walker before net filtering.
-    for (cut, count) in [(expected.left, 1u64), (expected.right, 4)] {
-        let visits = 0u64
-        let result = visit_delta(db.catalog, cut, expected.base, [], .None) { _, _ =>
-            visits += 1
-            false
-        }
-        assert result is .Complete && visits == count
-    }
+    assert take_diff_visits(db) == 3
+
+    assert db.changes_side(readers, readers.left, [], .None)? == expected.lhs
+    assert take_diff_visits(db) == 1
+    assert db.changes_side(readers, readers.right, [], .None)? == expected.rhs
+    assert take_diff_visits(db) == 4
+
     assert db.get(readers.left, [1,1])? == .Some([1])
     assert db.get(readers.right, [1,1])? == .None
     assert db.get(readers.right, [1,0])? == .Some([0])
@@ -33,7 +52,7 @@ priv fn check_small_delta(mut db: Database, now: u64)
         .{ key: [1,0], value: .Some([0]) }, .{ key: [1,2], value: .Some([2]) },
     ]
     assert db.scan(readers.right, [0,254], .Some([1,3]))? == range
-    let (page, visited) = merged_bounded_counted(db.catalog, expected.right, [0,254], .None, [], 4, false)
+    let (page, visited) = db.scan_bounded_counted(readers.right, [0,254], .None, 4, false)?
     assert page == range && visited <= 32
     db.finish_comparison(readers)?
 }
@@ -65,5 +84,57 @@ test "complexity: four child changes over 400 inherited keys survive compaction 
         let db = open_db(.Recover)?
         defer Database.close(move db)
         check_small_delta(mut db, 90001)?
+    }
+}
+
+@tag("native")
+test "complexity: public branch diff allocations stay O(delta) from 400 to 1600 inherited keys" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("small")?
+        let small = Database.open("small", .Create, .{ bytes: [7; 16] })?
+        defer Database.close(move small)
+        populate_divergent_store(mut small, 400)?
+        std.sys.Fs.make_dir_all("large")?
+        let large = Database.open("large", .Create, .{ bytes: [7; 16] })?
+        defer Database.close(move large)
+        populate_divergent_store(mut large, 1600)?
+
+        let sr = small.compare(4, .Branch { id: 0, at: .Head }, .Branch { id: 2, at: .Head })?
+        let lr = large.compare(4, .Branch { id: 0, at: .Head }, .Branch { id: 2, at: .Head })?
+
+        // Warm lazy catalog indices once before comparing steady-state diff allocations.
+        let _ = small.diff(0, 2)?
+        let _ = large.diff(0, 2)?
+
+        let sb0 = std.perf.heap_bytes()
+        let sc0 = std.perf.buffer_copies()
+        let _ = take_diff_visits(small)
+        let sd1 = small.diff(0, 2)?
+        let sd2 = small.changes(sr, [], .None)?
+        let small_bytes = std.perf.heap_bytes() - sb0
+        let small_copies = std.perf.buffer_copies() - sc0
+        assert sd1 == sd2 && take_diff_visits(small) == 10
+
+        let lb0 = std.perf.heap_bytes()
+        let lc0 = std.perf.buffer_copies()
+        let _ = take_diff_visits(large)
+        let ld1 = large.diff(0, 2)?
+        let ld2 = large.changes(lr, [], .None)?
+        let large_bytes = std.perf.heap_bytes() - lb0
+        let large_copies = std.perf.buffer_copies() - lc0
+        assert ld1 == sd1 && ld2 == sd2 && take_diff_visits(large) == 10
+        assert large_bytes <= small_bytes * 2 && large_copies <= small_copies * 2
+
+        // Control: a full endpoint scan over the same 4x parent growth exceeds 2x bytes.
+        let fs0 = std.perf.heap_bytes()
+        assert small.scan(sr.right, [], .None)?.len() == 399
+        let full_small = std.perf.heap_bytes() - fs0
+        let fl0 = std.perf.heap_bytes()
+        assert large.scan(lr.right, [], .None)?.len() == 1599
+        let full_large = std.perf.heap_bytes() - fl0
+        assert full_large > full_small * 3
+
+        small.finish_comparison(sr)?
+        large.finish_comparison(lr)?
     }
 }

@@ -56,6 +56,18 @@ class PerfFuzzTest(unittest.TestCase):
             with patch.object(fuzz, "execute", side_effect=results), self.assertRaisesRegex(AssertionError, reason):
                 fuzz.exercise(args, case, None, None, [])
 
+    def test_branch_fork_is_timed_against_max_query_ms(self):
+        args = fuzz.arguments(["--bin", "db", "--max-query-ms", "1500"])
+        timings = []
+        with (patch.object(fuzz.subprocess, "run"),
+              patch.object(fuzz.time, "perf_counter_ns", side_effect=[0, 5_000_000])):
+            fuzz.measure_fork(args, {}, timings)
+        self.assertEqual(timings, [{"sql": "zerolith branch create trial --from main --json", "elapsed_ms": 5.0}])
+        with (patch.object(fuzz.subprocess, "run"),
+              patch.object(fuzz.time, "perf_counter_ns", side_effect=[0, 2_000_000_000]),
+              self.assertRaisesRegex(AssertionError, "latency cliff")):
+            fuzz.measure_fork(args, {}, [])
+
 
 if __name__ == "__main__":
     unittest.main()
