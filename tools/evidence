@@ -1395,12 +1395,12 @@ def is_canonical_single_case_test(qualified_name, namespace, decl_text):
 
 def validate_blood_listing(listing, *, report_supplied=False):
     choices = listing.get("choices") or []
-    flag = listing.get("listing", False)
+    flag = listing.get("listing")
     if not isinstance(flag, bool):
         raise ValueError("invalid Blood listing flag")
     picked = listing.get("picked", len(choices))
     listed = listing.get("listed", len(choices) if flag else 0)
-    if (not choices or listing.get("ok", True) is not True
+    if (not choices or listing.get("ok") is not True
             or isinstance(picked, bool) or picked != len(choices)
             or (flag and (isinstance(listed, bool) or listed != len(choices)))
             or listing.get("skipped", 0) != 0
@@ -1424,23 +1424,28 @@ def choice_direct_cases(choice, *, is_listing):
     raise ValueError(f"invalid Blood test bounds: {name}")
 
 
-def probe_blood_test_cases(root, names):
+def probe_blood_test_cases(root, names, *, artifact_path=Path("target/evidence/blood-probe.json")):
     if not names:
         return {}
     selector_args = [arg for name in names for arg in ("-k", name)]
-    res = subprocess.run(
-        ["blood", "test", "--json", "--exact", *selector_args],
-        cwd=root, stdout=subprocess.PIPE, check=False,
-        env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
-    )
-    if not res.stdout:
+    artifact = Path(artifact_path)
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    with artifact.open("wb") as output:
+        res = subprocess.run(
+            ["blood", "test", "--json", "--exact", *selector_args],
+            cwd=root, stdout=output, check=False,
+            env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+        )
+    raw = artifact.read_bytes()
+    if not raw:
         res.check_returncode()
-    probed = json.loads(res.stdout)
+        raise ValueError("empty Blood probe report")
+    probed = json.loads(raw)
     validate_blood_execution(probed)
     res.check_returncode()
-    cases_by_name = {c["name"]: c["cases"] for c in probed["choices"]}
-    if len(cases_by_name) != len(probed["choices"]) or cases_by_name.keys() != set(names):
-        raise ValueError(f"mismatched probed Blood tests: {sorted(set(names) ^ cases_by_name.keys())}")
+    cases_by_name = {c["name"]: choice_direct_cases(c, is_listing=False) for c in probed["choices"]}
+    if len(cases_by_name) != len(probed["choices"]):
+        raise ValueError("duplicate probed Blood tests")
     return cases_by_name
 
 
@@ -1475,7 +1480,7 @@ def resolve_blood_choice_cases(choices, declarations, *, is_listing, probe_cases
     return resolved
 
 
-def blood_catalog(root, lanes, *, report=None):
+def blood_catalog(root, lanes, *, report=None, probe_artifact="target/evidence/blood-probe.json"):
     listing = report or json.loads(subprocess.check_output(["blood", "test", "--list", "--json"], cwd=root))
     choices, is_listing = validate_blood_listing(listing, report_supplied=report is not None)
     names = [c["name"] for c in choices]
@@ -1487,7 +1492,7 @@ def blood_catalog(root, lanes, *, report=None):
     declarations = {item["name"]: item for item in shown.get("items", [shown])}
     resolved_cases = resolve_blood_choice_cases(
         choices, declarations, is_listing=is_listing,
-        probe_cases=lambda pending: probe_blood_test_cases(root, pending),
+        probe_cases=lambda pending: probe_blood_test_cases(root, pending, artifact_path=probe_artifact),
     )
     all_names = frozenset(names)
     matched_by_selector = {(): all_names}
@@ -1531,9 +1536,10 @@ def validate_blood_execution(report):
                          f"picked={report.get('picked')} failed={report.get('failed')} "
                          f"first incomplete tests={json.dumps(failures[:5])}")
     for choice in choices:
-        observed = choice["observation"]
-        if (choice.get("first", 0) != 0 or observed["stop"] != "Complete"
-                or observed["ran"] != choice["cases"] or observed["ran"] < 1):
+        cases = choice_direct_cases(choice, is_listing=False)
+        observed = choice.get("observation") or {}
+        if (observed.get("stop") != "Complete"
+                or observed.get("ran") != cases or observed.get("ran", 0) < 1):
             raise ValueError(f"incomplete Blood test: {choice['name']}")
 
 
@@ -1541,7 +1547,8 @@ def compare_blood_catalogs(base, base_lanes, cand_lanes, blood_changed):
     # The archived base and working tree have independent Blood workspaces.
     # Keep each workspace's selector queries serial to bound compiler memory.
     with ThreadPoolExecutor(max_workers=1) as pool:
-        previous = pool.submit(blood_catalog, base, base_lanes)
+        previous = pool.submit(blood_catalog, base, base_lanes,
+                               probe_artifact="target/evidence/blood-probe-base.json")
         report = None
         if blood_changed:
             path = Path("target/evidence/blood-baseline.json")
@@ -1552,7 +1559,8 @@ def compare_blood_catalogs(base, base_lanes, cand_lanes, blood_changed):
             report = json.loads(path.read_bytes())
             validate_blood_execution(report)
             result.check_returncode()
-        current = blood_catalog(".", cand_lanes, report=report)
+        current = blood_catalog(".", cand_lanes, report=report,
+                                probe_artifact="target/evidence/blood-probe-candidate.json")
         preserve_blood_catalog(previous.result(), current)
 
 
@@ -1690,6 +1698,9 @@ def self_test():
     rejected(validate_blood_execution, sample_report(skipped=1))
     rejected(validate_blood_execution, sample_report(cases=8, ran=1))
     rejected(validate_blood_execution, sample_report(first=1))
+    refused_report = sample_report()
+    refused_report["choices"][0]["refusal"] = "rejected"
+    rejected(validate_blood_execution, refused_report)
     assert strip_namespace("pkg.storage.read.db.v2", "pkg.storage") == "read.db.v2"
     assert is_canonical_single_case_test(
         "pkg.storage.plain check", "pkg.storage",
@@ -1702,6 +1713,7 @@ def self_test():
         ('zerolith.seeded', 'zerolith', 'namespace zerolith;\n@tag("bytes")\ntest "seeded" (seed: u64) {\n    assert seed >= 0\n}'),
         ('zerolith.taped', 'zerolith', 'namespace zerolith;\ntest "taped" (seed: u64, mut t: std.Tape) {\n    assert true\n}'),
         ('pkg.empty_parens', 'pkg', 'namespace pkg;\ntest "empty_parens" () {\n    assert true\n}'),
+        ('pkg.non_tag_attr', 'pkg', 'namespace pkg;\n@timeout(ms: 500)\ntest "non_tag_attr" {\n    assert true\n}'),
         ('pkg.bad_attr', 'pkg', 'namespace pkg;\n@tag("""bad""")\ntest "bad_attr" {\n    assert true\n}'),
         ('pkg.bad_delim', 'pkg', 'namespace pkg;\n@tag("ok"])\ntest "bad_delim" {\n    assert true\n}'),
         ('pkg.$interp', 'pkg', 'namespace pkg;\ntest "$interp" {\n    assert true\n}'),
@@ -1722,6 +1734,7 @@ def self_test():
         dict(sample_listing, omitted=1),
         dict(sample_listing, ok=False),
         dict(sample_listing, ok=1),
+        {k: v for k, v in sample_listing.items() if k != "ok"},
         dict(sample_listing, picked=2),
         dict(sample_listing, listed=2),
         dict(sample_listing, choices=[]),
@@ -1729,6 +1742,7 @@ def self_test():
         dict(sample_listing, refusals=[{"name": "pkg.bad", "why": "refused"}]),
         dict(sample_listing, listing="false"),
         dict(sample_listing, listing=1),
+        {k: v for k, v in sample_listing.items() if k != "listing"},
     ):
         rejected(validate_blood_listing, bad_listing)
     assert choice_direct_cases({"name": "pkg.a", "first": 0, "cases": 0, "refusal": ""}, is_listing=True) is None
