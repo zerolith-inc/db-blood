@@ -124,6 +124,51 @@ priv fn in_item_oid(item: parser.Literal, location: i32, params: Parameters) -> 
     }
 }
 
+priv fn coerce_in_parameter(mut params: Parameters, p: u64, target_oid: u64, location: i32,
+    comparison: i32) -> Option<(u64, str)> fails { Diagnostic } {
+    let cast_oid = for (idx, c_oid, pos_c) in params.casts {
+        if idx == p && pos_c == location { break c_oid.to_u64() }
+    } else { 0u64 }
+    let infer_oid = if cast_oid != 0 { cast_oid } else { target_oid }
+    let declared = infer_parameter(mut params, p, infer_oid.to_u32(), location)?
+    let source = if declared == 0 { infer_oid } else { declared.to_u64() }
+    if cast_oid != 0 {
+        if !numeric_type(cast_oid) { fail Diagnostic { code: "42883", position: comparison } }
+        if source != 705 && source != cast_oid && cast_oid != 25 && source != 25 {
+            if !explicit_scalar_cast(source, cast_oid, location)? {
+                let numeric_ok = (numeric_type(source) || source == 26 || catalog_oid_alias(source)) &&
+                    (catalog_integer(cast_oid) || numeric_type(cast_oid))
+                if !numeric_ok { fail Diagnostic { code: "0A000", position: location } }
+            }
+        }
+        if params.values.is_empty() { return .None }
+        let raw_opt: Option<str> = match params.values[p - 1] {
+            .Null => return .None,
+            .Int4(num) => .Some("$num"),
+            .Bigint(num) => .Some("$num"),
+            .Text(s) => .Some(s.clone()),
+            _ => fail Diagnostic { code: "0A000", position: location },
+        }
+        let casted = if source == cast_oid { move raw_opt } else {
+            try { catalog_value(source, raw_opt, cast_oid, 0, params.time_zone)? } catch {
+                NotFound {} => fail Diagnostic { code: "0A000", position: location },
+                _ => ?,
+            }
+        }
+        let .Some(mid) = move casted else { return .None }
+        return .Some((cast_oid, move mid))
+    }
+    if source != 705 && !numeric_type(source) { fail Diagnostic { code: "42883", position: comparison } }
+    if params.values.is_empty() { return .None }
+    match params.values[p - 1] {
+        .Null => .None,
+        .Int4(num) => .Some((source, "$num")),
+        .Bigint(num) => .Some((source, "$num")),
+        .Text(s) => .Some((source, s.clone())),
+        _ => fail Diagnostic { code: "42883", position: comparison },
+    }
+}
+
 priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison, at: parser.Locations, mut params: Parameters)
     -> RowFilter fails { Diagnostic } {
     if filter.op is .IsNull || filter.op is .IsNotNull { return .NullTest(pos, filter.op is .IsNull) }
@@ -159,26 +204,12 @@ priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison,
                         _ => ?,
                     },
                     .Parameter(p) => {
-                        let cast_oid = for (idx, c_oid, pos_c) in params.casts {
-                            if idx == p && pos_c == location { break c_oid }
-                        } else { 0u32 }
-                        let expected = if cast_oid != 0 { cast_oid } else { common_oid.to_u32() }
-                        let declared = infer_parameter(mut params, p, expected, location)?
-                        let actual = if declared == 0 { expected.to_u64() } else { declared.to_u64() }
-                        if actual != 705 && !numeric_type(actual) { fail Diagnostic { code: "42883", position: at.comparison } }
-                        if params.values.is_empty() { .None }
-                        else {
-                            match params.values[p - 1] {
-                                .Null => .None,
-                                .Int4(num) => .Some(float_value("$num", common_oid, 0)?),
-                                .Bigint(num) => .Some(float_value("$num", common_oid, 0)?),
-                                .Text(raw) => try { catalog_value(actual, .Some(raw.clone()), common_oid, 0)? } catch {
-                                    NotFound {} => fail Diagnostic { code: "0A000", position: location },
-                                    _ => ?,
-                                },
-                                _ => fail Diagnostic { code: "42883", position: at.comparison },
+                        if coerce_in_parameter(mut params, p, common_oid, location, at.comparison)? is .Some((src_oid, text_val)) {
+                            try { catalog_value(src_oid, .Some(move text_val), common_oid, 0, params.time_zone)? } catch {
+                                NotFound {} => fail Diagnostic { code: "0A000", position: location },
+                                _ => ?,
                             }
-                        }
+                        } else { .None }
                     },
                     _ => fail Diagnostic { code: "42883", position: at.comparison },
                 }
@@ -193,8 +224,8 @@ priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison,
         }
         for i in 0..filter.alternatives.len()+1 {
             let (item, location) = if i == 0 { (filter.value.clone(), at.operand) } else { filter.alternatives[i-1].clone() }
-            if grouped && catalog_integer(lhs_oid) && common_oid != lhs_oid {
-                if item is .String(raw) {
+            if grouped && catalog_integer(lhs_oid) {
+                if common_oid != lhs_oid && item is .String(raw) {
                     let text = raw.clone()
                     if common_oid == 1700 { item = .Decimal(move text) }
                     else {
@@ -204,21 +235,18 @@ priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison,
                     }
                 } else if item is .Parameter(p) {
                     let has_cast = for (idx, _, pos_c) in params.casts { if idx == p && pos_c == location { break true } } else { false }
-                    if !has_cast {
-                        let declared = infer_parameter(mut params, p, common_oid.to_u32(), location)?
-                        let actual = if declared == 0 { common_oid } else { declared.to_u64() }
-                        if actual != 705 && !numeric_type(actual) { fail Diagnostic { code: "42883", position: at.comparison } }
-                        if params.values.is_empty() { continue }
-                        match params.values[p - 1] {
-                            .Null => continue,
-                            .Int4(num) => item = .Integer(num.to_i64()),
-                            .Bigint(num) => item = .Integer(num),
-                            .Text(raw) => {
-                                let dec = if actual == 700 { widen_real(raw)? } else if actual == 701 { float_value(raw, 701, location)? } else { raw.clone() }
+                    if common_oid != lhs_oid || has_cast {
+                        if coerce_in_parameter(mut params, p, common_oid, location, at.comparison)? is .Some((src_oid, text_val)) {
+                            if catalog_integer(src_oid) {
+                                let n = std.num.parse_i64(text_val) ?? fail Diagnostic { code: "XX000" }
+                                item = .Integer(n)
+                            } else {
+                                let dec = if src_oid == 700 { widen_real(text_val)? }
+                                    else if src_oid == 701 { float_value(text_val, 701, location)? }
+                                    else { move text_val }
                                 item = .Decimal(move dec)
-                            },
-                            _ => fail Diagnostic { code: "42883", position: at.comparison },
-                        }
+                            }
+                        } else { continue }
                     }
                 }
             }
@@ -489,7 +517,8 @@ priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table
                     return scan_candidates(mut e, tx, table, terms, mut cache)? ?? fail catalog.Error.Corrupt
                 }
             }
-            if filter is .Any(pos, _, values, _, _) && table.columns[pos].primary {
+            if filter is .Any(pos, form, values, _, _) && table.columns[pos].primary &&
+                (form == 0 || custom_field(table.columns[pos])) {
                 let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
                 if scan_candidates(mut e, tx, table, terms, mut cache)? is .Some(rows) { return rows }
             }
