@@ -1,10 +1,8 @@
 """Compare snapshot materialization, empty sources and conflict arbitration."""
-from pathlib import Path
-import runpy
 import sys
 
-probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
-command, check, values = probe["command"], probe["check"], probe["values"]
+from harness.probe import run
+from harness.sql import check, command, values
 
 
 def readback(conn):
@@ -27,4 +25,4 @@ def exercise(conn):
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, readback)
+    run(sys.argv[1], exercise, readback)

@@ -436,13 +436,19 @@ def validate_strict_schedule_output(
 
     out_root = Path(out_dir)
     empty_outputs = []
-    transcripts = {}
+    failed_set = set(failed)
+    blockers = {}
     for name in manifest_names:
         res_path = out_root / "results" / f"{name}.out"
         if not res_path.is_file() or res_path.stat().st_size == 0:
             empty_outputs.append(name)
-        else:
-            transcripts[name] = res_path.read_bytes()
+            continue
+        # Exercise the full read even for a pass, without retaining all suites.
+        transcript = res_path.read_bytes()
+        if name in failed_set:
+            blocker = find_preamble_blocker(transcript)
+            if blocker is not None:
+                blockers[name] = blocker
     if empty_outputs:
         raise RuntimeError(f"{tool} produced missing or empty result transcripts: {empty_outputs[:5]}")
 
@@ -455,24 +461,16 @@ def validate_strict_schedule_output(
             f"{tool} exited 1 without failed TAP suites or non-empty regression.diffs (diffs_bytes={diffs_bytes})"
         )
 
-    blocked = []
-    first_blocker = None
-    for name in failed:
-        blocker = find_preamble_blocker(transcripts[name])
-        if blocker is not None:
-            blocked.append(name)
-            if first_blocker is None:
-                first_blocker = blocker
-
-    if blocked:
-        executed_failed = [n for n in failed if n not in set(blocked)]
+    if blockers:
+        blocked = [n for n in failed if n in blockers]
+        executed_failed = [n for n in failed if n not in blockers]
         actually_executed = len(passed) + len(executed_failed)
         return {
             "status": "blocked_by_preamble" if is_canary else "partial_preamble_failure",
             "ran_all": False,
             "crashed": False,
             "exit_code": None,
-            "blocker": first_blocker,
+            "blocker": blockers[blocked[0]],
             "passed": passed,
             "failed": executed_failed,
             "blocked": blocked,

@@ -95,19 +95,29 @@ pub fn encode_into(mut out: Vec<u8>, target: types.Snapshot, previous: u32, chan
 
 // Outside a published cut, only the storage namespace matters. The
 // publication does not attest the frame checksum or commit sequence.
-pub fn check_surplus(data: [u8], target: types.Snapshot) fails { Error } {
+// Skip payloads, but check the inner lengths independently so an inflated
+// outer size cannot absorb a following legacy frame.
+pub fn check_surplus(start: u64, extent: u64, target: types.Snapshot,
+    read: |u64, u64| -> Vec<u8> fails E) fails { Error, E } {
     let prefix = identity(target, 0)
-    let at = 0u64
-    while at < data.len() {
-        let remaining = data.len() - at
+    let at = start
+    while at < extent {
+        let remaining = extent - at
+        let length = std.num.min(remaining, JOURNAL_PREFIX)
+        let header = read(at, length)?
         let n = std.num.min(remaining, 40)
-        if !std.bytes.eq(data[at..at + n], prefix[..n]) { fail Error.Corrupt }
+        if header.len() != length || !std.bytes.eq(header[..n], prefix[..n]) { fail Error.Corrupt }
         if remaining < CRC_AT { return }
-        let size = std.bytes.load_u32_le(data, at + SIZE_AT).to_u64()
+        let size = std.bytes.load_u32_le(header, SIZE_AT).to_u64()
         if size < HEADER_SIZE + LENGTHS + FOOTER_SIZE || size > MAX_SIZE || size > remaining { fail Error.Corrupt }
-        // Cross-check the outer size against the change boundaries. An
-        // inflated length could otherwise absorb a following legacy frame.
-        let _ = read_changes(data[at..at + size], size, false)?
+        let end = size - FOOTER_SIZE
+        let (_, next) = change_bounds(header[HEADER_SIZE..], HEADER_SIZE, end)?
+        while next < end {
+            if end - next < LENGTHS { fail Error.Corrupt }
+            let lengths = read(at + next, LENGTHS)?
+            let (_, after) = change_bounds(lengths, next, end)?
+            next = after
+        }
         at += size
     }
 }
@@ -159,6 +169,16 @@ pub fn decode(target: types.Snapshot, previous: u32, data: [u8]) -> Option<Frame
     .Some(.{ changes, size, checksum: frame_checksum(data[0..size]) })
 }
 
+priv fn change_bounds(lengths: [u8], at: u64, end: u64) -> (u64, u64) fails { Error } {
+    if lengths.len() != LENGTHS { fail Error.Corrupt }
+    let key_len = std.bytes.load_u32_le(lengths, 0).to_u64()
+    let value_len = std.bytes.load_u32_le(lengths, 4)
+    let split = at + LENGTHS + key_len
+    let next = split + if value_len == TOMBSTONE { 0u64 } else { value_len.to_u64() }
+    if next > end { fail Error.Corrupt }
+    (split, next)
+}
+
 priv fn read_changes(data: [u8], size: u64, materialize: bool) -> Vec<types.Change> fails { Error } {
     let end = size - FOOTER_SIZE
     // Check any visible length fields in a torn tail too. Materialize only
@@ -168,14 +188,10 @@ priv fn read_changes(data: [u8], size: u64, materialize: bool) -> Vec<types.Chan
     while at < end {
         if end - at < LENGTHS { fail Error.Corrupt }
         if data.len() < at + LENGTHS { return changes }
-        let key_len = std.bytes.load_u32_le(data, at).to_u64()
-        let value_len = std.bytes.load_u32_le(data, at + 4)
-        at = at + LENGTHS
-        let split = at + key_len
-        let next = split + if value_len == TOMBSTONE { 0u64 } else { value_len.to_u64() }
-        if next > end { fail Error.Corrupt }
+        let (split, next) = change_bounds(data[at..at + LENGTHS], at, end)?
         if materialize {
-            let key = data[at..split].to_vec()
+            let value_len = std.bytes.load_u32_le(data, at + 4)
+            let key = data[at + LENGTHS..split].to_vec()
             let value: Option<Vec<u8>> = if value_len == TOMBSTONE { .None } else { .Some(data[split..next].to_vec()) }
             changes.push(.{ key, value })
         }

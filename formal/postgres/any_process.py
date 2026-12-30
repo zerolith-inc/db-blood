@@ -1,11 +1,9 @@
 """Check inferred, text and binary array parameters and three-valued ANY."""
-from pathlib import Path
-import runpy
 import struct
 import sys
 
-probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
-check, command, values = probe["check"], probe["command"], probe["values"]
+from harness.probe import run
+from harness.sql import check, command, values
 
 
 def exercise(conn):
@@ -26,4 +24,4 @@ def exercise(conn):
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, lambda _: None)
+    run(sys.argv[1], exercise)

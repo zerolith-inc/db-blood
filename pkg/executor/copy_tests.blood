@@ -4,10 +4,18 @@ priv fn copied(csv: bool, data: str) -> Result<Vec<Vec<Option<str>>>, str> needs
     let sql = if csv { "COPY t(a,b) FROM STDIN (FORMAT csv)" } else { "COPY t(a,b) FROM STDIN" }
     let .Copy { columns, options, .. } = (parser.batch(sql) ?? [])[0] else { return .Err("parse") }
     let format = match try copy_format(options, true) { .Ok(format) => format, .Err(error) => return .Err(error.code.clone()) }
-    match try text_input(format, std.bytes.of_str(data), columns, 0) {
-        .Ok(input) => if input.error.is_empty() { .Ok(input.rows) } else { .Err(input.error.clone()) },
-        .Err(error) => .Err(error.code.clone()),
+    let stream = CopyStream { format, names: columns.clone() }
+    feed_copy(mut stream, data, true, 0)
+    if stream.error is .Some(error) { return .Err(error.code.clone()) }
+    let rows: Vec<Vec<Option<str>>> = []
+    for row in stream.rows {
+        let values: Vec<Option<str>> = []
+        for cell in row {
+            values.push(match cell { .String(text) => .Some(text.clone()), .Null => .None, _ => return .Err("unexpected literal") })
+        }
+        rows.push(move values)
     }
+    .Ok(rows)
 }
 
 // Every result was observed on PostgreSQL 18.7.
@@ -30,7 +38,8 @@ test "COPY input distinguishes NULL, empty text and escaped separators" {
 // for the same rows twice.
 @tag("native")
 test "COPY keeps its input across a row lock wait and removes every row on failure" {
-    provide { std.sys.Clock.Fixed, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Clock.Test.reset()
         std.sys.Fs.make_dir_all("copy")?
         let e = open_engine("copy", .Create)?
         defer transactions.Engine.close(move e)
@@ -43,7 +52,7 @@ test "COPY keeps its input across a row lock wait and removes every row on failu
             let _ = a.query_live(mut e, "BEGIN; INSERT INTO t VALUES (2)")?
             let open = b.query_live(mut e, "COPY t FROM STDIN")?
             assert open.copying && open.results == [.CopyIn { binary: false, width: 1 }]
-            assert b.copy_data(std.bytes.of_str("1\n")) && b.copy_data(std.bytes.of_str("2\n"))
+            assert b.copy_data(std.bytes.of_str("1\n")).is_none() && b.copy_data(std.bytes.of_str("2\n")).is_none()
             let wait = b.copy_done(mut e)?
             assert wait.waiting && !wait.copying && wait.results.is_empty()
             let _ = a.query_live(mut e, ending)?
@@ -55,6 +64,13 @@ test "COPY keeps its input across a row lock wait and removes every row on failu
         let _ = b.query_live(mut e, "BEGIN; COPY t FROM STDIN")?
         assert b.cancel(mut e)?.results == [.Failure(.{ code: "57014" })]
         assert b.query_live(mut e, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        let timed = b.query_live(mut e, "COPY t FROM STDIN")?
+        assert timed.copying
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        b.deadline(1)
+        assert b.copy_data(std.bytes.of_str("3\n")) == .Some("53400")
+        b.deadline(0)
+        assert b.cancel(mut e, "53400")?.results == [.Failure(.{ code: "53400" })]
     }
 }
 
@@ -99,5 +115,39 @@ test "DROP SCHEMA waits for a concurrent creation and then sees its table" {
         assert b.query(mut e, 6, "CREATE TABLE s.u(k integer)")?.waiting
         let _ = a.query(mut e, 7, "COMMIT")?
         assert b.resume(mut e, 7)?.results == [.Failure(.{ code: "3F000", position: 14 })]
+    }
+}
+
+test "COPY consumes complete lines and keeps only the incomplete suffix across every split" {
+    provide { std.sys.Clock.Fixed } {
+        let csv = CopyFormat { kind: .Csv, delimiter: ',', null: "", header: .Match }
+        let bytes = std.bytes.of_str("k,v\r\n1,\"x\"\"猫\r\ny\"\r\n2,tail")
+        for at in 0..bytes.len()+1 {
+            let stream = CopyStream { format: csv.clone(), names: ["k", "v"] }
+            feed_copy(mut stream, bytes[..at], false, 0)
+            feed_copy(mut stream, [], false, 0)
+            feed_copy(mut stream, bytes[at..], false, 0)
+            assert stream.error.is_none() && std.bytes.eq(stream.tail, "2,tail")
+            assert stream.rows == [[.String("1"), .String("x\"猫\r\ny")]]
+            feed_copy(mut stream, [], true, 0)
+            assert stream.error.is_none() && stream.tail.is_empty() && stream.rows[1] == [.String("2"), .String("tail")]
+        }
+        let text = CopyStream { format: .{}, names: ["a"] }
+        for b in std.bytes.of_str("x\\\ny\r\n\\.\r\nignored") { feed_copy(mut text, [b], false, 0) }
+        feed_copy(mut text, [], true, 0)
+        assert text.error.is_none() && text.rows == [[.String("x\ny")]] && text.tail.is_empty()
+    }
+}
+
+test "COPY binary accepts a split extension and fields without buffering complete rows" {
+    provide { std.sys.Clock.Fixed } {
+        let stream = CopyStream { format: .{ kind: .Binary }, names: ["k", "v"], types: [23, 17] }
+        let bytes = std.text.from_hex("5047434f50590aff0d0a000000000000000003aabbcc000200000004fffffffe0000000200ff")?
+        for b in bytes { feed_copy(mut stream, [b], false, 0) }
+        assert stream.error.is_none() && stream.tail.is_empty() && stream.rows == [[.String("-2"), .String("\\x00ff")]]
+        feed_copy(mut stream, [255], false, 0)
+        assert stream.tail == [255]
+        feed_copy(mut stream, [255], true, 0)
+        assert stream.error.is_none() && stream.tail.is_empty()
     }
 }

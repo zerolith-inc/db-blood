@@ -1,22 +1,22 @@
 """Compare the first Alembic table and its direct effects on an empty main."""
 import json
-import os
-from pathlib import Path
-import runpy
 import sys
 import tempfile
+from pathlib import Path
 
 import alembic
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 import psycopg
 import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 
-probe = runpy.run_path(str(Path(__file__).with_name("sqlalchemy_process.py")))
-local, check = probe["local"], probe["check"]
-query = local["query"]
-DDL = json.loads(probe["ORM"].read_text().splitlines()[10])
-DJANGO = json.loads(probe["ORM"].with_name("django.jsonl").read_text().splitlines()[1])
+from harness import local
+from harness.orm import SOURCE
+from harness.reference import clear_pg_env
+from harness.sql import check, local_dsn, query
+
+DDL = json.loads((SOURCE / "sqlalchemy.jsonl").read_text().splitlines()[10])
+DJANGO = json.loads((SOURCE / "django.jsonl").read_text().splitlines()[1])
 AUTHOR = [["id", 23, -1], ["name", 25, -1]]
 
 
@@ -126,18 +126,16 @@ def exercise(conn):
 
 def main(executable=None):
     check("versions", ("2.0.54", "1.19.1", "3.3.6"), (sa.__version__, alembic.__version__, psycopg.__version__))
-    for name in list(os.environ):
-        if name.startswith("PG"):
-            del os.environ[name]
+    clear_pg_env()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        with local["postgres_reference"](root, port):
-            with psycopg.connect(local["client"]["local_dsn"]("127.0.0.1", port), autocommit=True) as conn:
+        local.configure(root)
+        port = local.free_port()
+        with local.postgres_reference(root, port):
+            with psycopg.connect(local_dsn("127.0.0.1", port), autocommit=True) as conn:
                 django_create(conn)
             migrate(port)
-            with psycopg.connect(local["client"]["local_dsn"]("127.0.0.1", port), autocommit=True) as conn:
+            with psycopg.connect(local_dsn("127.0.0.1", port), autocommit=True) as conn:
                 exercise(conn)
                 try:
                     query(conn, "INSERT INTO authors VALUES(3,'ivy')", [duplicate("authors", "authors_pkey")])
@@ -146,16 +144,16 @@ def main(executable=None):
                           error.args[0][2]["results"])
                 else:
                     raise AssertionError("missed constraint mutation")
-            with psycopg.connect(local["client"]["local_dsn"]("127.0.0.1", port), autocommit=True) as conn:
+            with psycopg.connect(local_dsn("127.0.0.1", port), autocommit=True) as conn:
                 readback(conn)
         print("PostgreSQL 18.7 matched Alembic and rejected a swapped constraint name.", flush=True)
         if executable is None:
             return
-        with local["running"](executable, root / "db", port) as (_, conn):
+        with local.running(executable, root / "db", port) as (_, conn):
             django_create(conn)
             migrate(port)
             exercise(conn)
-        with local["running"](executable, root / "db", port) as (_, conn):
+        with local.running(executable, root / "db", port) as (_, conn):
             readback(conn)
         print("Blood matched the first Alembic table, constraints and restart.")
 

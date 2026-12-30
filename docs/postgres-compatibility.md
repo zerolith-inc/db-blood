@@ -235,7 +235,7 @@ In a separate test, three connections read the range of keys 1–3 and then each
 
 ### Parsing in Blood
 
-The [parser](../pkg/parser/parser.blood) parses an entire Query at once using the Nix-pinned libpg_query, derived from PostgreSQL 18.4. It copies the AST and diagnostics into Blood strings before freeing the C result. Error positions count characters starting at 1, while AST locations use byte offsets. The library's diagnostics lack SQLSTATEs. SQL execution and connection tests compare SQLSTATEs, including those for runtime errors.
+The [parser](../pkg/parser/parser.blood) parses an entire Query at once through the [pgquery package](../pkg/pgquery/pgquery.blood). This binding owns the Nix-pinned libpg_query result, derived from PostgreSQL 18.4. It copies the AST and diagnostics into Blood strings before freeing the C result. The parser maps the native diagnostics to SQLSTATEs. Error positions count characters starting at 1, while AST locations use byte offsets. The library's diagnostics lack SQLSTATEs. SQL execution and connection tests compare SQLSTATEs, including those for runtime errors.
 
 `nix develop -c blood test --engine native -k parser` reads the same 761 messages from five files as the PostgreSQL 18.7 reference tests, plus [five cases](../formal/postgres/parser.jsonl) whose failure stage was determined on PostgreSQL. It checks statement counts on success, empty input, and syntax error positions in later statements, among other cases. When a runtime error causes later statements to be skipped, the number of statements that received responses sets a lower bound. This check alone cannot establish whether rows or types match.
 

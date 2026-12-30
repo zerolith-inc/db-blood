@@ -1,31 +1,69 @@
 namespace branches
 
-// A deadline crossing must survive even when the operation that observed
-// it was a read, a rejection or a retry. This frame advances the clock
-// without changing the version, branch heads or request history.
-priv fn crosses(c: Catalog, before: u64, now: u64) -> bool {
-    for item in c.receipts {
-        if item.action is .Work(w) && w.kind == "preview" && before < w.deadline && w.deadline <= now { return true }
-        if item.outcome is .Issued { expires_at, .. } && before < expires_at && expires_at <= now { return true }
-        if item.outcome == .Granted && item.action is .Grant(g) &&
-            g.expires_at is .Some(at) && before < at && at <= now { return true }
-    }
+// The earliest live deadline still drives retirement after its crossing.
+// Only future deadlines can require another durable clock frame.
+@derive(Copy)
+priv struct Deadlines {
+    first_live: Option<u64> = .None, live: Option<u64> = .None,
+    receipt: Option<u64> = .None, reserved: u64 = 0,
+}
+
+priv fn earlier(current: Option<u64>, at: u64) -> Option<u64> {
+    .Some(std.num.min(current ?? at, at))
+}
+
+priv fn branch_deadlines(c: Catalog, now: u64) -> Deadlines {
+    let d = Deadlines {}
     for root in c.live {
-        if root.expires_at is .Some(at) && before < at && at <= now { return true }
+        let .Some(at) = root.expires_at else { continue }
+        d.first_live = earlier(d.first_live, at)
+        if at > now {
+            d.live = earlier(d.live, at)
+            d.reserved += 1
+        }
     }
-    false
+    d
+}
+
+priv fn track_receipt(mut d: Deadlines, item: Receipt, now: u64) {
+    let at = if item.action is .Work(w) && w.kind == "preview" { w.deadline }
+        else if item.outcome is .Issued { expires_at, .. } { expires_at }
+        else if item.outcome == .Granted && item.action is .Grant(g) { g.expires_at ?? 0 }
+        else { return }
+    if at > now { d.receipt = earlier(d.receipt, at) }
+}
+
+priv fn deadlines(c: Catalog, now: u64) -> Deadlines {
+    let d = branch_deadlines(c, now)
+    for item in c.receipts { track_receipt(mut d, item, now) }
+    d
+}
+
+// Receipts are append-only. Changing or removing a branch deadline cannot
+// invalidate the minimum among preview, credential and grant expiries.
+priv fn track_edit(mut d: Deadlines, c: Catalog, now: u64, edit: Edit) {
+    let refresh = match edit {
+        .Managed(item) | .Materialized { receipt: item, .. } => {
+            track_receipt(mut d, item, now)
+            item.outcome is .Created { expires_at: .Some(_), .. } || item.outcome is .Changed(_) || item.outcome == .Retired
+        },
+        .Drop(_) => true,
+        _ => false,
+    }
+    if refresh { d = Deadlines { receipt: d.receipt, ..branch_deadlines(c, now) } }
+}
+
+// A crossing must survive a read, rejection or retry, even without an edit.
+priv fn crosses(d: Deadlines, now: u64) -> bool {
+    due(d.live, now) || due(d.receipt, now)
 }
 
 priv const CLOCK_BYTES: u64 = 20
 
-// Each future deadline can force at most one frame. Count coincident
-// deadlines separately and retain the old allowance during a TTL change.
-priv fn deadline_wal(c: Catalog, now: u64, extra: u64 = 0) -> u64 {
-    let count = extra
-    for root in c.live {
-        if root.expires_at is .Some(at) && at > now { count += 1 }
-    }
-    count.saturating_mul(CLOCK_BYTES + commit.ENTRY_OVERHEAD)
+// Count coincident deadlines separately and retain the old allowance
+// during a TTL change. Publication always observes crossings first.
+priv fn deadline_wal(d: Deadlines, extra: u64 = 0) -> u64 {
+    (d.reserved + extra).saturating_mul(CLOCK_BYTES + commit.ENTRY_OVERHEAD)
 }
 
 priv fn replay_clock(c: Catalog, before: u64, data: Vec<u8>) -> u64 fails { Error } {
@@ -36,7 +74,7 @@ priv fn replay_clock(c: Catalog, before: u64, data: Vec<u8>) -> u64 fails { Erro
     if !r.is_empty() || now <= before { fail .Corrupt }
     if std.bytes.eq(tag, "ZBH1") {
         if oldest(now) <= oldest(before) { fail .Corrupt }
-    } else if !std.bytes.eq(tag, "ZBT1") || !crosses(c, before, now) { fail .Corrupt }
+    } else if !std.bytes.eq(tag, "ZBT1") || !crosses(deadlines(c, before), now) { fail .Corrupt }
     now
 }
 
@@ -48,7 +86,7 @@ pub fn Database.observe(mut db: Database, now: u64) needs { std.sys.Fs, commit.E
 // Cleanup remains possible on a fenced handle. It accesses no data and
 // needs the journal only when it would be the first to cross a deadline.
 pub fn Database.observe_deadlines(mut db: Database, now: u64) needs { std.sys.Fs, commit.Events } fails { Error } {
-    if now > db.observed && crosses(db.catalog, db.observed, now) {
+    if now > db.observed && crosses(db.deadlines, now) {
         db.save_clock("ZBT1", now)?
     }
 }
@@ -78,13 +116,14 @@ priv fn Database.save_clock(mut db: Database, tag: str, now: u64)
     frame.push_u64_le(now)
     // A crossing spends its existing reservation. Only a new history
     // bound needs fresh admission. An actual append failure fences both.
-    if tag == "ZBH1" && !admit_append(db.journal, frame.len(), deadline_wal(db.catalog, now)) {
+    if tag == "ZBH1" && !admit_append(db.journal, frame.len(), deadline_wal(db.deadlines)) {
         fail Error.Capacity
     }
     db.ready = false
     try { db.journal.append(frame)? } catch { _ => fail Error.Unavailable }
     db.ready = true
     db.observed = now
+    if crosses(db.deadlines, now) { db.deadlines = deadlines(db.catalog, now) }
 }
 
 @derive(Copy)
@@ -141,9 +180,7 @@ pub fn Database.finish_history(mut db: Database, access: Access) fails { Error }
 // require I/O, including one on a different branch.
 pub fn Database.untimed_statement(db: Database, branch: u64) -> Access fails { Error } {
     ready(db)?
-    for root in db.catalog.live {
-        if root.expires_at.is_some() { fail .Invalid }
-    }
+    if db.deadlines.first_live.is_some() { fail .Invalid }
     db.unbounded(branch)?
 }
 
@@ -239,7 +276,5 @@ pub fn Database.check_live(mut db: Database, branch: u64, now: u64) -> u64
 pub fn Database.heads_at(mut db: Database, now: u64) -> Vec<Root>
     needs { std.sys.Fs, commit.Events } fails { Error } {
     db.observe(now)?
-    let live = db.catalog.live.clone()
-    live.retain { root => !expired(root, db.observed) }
-    live
+    db.catalog.live.filter { root => !expired(root, db.observed) }
 }

@@ -17,6 +17,8 @@ from urllib.parse import quote
 
 import psycopg
 
+from harness.sql import local_dsn, psql
+
 HERE = Path(__file__).resolve().parent
 local = runpy.run_path(str(HERE / "local_process.py"))
 client = local["client"]
@@ -61,9 +63,9 @@ def api(method, path, status, body=None, token=None):
         return json.loads(raw)
 
 
-def cli(*args, error=None, token=None):
+def cli(*args, error=None, token=None, executable=None):
     env = os.environ if token is None else os.environ | {"ZEROLITH_TOKEN": token}
-    result = subprocess.run([sys.argv[1], *args, "--json"], env=env, capture_output=True, timeout=10)
+    result = subprocess.run([executable or sys.argv[1], *args, "--json"], env=env, capture_output=True, timeout=10)
     if (result.returncode == 0) != (error is None) or result.returncode < 0:
         raise AssertionError((args, result))
     body = json.loads(result.stdout)
@@ -147,11 +149,11 @@ def early_errors(executable, root):
 
 
 def dsn(port, name):
-    return client["local_dsn"](local["HOST"], port, dbname=name)
+    return local_dsn(local["HOST"], port, dbname=name)
 
 
 def sql(port, name, statement, expected):
-    check(client["psql"](dsn(port, name), statement), (0, expected.encode(), b""))
+    check(psql(dsn(port, name), statement), (0, expected.encode(), b""))
 
 
 def missing(port, name):

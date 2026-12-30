@@ -48,7 +48,9 @@ The [Blood restore test](../formal/archive_restore.py) saves a real checkpoint a
 | 11 | Succeeds and advances to 12 | 13 |
 | 12 | Fails because the snapshot has already been released. The position stays at 12. | 13 |
 
-Every branch has identical rows and diffs at 11 and 12, so the release result reveals whether the restore reverted to the older version. In ordinary local recovery, `head` is a guaranteed lower bound. With `head` at 12 and a complete WAL through 13, recovery reaches 13. For an external restore, [host.restore](../pkg/host/restore.blood) receives the WAL through 13 and writes only the bytes through the selected position to an isolated destination.
+Every branch has identical rows and diffs at 11 and 12, so the release result reveals whether the restore reverted to the older version. In ordinary local recovery, `head` is a guaranteed lower bound. With `head` at 12 and a complete WAL through 13, recovery reaches 13. For an external restore, [host.restore](../pkg/host/restore.blood) reads and installs only the selected WAL prefix. For later frames it checks the namespace and length fields with separate [range reads](../pkg/objectstore/README.md), skipping the values. Upload verification also requires the exact object extent.
+
+Restore checks each run against its digest and manifest entry as it decodes the checkpoint. It retains the original directory and decoded catalog through WAL replay. Once the complete graph and position pass validation, it encodes each immutable node separately and checks its digest again before writing it. This bounds raw run buffers while the decoded state and selected WAL still scale with the published data.
 
 For each position, the [ordering model](../formal/ArchiveRestore.tla) generates three cases. Recovery either runs uninterrupted, stops during replay of the first WAL record, or stops immediately after the post-replay sync. In the interrupted cases, the test verifies that a second process cannot open the database concurrently, then kills the recovery process. For each path, it reopens the database twice and checks the rows, diffs, and results in the table above. At position 12, if a required run or the WAL tail is missing or corrupt, recovery must refuse to proceed and leave the input unchanged.
 
@@ -88,8 +90,9 @@ zerolith start --profile single_s3 --data-dir writer --s3-port 9000 --bucket zdb
 ```
 
 Grant ListObjectsV2 on the bucket for the database prefix, GET on its
-objects and conditional PUT with `If-None-Match` and `If-Match`. GET must
-return strong ETags. On first start the writer checks that the generated
+objects and conditional PUT with `If-None-Match` and `If-Match`. The endpoint
+must support HEAD for empty WAL cuts and exact byte ranges with HTTP 206
+and Content-Range. GET and HEAD must return strong ETags. On first start the writer checks that the generated
 `database-v2/<id>/` prefix is empty, conditionally creates the immutable
 empty WAL and reads it back before creating any local database files.
 Other database prefixes can share the bucket. If initialization stops

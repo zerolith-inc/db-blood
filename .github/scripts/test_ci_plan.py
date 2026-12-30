@@ -8,6 +8,14 @@ ALL_GROUPS = list(PLAN["ALL_GROUPS"])
 plan = PLAN["plan"]
 
 
+def test_stages_cover_all_required_observations():
+    assert {"stress-ubsan", "stress-fuzz"} <= set(PLAN["stages"](["stress-ubsan"]))
+    assert set(PLAN["stages"](["engine-blood", "stress-tsan"])) == {"engine-blood", "stress-tsan"}
+    covered = {stage for parts in PLAN["STAGE_GROUPS"].values() for stage in parts}
+    assert set(ALL_GROUPS) <= covered
+    assert "stress-fuzz" in covered
+
+
 def test_non_pr_always_full():
     for event in ("push", "workflow_dispatch", "schedule"):
         res = plan(event, ["README.md"])

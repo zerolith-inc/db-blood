@@ -1,22 +1,22 @@
 """Compare the first SQLAlchemy connection through Alembic setup, before migration DDL."""
 import json
-import os
-from pathlib import Path
 import re
-import runpy
 import sys
 import tempfile
+from pathlib import Path
 
 import alembic
+import psycopg
+import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-import psycopg
 from psycopg.types import TypeInfo
-import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
-local, check = probe["local"], probe["check"]
+from harness import local
+from harness.reference import clear_pg_env
+from harness.sql import check
+
 ORM = Path(__file__).with_name("postgres") / "orm" / "sqlalchemy.jsonl"
 BANNER = "PostgreSQL 18.7 (Zerolith DB)"
 INT4 = ("int4", 23, 1007, "integer", ",")
@@ -136,14 +136,12 @@ def compare(reference, candidate):
 def main(executable):
     versions = (sa.__version__, alembic.__version__, psycopg.__version__)
     check("SQLAlchemy, Alembic, Psycopg", ("2.0.54", "1.19.1", "3.3.6"), versions)
-    for name in list(os.environ):
-        if name.startswith("PG"):
-            del os.environ[name]
+    clear_pg_env()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        with local["postgres_reference"](root, port):
+        local.configure(root)
+        port = local.free_port()
+        with local.postgres_reference(root, port):
             reference = reference_trace(port)
             type_boundaries(port)
         for old, new in [("'hstore'", "'absent'"), ('"array_oid" 1247 15 26', '"array_oid" 1247 15 23'),
@@ -154,8 +152,8 @@ def main(executable):
                 continue
             raise AssertionError(("missed trace mutation", old))
         print(f"SQLAlchemy, Alembic, Psycopg {versions} on PostgreSQL 18.7 rejected four mutations.", flush=True)
-        port = local["free_port"]()
-        with local["running"](executable, root / "db", port):
+        port = local.free_port()
+        with local.running(executable, root / "db", port):
             banner, candidate = observe(port)
             check("version banner", BANNER, banner)
             compare(reference, candidate)

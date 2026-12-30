@@ -135,8 +135,44 @@ priv fn check_idle(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError 
     }
 }
 
+priv fn request_challenge(message: str) -> Option<str> {
+    let fields = message.split(" ")
+    if fields.len() != 3 { return .None }
+    match fields[1] {
+        "probe" => if fields[2].is_empty() { .None } else { .Some(fields[2].clone()) },
+        "promise" => {
+            if (try std.json.decode<WirePromise>(fields[2])) is .Ok(wire) && !wire.request.challenge.is_empty() {
+                .Some(wire.request.challenge)
+            } else { .None }
+        },
+        "follow" => {
+            if (try std.json.decode<WireVote>(fields[2])) is .Ok(wire) && !wire.header.challenge.is_empty() {
+                .Some(wire.header.challenge)
+            } else { .None }
+        },
+        "decide" => {
+            if (try std.json.decode<WireRequest>(fields[2])) is .Ok(wire) && !wire.leader.header.challenge.is_empty() {
+                .Some(wire.leader.header.challenge)
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn response_matches_challenge(message: str, reply: str, nonce: str) -> bool {
+    let fields = message.split(" ")
+    if fields.len() != 3 { return false }
+    match fields[1] {
+        "probe" => (try std.json.decode<WireProbe>(reply)) is .Ok(wire) && wire.vote.header.challenge == nonce,
+        "promise" | "follow" => (try std.json.decode<WireVote>(reply)) is .Ok(wire) && wire.header.challenge == nonce,
+        "decide" => (try std.json.decode<WireDecision>(reply)) is .Ok(wire) && wire.header.challenge == nonce,
+        _ => false,
+    }
+}
+
 priv fn round_trip(fd: std.os.Fd, message: str, decision: bool, sync_bytes: u64, until: u64,
     mut awaiting: bool) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let expected = request_challenge(message) ?? fail offline()
     send_line(fd, message, until)?
     // Elections rotate the whole image even if the wire suffix is empty.
     // Budget one extra second per 8 MB of work, capped at one minute.
@@ -146,14 +182,21 @@ priv fn round_trip(fd: std.os.Fd, message: str, decision: bool, sync_bytes: u64,
     } else { until }
     let response = receive_line(fd, deadline)?
     awaiting = false
-    if !decision || response == "unavailable" { return response }
+    if !decision {
+        if response == "unavailable" || response == "unknown" { return response }
+        if !response_matches_challenge(message, response, expected) { fail offline() }
+        return response
+    }
+    if response == "unavailable" { return response }
     let fields = response.split(" ")
     if fields.len() != 3 || fields[0] != "confirm" || fields[1].len() != 32 ||
         fields[2] != fingerprint(message) { fail offline() }
     send_line(fd, response, deadline)?
     let reply = receive_line(fd, deadline)?
     // No reconnect after confirmation. The publication may be durable.
-    if reply == "unavailable" { fail offline() }
+    if reply == "unavailable" || (reply != "unknown" && !response_matches_challenge(message, reply, expected)) {
+        fail offline()
+    }
     reply
 }
 
@@ -216,9 +259,10 @@ priv fn handle(mut node: Replica, fd: std.os.Fd, message: str, until: u64) -> st
         },
         "follow" => {
             let .Ok(wire) = try std.json.decode<WireVote>(data) else { fail commit.Error.Invalid }
+            let nonce = wire.header.challenge.clone()
             let leader = resolve_vote(wire, node, true)?
             node.accept(leader)?
-            std.json.encode(summary(node, header(node, "")?, node.state.entries.len()))
+            std.json.encode(summary(node, header(node, nonce)?, node.state.entries.len()))
         },
         "decide" => {
             let .Ok(wire) = try std.json.decode<WireRequest>(data) else { fail commit.Error.Invalid }

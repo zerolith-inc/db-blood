@@ -2,13 +2,17 @@ namespace host
 
 // A completed upload is immutable. Replay below reads every object back
 // under its expected digest, including objects reused after interruption.
-priv fn upload(objects: str, data: [u8]) -> ObjectRef needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
+priv fn upload(objects: str, data: [u8]) -> ObjectRef needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     let object = object_ref(objects, std.crypto.sha256(data))
-    if !runtime.Objects.create(object.key, data)? { fail commit.Error.Corrupt }
+    // A precondition failure may be an earlier completed upload. Reject a
+    // wrong local extent immediately. Replay authenticates all reused bytes.
+    if !objectstore.Objects.publish(object.key, data, "")? && objectstore.Objects.local() {
+        if objectstore.Objects.read_range(object.key, 0, 0)?.extent != data.len() { fail commit.Error.Corrupt }
+    }
     object
 }
 
-priv fn upload_file(objects: str, path: str) -> ObjectRef needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
+priv fn upload_file(objects: str, path: str) -> ObjectRef needs { std.sys.Fs, objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, std.sys.MAX_FILE_LEN)?
     upload(objects, data.view_of())?
 }
@@ -17,7 +21,7 @@ priv fn upload_file(objects: str, path: str) -> ObjectRef needs { std.sys.Fs, ru
 // frame, branch event and run, and accounts for non-versioned clock frames.
 priv fn verify_upload(stage: str, source: str, database: types.DatabaseId,
     point: Publication) -> u64
-    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    needs { std.sys.Fs, objectstore.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     std.sys.Fs.create_dir_mode(stage, 0o700)?
     let expected = try { replay_publication(database, point, .Upload(stage.clone()))? } catch {
@@ -84,7 +88,7 @@ priv fn check_interrupted(root: str, database: types.DatabaseId, generation: u64
 // be present here until Journal.open reclaims it.
 priv fn verify_quiescent(root: str, database: types.DatabaseId,
     point: Publication) -> u64
-    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    needs { std.sys.Fs, objectstore.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let path = "$root/.archive-v2"
     if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
@@ -109,24 +113,24 @@ priv fn verify_quiescent(root: str, database: types.DatabaseId,
 // The base and candidate are digests of complete, scoped ZAP2 records.
 // A verified local receipt pins the newest link across checkpoint GC.
 priv fn displace(dest: str, proof: commit.Lineage) -> [u8; 32]
-    needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     let data = std.bytes.Bytes.new()
     data.push_str("ZLP2")
     data.push_bytes(proof.base)
     data.push_bytes(proof.candidate)
     if proof.pending is .Some(root) { data.push_bytes(root) }
     let object = upload(dest, data.view_of())?
-    if !std.bytes.eq(runtime.Objects.get(object.key)?, data.view_of()) { fail commit.Error.Corrupt }
+    if !std.bytes.eq(objectstore.Objects.get(object.key)?, data.view_of()) { fail commit.Error.Corrupt }
     object.digest
 }
 
 priv fn require_ancestor(dest: str, previous: Option<commit.Lineage>, token: [u8; 32])
-    needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     let .Some(proof) = previous else { fail commit.Error.Invalid }
     if proof.base == token || proof.candidate == token { return }
     let pending = proof.pending
     while pending is .Some(root) {
-        let data = runtime.Objects.get(object_ref(dest, root).key)?
+        let data = objectstore.Objects.get(object_ref(dest, root).key)?
         if (data.len() != 68 && data.len() != 100) || std.crypto.sha256(data) != root ||
             !std.bytes.eq(data[0..4], "ZLP2") { fail commit.Error.Corrupt }
         if std.bytes.eq(data[36..68], token) { return }
@@ -140,7 +144,7 @@ priv fn require_ancestor(dest: str, previous: Option<commit.Lineage>, token: [u8
 // proof carried by checkpoint. Exact retries may use a stale precondition.
 priv fn check_base(dest: str, previous: Option<commit.Lineage>, current: Option<Selection>,
     expected: Option<[u8; 32]>, next: Selection, wal: [u8])
-    -> bool needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    -> bool needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     let .Some(old) = current else {
         if expected.is_some() { fail commit.Error.Invalid }
         return true
@@ -166,7 +170,7 @@ priv fn check_base(dest: str, previous: Option<commit.Lineage>, current: Option<
 // definite CAS failure can race a crash before a local rollback.
 priv fn prepare_lineage(dest: str, previous: Option<commit.Lineage>, current: Option<Selection>,
     expected: Option<[u8; 32]>, next: Selection, wal: [u8])
-    -> (bool, commit.Lineage) needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    -> (bool, commit.Lineage) needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     let publish = check_base(dest, previous, current, expected, next, wal)?
     let base = match current { .Some(old) => old.token, .None => next.token }
     let pending: Option<[u8; 32]> = .None
@@ -187,12 +191,12 @@ priv fn prepare_lineage(dest: str, previous: Option<commit.Lineage>, current: Op
 // dedicates a private local directory or an S3 prefix to this database.
 // A remote destination never becomes a local path, even for scratch replay.
 pub fn archive(source: str, objects: str, database: types.DatabaseId,
-    expected: Option<[u8; 32]>) -> Selection needs { std.sys.Fs, runtime.Objects, commit.Events }
+    expected: Option<[u8; 32]>) -> Selection needs { std.sys.Fs, objectstore.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let writer = locked_dir(source, false)?
     defer std.sys.Fs.close_quiet(move writer)
     let root = pinned_dir(writer, source)
-    if runtime.Objects.local() {
+    if objectstore.Objects.local() {
         let lock = locked_dir(objects)?
         defer std.sys.Fs.close_quiet(move lock)
         let dest = pinned_dir(lock, objects)
@@ -205,7 +209,7 @@ pub fn archive(source: str, objects: str, database: types.DatabaseId,
 // local destination is valid only for the duration of the lock.
 priv fn publish_archive(root: str, database: types.DatabaseId,
     objects: str, dest: str, expected: Option<[u8; 32]>, local: Option<std.sys.Stat> = .None)
-    -> Selection needs { std.sys.Fs, runtime.Objects, commit.Events }
+    -> Selection needs { std.sys.Fs, objectstore.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let prepared = prepare(root, database, objects, dest, expected, .Quiescent)?
     let point = prepared.next.point
@@ -262,11 +266,11 @@ priv enum LineageSource { Quiescent, Pinned(Option<commit.Lineage>) }
 
 priv fn prepare(root: str, database: types.DatabaseId,
     objects: str, dest: str, expected: Option<[u8; 32]>, source: LineageSource)
-    -> PreparedArchive needs { std.sys.Fs, runtime.Objects, commit.Events }
+    -> PreparedArchive needs { std.sys.Fs, objectstore.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let (current, tag) = read_selection(dest, objects, database)?
     let selector = "$dest/selected-v2"
-    let location = runtime.Objects.location(selector)?
+    let location = objectstore.Objects.location(selector)?
     let (generation, end, names) = commit.archive_extent(root, database)?
     let log = "$root/log2-$generation"
     let file = std.sys.Fs.open("$log/wal.v2", .ReadNonBlockNoFollow)?
@@ -315,8 +319,8 @@ priv fn prepare(root: str, database: types.DatabaseId,
 }
 
 priv fn selection_destination(prepared: PreparedArchive, database: types.DatabaseId) -> str
-    needs { std.sys.Fs, runtime.Objects, commit.Events } fails { std.sys.IoError, commit.Error } {
-    if runtime.Objects.location(prepared.selector)? != prepared.location { fail commit.Error.Invalid }
+    needs { std.sys.Fs, objectstore.Objects, commit.Events } fails { std.sys.IoError, commit.Error } {
+    if objectstore.Objects.location(prepared.selector)? != prepared.location { fail commit.Error.Invalid }
     if prepared.publish { commit.Events.reached("archive_prepared")? }
     let dest = std.path.parent(prepared.selector) ?? fail commit.Error.Invalid
     check_archive_keys(dest, database)?
@@ -326,34 +330,34 @@ priv fn selection_destination(prepared: PreparedArchive, database: types.Databas
 // Reconfirm the complete cut after authorization. Never reuse an earlier
 // worker's evidence or carry verified objects across publication attempts.
 priv fn verify_selection(prepared: PreparedArchive, database: types.DatabaseId)
-    needs { std.sys.Fs, runtime.Objects, commit.Events } fails { std.sys.IoError, commit.Error } {
+    needs { std.sys.Fs, objectstore.Objects, commit.Events } fails { std.sys.IoError, commit.Error } {
     let dest = selection_destination(prepared, database)?
     let point = prepared.next.point
     let seen: Set<str> = Set.new()
     for run in point.runs {
         let object = object_ref(dest, run.digest)
-        if seen.insert(object.key.clone()) { let _ = fetch(object, .None)? }
+        if seen.insert(object.key.clone()) { let _ = fetch(object)? }
     }
     for digest in [point.manifest.digest, point.head.digest, point.wal.digest] {
         let object = object_ref(dest, digest)
-        if seen.insert(object.key.clone()) { let _ = fetch(object, .None)? }
+        if seen.insert(object.key.clone()) { let _ = fetch(object)? }
     }
     verify_retry(prepared)?
 }
 
 priv fn verify_retry(prepared: PreparedArchive)
-    needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     if !prepared.publish {
-        let (record, _) = runtime.Objects.selector(prepared.selector)?
+        let (record, _) = objectstore.Objects.versioned(prepared.selector)?
         if !std.bytes.eq(record, prepared.record.view_of()) { fail commit.Error.Invalid }
     }
 }
 
 priv fn switch_selection(prepared: PreparedArchive) -> Selection
-    needs { runtime.Objects, commit.Events } fails { commit.Error } {
+    needs { objectstore.Objects, commit.Events } fails { commit.Error } {
     if prepared.publish {
         try {
-            if !runtime.Objects.publish(prepared.selector, prepared.record.view_of(), prepared.tag)? {
+            if !objectstore.Objects.publish(prepared.selector, prepared.record.view_of(), prepared.tag)? {
                 fail commit.Error.Invalid
             }
             commit.Events.reached("archived")?

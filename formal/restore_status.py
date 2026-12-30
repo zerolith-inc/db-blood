@@ -12,9 +12,11 @@ import tempfile
 import time
 from threading import Event
 
+from harness.local import free_port
+from harness.process import compare
+
 server = runpy.run_path(str(Path(__file__).with_name("single_server.py")))
-local, s3, compare = (server[k] for k in ("local", "s3", "compare"))
-endpoint, free_port = server["endpoint"], server["free_port"]
+local, s3, endpoint = server["local"], server["s3"], server["endpoint"]
 
 
 def snapshot(root):
@@ -67,7 +69,7 @@ def switch_on_get(root, port, selector, digest, replacement=None):
 
     def respond(request, reply):
         nonlocal switched
-        if request.command == "GET" and request.path == path and reply.status == 200:
+        if request.command == "GET" and request.path == path and reply.status in (200, 206):
             replace(root, port, selector, replacement)
             switched = True
         return True

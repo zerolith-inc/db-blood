@@ -1,11 +1,11 @@
 """Compare scalar conversions and all UUID text/binary format combinations."""
-from pathlib import Path
-import runpy
+import socket
+import struct
 import sys
 
-probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
-response = runpy.run_path(str(Path(__file__).with_name("queries.py")))["response"]
-reference = []
+from harness import wire
+from harness.probe import run
+from harness.sql import check, response
 
 
 def exercise(conn):
@@ -40,17 +40,89 @@ def exercise(conn):
             data = bytes(range(16))
             value = data if fmt else data.hex().encode()
             result = conn.pgconn.exec_params(b"SELECT $1::uuid", [value], [2950], [fmt], output)
-            probe["check"]("UUID", b"SELECT 1", result.command_status)
+            check("UUID", b"SELECT 1", result.command_status)
             observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
             doc = b'{"x":123456789012345678.0001,"a":false}'
             result = conn.pgconn.exec_params(b"SELECT $1::jsonb", [b"\x01" + doc if fmt else doc], [3802], [fmt], output)
-            probe["check"]("JSONB", b"SELECT 1", result.command_status)
+            check("JSONB", b"SELECT 1", result.command_status)
             observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
-    if not reference:
-        reference.extend(observed)
-    else:
-        probe["check"]("scalar wire formats", reference, observed)
+    conn.execute("CREATE TABLE wire_rel(k integer, b bytea)")
+    conn.execute("INSERT INTO wire_rel VALUES (1, 'a'), (2, 'b')")
+    rel_oid = int(conn.execute("SELECT oid FROM pg_class WHERE relname='wire_rel'").fetchone()[0])
+    for oid, expected_name in ((1259, b"pg_class"), (rel_oid, b"wire_rel")):
+        raw_oid = struct.pack("!I", oid)
+        for sql in (b"SELECT $1", b"SELECT $1 FROM wire_rel WHERE k=1", b"SELECT $1::text", b"SELECT $1::text FROM wire_rel WHERE k=1"):
+            result = conn.pgconn.exec_params(sql, [raw_oid], [2205], [1], 0)
+            check("regclass param", (b"SELECT 1", expected_name), (result.command_status, result.get_value(0, 0)))
+            observed.append((sql.decode(), result.ftype(0), result.get_value(0, 0)))
+    conn.execute("PREPARE wire_exec(integer) AS SELECT k + $1, b, k, b FROM wire_rel ORDER BY k")
+    for binary in (False, True):
+        observed.append(("psycopg_execute", binary, conn.execute("EXECUTE wire_exec(6)", binary=binary).fetchall()))
+    with socket.fromfd(conn.pgconn.socket, socket.AF_INET, socket.SOCK_STREAM) as raw, raw.makefile("rb") as reader:
+        raw.settimeout(4)
+        for fmt, lim in (([1, 0, 0, 1], 1), ([1], 0)):
+            raw.sendall(
+                wire.parse("", "EXECUTE wire_exec(6)")
+                + wire.bind("", "", outputs=fmt)
+                + wire.describe(b"P", "")
+                + wire.execute("", lim) * (3 if lim else 1)
+                + wire.message(b"S")
+            )
+            frames = []
+            while True:
+                tag, body = wire.receive(reader)
+                frames.append((tag, body if tag != b"T" else body[-2:]))
+                if tag == b"Z":
+                    break
+            observed.append(("EXECUTE", fmt, lim, frames))
+        conn.execute("CREATE TABLE wire_other(x integer)")
+        conn.execute("INSERT INTO wire_other VALUES (99)")
+        for idx, (case, middle) in enumerate((
+            ("dealloc", "DEALLOCATE dyn"),
+            ("replace_col", "DEALLOCATE dyn; PREPARE dyn AS SELECT k AS renamed FROM wire_rel WHERE k=1"),
+            ("replace_join", "DEALLOCATE dyn; PREPARE dyn AS SELECT wire_other.x FROM wire_other, wire_rel WHERE wire_rel.k=1"),
+            ("replace_width", "DEALLOCATE dyn; PREPARE dyn AS SELECT k, k FROM wire_rel WHERE k=1"),
+            ("replace_mod", "DEALLOCATE dyn; PREPARE dyn AS SELECT 'a'::varchar(5)"),
+            ("replace_type", "DEALLOCATE dyn; PREPARE dyn AS SELECT 'hi'::text"),
+        )):
+            if idx > 0 and case != "replace_col":
+                conn.execute("DEALLOCATE dyn")
+            conn.execute("PREPARE dyn AS SELECT 'a'::varchar(3)" if case == "replace_mod" else "PREPARE dyn AS SELECT k FROM wire_rel WHERE k=1")
+            conn.execute("BEGIN")
+            raw.sendall(wire.parse("", "EXECUTE dyn") + wire.bind("p_dyn", "", outputs=[1]) + wire.describe(b"P", "p_dyn") + wire.message(b"S"))
+            while wire.receive(reader)[0] != b"Z":
+                pass
+            conn.execute(middle)
+            raw.sendall(wire.execute("p_dyn") + wire.message(b"S"))
+            frames = []
+            while True:
+                tag, body = wire.receive(reader)
+                frames.append((tag, [f for f in body if f.startswith(b"C")] if tag == b"E" else body))
+                if tag == b"Z":
+                    break
+            observed.append((case, frames))
+            conn.execute("ROLLBACK")
+        conn.execute("DEALLOCATE dyn")
+        conn.execute("BEGIN")
+        raw.sendall(wire.parse("", "EXECUTE late") + wire.bind("p_late", "", outputs=[1]) + wire.describe(b"P", "p_late") + wire.message(b"S"))
+        late_bind = []
+        while True:
+            tag, body = wire.receive(reader)
+            late_bind.append((tag, body))
+            if tag == b"Z":
+                break
+        conn.execute("PREPARE late AS SELECT 7")
+        raw.sendall(wire.execute("p_late") + wire.message(b"S"))
+        late_exec = []
+        while True:
+            tag, body = wire.receive(reader)
+            late_exec.append((tag, body))
+            if tag == b"Z":
+                break
+        observed.append(("bind_before_prepare", late_bind, late_exec))
+        conn.execute("ROLLBACK")
+    return observed
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, lambda _: None)
+    run(sys.argv[1], exercise)

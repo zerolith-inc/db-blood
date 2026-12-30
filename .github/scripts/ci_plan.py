@@ -5,18 +5,22 @@ import json
 import subprocess
 from pathlib import PurePosixPath
 
-ALL_GROUPS = (
-    "engine-blood",
-    "engine-postgres",
-    "models",
-    "stress-guard",
-    "stress-asan",
-    "stress-tsan",
-    "stress-ubsan",
-    "independent",
-)
-
+REFERENCE_GROUPS = ("engine-blood", "engine-postgres", "models")
 STRESS_GROUPS = ("stress-guard", "stress-asan", "stress-tsan", "stress-ubsan")
+ALL_GROUPS = (*REFERENCE_GROUPS, *STRESS_GROUPS, "independent")
+
+
+def stages(groups):
+    """Return ordered evidence stages for a selection of CI jobs."""
+    return tuple(stage for group in groups
+                 for stage in ((group, "stress-fuzz") if group == "stress-ubsan" else (group,)))
+
+
+STAGE_GROUPS = {
+    "reference": stages(REFERENCE_GROUPS),
+    "stress": stages(STRESS_GROUPS),
+    "independent": ("independent",),
+}
 
 
 def is_doc_only_path(path):
@@ -145,6 +149,8 @@ def main(argv=None):
             fh.write(f"full={'true' if result['full'] else 'false'}\n")
             fh.write(f"mode={result['mode']}\n")
             fh.write(f"groups={json.dumps(result['groups'])}\n")
+            job_stages = {group: stages([group]) for group in result["groups"]}
+            fh.write(f"stages={json.dumps(job_stages)}\n")
             fh.write(f"groups_csv={','.join(result['groups'])}\n")
             fh.write(f"has_checks={'true' if result['has_checks'] else 'false'}\n")
             fh.write(f"run_rust={'true' if result['run_rust'] else 'false'}\n")

@@ -201,9 +201,9 @@ def controls(evidence):
         shutil.copytree(ROOT / "pkg", Path(tmp, "pkg"))
         path = Path(tmp, "pkg/branches/views.blood")
         src = path.read_text()
-        site = "latest.insert(row.key.clone(), row.value.clone())"
+        site = "latest.insert(changes[i].key.clone(), i)"
         require(src.count(site) == 1, "unbuildable mutant: missing or ambiguous site")
-        path.write_text(src.replace(site, "if !latest.contains(row.key) { " + site + " }"))
+        path.write_text(src.replace(site, "if !latest.contains(changes[i].key) { " + site + " }"))
         built = subprocess.run(["blood", "build", "zerolith.nativeprobe.main", "--release", "-o", "mutant"],
                                cwd=tmp, timeout=120)
         require(built.returncode == 0, "unbuildable first-write-wins mutant")

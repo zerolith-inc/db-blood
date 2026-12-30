@@ -1,13 +1,13 @@
 """Check catalog projections behind driver field metadata with independent SQL."""
-from collections import Counter
-from pathlib import Path
 import re
-import runpy
-from struct import pack
 import sys
+from collections import Counter
+from struct import pack
 
-probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
-check, command, values = probe["check"], probe["command"], probe["values"]
+from psycopg import pq
+
+from harness.probe import run
+from harness.sql import check, command, psql, values
 
 # Reorder the joins and aliases and keep duplicate requests. Compare a
 # multiset since no output order is specified. Dynamic identifiers must
@@ -33,7 +33,7 @@ FIELDS = [(b"oid", 26, 4, 1259, 1), (b"attnum", 21, 2, 1249, 5),
 
 
 def exercise(conn):
-    display = probe["local"]["client"]["psql"](
+    display = psql(
         conn.info.dsn, "CREATE TABLE z(k bigint PRIMARY KEY,v bytea);\n\\d public.z\n", script=True)
     check("permanent bytea display", (0, b"CREATE TABLE\nk|bigint||not null|\nv|bytea|||\n", b""), display)
     metadata = command(conn, """SELECT a.atttypid, a.attcollation, t.typname
@@ -49,14 +49,14 @@ def exercise(conn):
     if not temp or not perm or temp == perm:
         raise AssertionError(("relation identity", temp, perm))
     error = command(conn, "INSERT INTO fields VALUES(NULL,NULL)", "23502")
-    ns = error.error_field(probe["pq"].DiagnosticField.SCHEMA_NAME)
+    ns = error.error_field(pq.DiagnosticField.SCHEMA_NAME)
     if not ns or not re.fullmatch(rb"pg_temp_\d+", ns):
         raise AssertionError(("temporary schema", ns))
     for name, expected in [("z", b"public"), ("fields", ns)]:
         command(conn, f"INSERT INTO {name} VALUES(1,NULL)", "INSERT 0 1")
         for key, code in [("1", "23505"), ("NULL", "23502")]:
             error = command(conn, f"INSERT INTO {name} VALUES({key},NULL)", code)
-            check((name, code), expected, error.error_field(probe["pq"].DiagnosticField.SCHEMA_NAME))
+            check((name, code), expected, error.error_field(pq.DiagnosticField.SCHEMA_NAME))
     sql = QUERY.format(temp=temp, perm=perm)
     for mode in (0, 1):
         result = pg.exec_params(sql.encode(), None, result_format=mode)
@@ -86,4 +86,4 @@ def readback(conn):
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1] if len(sys.argv) > 1 else None, exercise, readback)
+    run(sys.argv[1] if len(sys.argv) > 1 else None, exercise, readback)

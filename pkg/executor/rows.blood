@@ -71,7 +71,10 @@ priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.V
 
 // Any and Column compare the ordered form of the named type. Zero selects
 // the stored value of a type with its own key kind.
-priv enum RowFilter { All, Never, Any(u64, u64, Vec<keys.Value>, bool), NullTest(u64, bool), Column(u64, u64, keys.Value, parser.Operator) }
+priv enum RowFilter {
+    All, Never, NullTest(u64, bool), Column(u64, u64, keys.Value, parser.Operator),
+    Any(u64, u64, Vec<keys.Value>, Option<Set<keys.Value>>, bool),
+}
 
 // A lower bound below the column minimum must still exclude NULL.
 priv fn outside_range(pos: u64, kind: keys.Kind, negative: bool, op: parser.Operator) -> RowFilter {
@@ -108,7 +111,14 @@ priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison,
                 if !(cell is .Null) { values.push(cell.clone()) }
             } else { widened = true }
         }
-        return .Any(pos, oid, values, widened)
+        // Conversion order matters for diagnostics. Index only the resulting
+        // non-NULL comparison keys, after all operands have been bound.
+        let lookup: Option<Set<keys.Value>> = if values.len() >= 16 {
+            let items: Set<keys.Value> = Set.new()
+            for value in values { let _ = items.insert(value.clone()) }
+            .Some(move items)
+        } else { .None }
+        return .Any(pos, oid, values, move lookup, widened)
     }
     single_filter(pos, field, filter.value, filter.op, at.operand, at, mut params)?
 }
@@ -164,7 +174,10 @@ priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool fails { Diagnos
         .All => true,
         .Never => false,
         .Column(pos, oid, target, op) => matches_bound(filter_cell(oid, values[pos])?, target, op),
-        .Any(pos, oid, items, _) => items.contains(filter_cell(oid, values[pos])?),
+        .Any(pos, oid, items, lookup, _) => {
+            let cell = filter_cell(oid, values[pos])?
+            if lookup is .Some(set) { set.contains(cell) } else { items.contains(cell) }
+        },
         .NullTest(pos, is_null) => (values[pos] is .Null) == is_null,
     }
 }
@@ -251,7 +264,7 @@ priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table
                 let terms = [BoundTerm { slot: pos, op: if op is .Equal { "=" } else { ">=" }, values: [value.clone()] }]
                 return scan_candidates(mut e, tx, table, terms, mut cache)? ?? fail catalog.Error.Corrupt
             }
-            if filter is .Any(pos, _, values, _) && table.columns[pos].primary {
+            if filter is .Any(pos, _, values, _, _) && table.columns[pos].primary {
                 let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
                 if scan_candidates(mut e, tx, table, terms, mut cache)? is .Some(rows) { return rows }
             }
@@ -275,7 +288,7 @@ priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table
         let terms = [BoundTerm { slot: pos, op: ">=", values: [target.clone()] }]
         return bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
     }
-    if filter is .Any(pos, _, values, _) && pos == idx.column {
+    if filter is .Any(pos, _, values, _, _) && pos == idx.column {
         if values.is_empty() { return .{} }
         let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
         if idx.unique && !idx.deferrable && idx.tail.is_empty() {
@@ -331,8 +344,7 @@ priv fn add_tuple(mut heap: Vec<Tuple>, move item: Tuple, bound: u64) {
 // records and only the sort permutation, never a second set of row values.
 priv struct Fetch {
     until: u64 = 0, time_zone: str = "UTC",
-    // The complete stream of COPY FROM STDIN.
-    input: Option<Vec<u8>> = .None,
+    input: Option<CopyStream> = .None,
     defer_errors: bool = false, late_error: Option<Diagnostic> = .None,
     limit: u64 = 0,
     formats: Vec<u16> = [],
@@ -480,26 +492,32 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output needs { std.sy
     let end = if fetch.order.is_empty() { fetch.data.len() } else { fetch.order.len() }
     if !fields.is_empty() && fetch.next < end { check_output_formats(fetch.formats)? }
     let rows: Vec<Vec<Option<str>>> = []
-    while fetch.next < end && (fetch.limit == 0 || rows.len() < fetch.limit) {
+    let binary = fetch.formats.contains(1)
+    let typed: Vec<TypedRow> = []
+    let last: Vec<u64> = []
+    if binary && fetch.next < end {
+        let first = if fetch.order.is_empty() { fetch.next } else { fetch.order[fetch.next] }
+        last = Vec.filled(fetch.data[first].values.len(), 0u64)
+        for i in 0..fetch.sources.len() { last[fetch.sources[i]] = i }
+    }
+    let start = fetch.next
+    while fetch.next < end && (fetch.limit == 0 || fetch.next - start < fetch.limit) {
         check_time(fetch.until)?
         let i = if fetch.order.is_empty() { fetch.next } else { fetch.order[fetch.next] }
         if !fetch.sources.is_empty() && !fits_data_row(fetch, i)? {
-            fetch.prefix = .Some(.{ fields: fields.clone(), rows: move rows })
+            fetch.prefix = .Some(.{ fields: fields.clone(), rows: move rows, typed: move typed })
             fail Diagnostic { code: "54000" }
         }
         fetch.next += 1
         let values = std.mem.replace(mut fetch.data[i].values, [])
+        if binary {
+            typed.push(typed_row(fetch, fields, move values, last)?)
+            continue
+        }
         let cells: Vec<Option<str>> = []
         for pos in fetch.sources {
             let oid = if cells.len() < fields.len() { fields[cells.len()].oid } else { 0u64 }
-            match values[pos] {
-                .Null => cells.push(.None),
-                .Int4(n) => cells.push(.Some("${n}")),
-                .Bigint(n) => cells.push(.Some("${n}")),
-                .Bytea(bytes) => cells.push(.Some(bytea_text(bytes))),
-                .Text(text) => cells.push(.Some(session_text(oid, text, fetch.time_zone)?)),
-                _ => fail catalog.Error.Corrupt,
-            }
+            cells.push(text_cell(oid, values[pos], fetch.time_zone)?)
         }
         rows.push(move cells)
     }
@@ -507,7 +525,8 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output needs { std.sy
         fetch.data = []
         fetch.order = []
     }
-    let tag = "${fetch.command} ${rows.len()}"
+    let tag = "${fetch.command} ${fetch.next - start}"
+    if binary { return .TypedRows { tag, fields: fields.clone(), rows: move typed, path: fetch.path.clone() } }
     .Rows { tag, fields: fields.clone(), rows, path: fetch.path.clone() }
 }
 

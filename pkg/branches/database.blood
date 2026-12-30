@@ -24,6 +24,7 @@ pub linear struct Database {
     priv next_reader: u64,
     priv dispatches: Vec<Dispatch> = [],
     priv observed: u64,
+    priv deadlines: Deadlines,
     priv instance: u64,
     priv live_generation: u64 = 0,
     priv batching: bool = false,
@@ -38,8 +39,8 @@ pub fn Database.close(move db: Database) needs { std.sys.Fs } {
 pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, configured: Option<commit.DataRoot> = .None)
     -> Database needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
     let catalog = initial()
-    let journal = commit.Journal.open_checked(dir, mode, database, configured) { blocks =>
-        if !blocks.is_empty() { catalog = decode_blocks(blocks, true)? }
+    let journal = commit.Journal.open_checked(dir, mode, database, configured) { block =>
+        admit_block(mut catalog, block.index, block.count, block.data, true)?
     }?
     errdefer commit.Journal.close(move journal)
     let observed = catalog.times[catalog.version]
@@ -48,7 +49,7 @@ pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, co
 }
 
 priv fn restored(database: types.DatabaseId, move journal: Journal, move catalog: Catalog, observed: u64) -> Database {
-    Database { database, observed, instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    Database { database, observed, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
 }
 
 // A clock or execution time frame advances the WAL without advancing the database.
@@ -112,9 +113,7 @@ priv fn fresh(mut db: Database) needs { std.sys.Fs, commit.Events } fails { Erro
 
 pub fn Database.heads(db: Database) -> Vec<Root> fails { Error } {
     untimed(db)?
-    let live = db.catalog.live.clone()
-    live.retain { root => root.expires_at.is_none() }
-    live
+    db.catalog.live.filter { root => root.expires_at.is_none() }
 }
 
 pub fn Database.pins(db: Database) -> Vec<Root> fails { Error } {
@@ -215,9 +214,10 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
         flush_staged(mut db)?
         let next = checkpoint(db.catalog, now)?
         let blocks = encode_blocks(next)?
-        if !admit_rotation(db.journal, blocks, deadline_wal(next, now)) { fail Error.Capacity }
+        if !admit_rotation(db.journal, blocks, deadline_wal(db.deadlines)) { fail Error.Capacity }
         db.ready = false
         db.journal.rotate(blocks)?
+        db.deadlines = deadlines(next, now)
         db.catalog = move next
         db.observed = now
     } else {
@@ -242,8 +242,9 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
         .Some(.Created { expires_at: .Some(_), .. }) | .Some(.Changed(.Some(_))) => 1u64,
         _ => 0u64,
     }
-    let reserved = deadline_wal(db.catalog, now, extra)
+    let reserved = deadline_wal(db.deadlines, extra)
     if db.batching && (db.journal is .Local(_)) {
+        if db.staged_frames.len() >= 32 { flush_staged(mut db)? }
         db.staged_frames.push(data.clone())
         if !admit_append_batch(db.journal, db.staged_frames, reserved) {
             db.staged_frames.truncate(db.staged_frames.len() - 1)
@@ -252,6 +253,7 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
             db.staged_frames.push(move data)
         }
         publish_validated(mut db.catalog, version, now, edit)?
+        track_edit(mut db.deadlines, db.catalog, now, edit)
         db.observed = now
         return
     }
@@ -259,6 +261,7 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
     db.ready = false
     db.journal.append(data)?
     publish_validated(mut db.catalog, version, now, edit)?
+    track_edit(mut db.deadlines, db.catalog, now, edit)
     db.observed = now
     db.ready = true
 }

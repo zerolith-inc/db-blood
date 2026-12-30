@@ -12,14 +12,21 @@ priv fn put(mut e: transactions.Engine, tx: u64, key: Vec<u8>, value: Option<Vec
     e.stage(tx, .{ key: key.clone(), value: value.clone() })?
 }
 
-priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diagnostic } {
-    if system_column(col.name).is_some() { fail Diagnostic { code: "42701" } }
-    let primary = false
+priv struct ColumnNames { names: Set<str> = Set.new(), primary: bool = false }
+
+priv fn column_names(table: catalog.Table) -> ColumnNames {
+    let known = ColumnNames {}
     for field in table.columns {
-        if field.name == col.name { fail Diagnostic { code: "42701" } }
-        if field.primary { primary = true }
+        let _ = known.names.insert(field.name.clone())
+        if field.primary { known.primary = true }
     }
-    if primary && col.primary { fail Diagnostic { code: "42P16" } }
+    known
+}
+
+priv fn append_column(mut table: catalog.Table, col: parser.Column, mut known: ColumnNames) fails { Diagnostic } {
+    if system_column(col.name).is_some() || !known.names.insert(col.name.clone()) { fail Diagnostic { code: "42701" } }
+    if known.primary && col.primary { fail Diagnostic { code: "42P16" } }
+    if col.primary { known.primary = true }
     if table.columns.len()+table.dropped.len() >= 1600 { fail Diagnostic { code: "54011" } }
     let field = column_field(col)
     field.primary = col.primary
@@ -457,8 +464,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             if primary.is_some() || table_primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
             table_primary = .Some(rule.clone())
         }
+        let known = column_names(definition)
         for col in columns {
-            append_column(mut definition, col)?
+            append_column(mut definition, col, mut known)?
             settle_default(mut definition.columns[definition.columns.len()-1], params.time_zone)?
         }
         // Resolve after all columns, including forward references. A primary
@@ -607,12 +615,10 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         }
         joined = .Some(move source)
     } else { check_qualifiers(schema, stmt, at, temporary)? }
-    let selected: Option<(Vec<Vec<parser.Literal>>, parser.Locations)> = .None
+    let selected: Option<Vec<Vec<parser.Literal>>> = .None
     if stmt is .Insert { source: .Some(query), targets, .. } {
         if temporary { fail Diagnostic { code: "0A000" } }
-        let positions = at.clone()
-        let rows = insert_select(mut e, s, query, schema, targets, analyzing(phase), mut params, mut positions)?
-        selected = .Some((move rows, move positions))
+        selected = .Some(insert_select(mut e, s, query, schema, targets, analyzing(phase), mut params)?)
     }
     if analyzing(phase) {
         let (filter, projection) = resolve_operands(schema, stmt, at, phase, mut params)?
@@ -657,7 +663,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             .Command("ALTER TABLE")
         },
         .Add { column: col, .. } => {
-            append_column(mut schema, col)?
+            let known = column_names(schema)
+            append_column(mut schema, col, mut known)?
             settle_default(mut schema.columns[schema.columns.len()-1], params.time_zone)?
             validate_expressions(schema)?
             if !col.default_expr.is_empty() { populate_default(mut e, tx, schema)? }
@@ -690,8 +697,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             check_stored(schema, predicate, params.time_zone)?
             if lower && field_oid(schema.columns[first]) != 25 && field_oid(schema.columns[first]) != 1043 { fail Diagnostic { code: "42883" } }
             for pos in idx.include { if idx.tail.contains(pos) { fail Diagnostic { code: "42P17" } } }
+            let bound = StoredExpressions {}
             if !predicate.is_empty() {
-                let expr = bind_predicate(schema, predicate)?
+                let expr = stored_predicate(mut bound, schema, predicate)?
                 let _ = deparse_value(schema,expr) ?? fail Diagnostic { code: "0A000" }
             }
             if e.work_limited(tx)? && (lower || !tail.is_empty() || !include.is_empty() || !predicate.is_empty()) {
@@ -713,9 +721,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             let indexes: Vec<WriteIndex> = [.{ oid, index: idx.clone(), primary: false }]
             for row in data {
                 check_time(e.deadline())?
-                index_row(mut e, tx, schema, indexes, row, true, .None)?
+                index_row(mut e, tx, schema, indexes, row, true, mut bound)?
                 add_heap_tuple(mut size, row.values)?
-                if index_member(schema,idx,row)? {
+                if index_member(schema,idx,row, mut bound)? {
                     let values = key_values(row.values,idx.column,idx.tail)
                     values[0] = index_value(schema,idx,row)?
                     for pos in idx.include { values.push(row.values[pos].clone()) }
@@ -730,9 +738,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         .Select { targets, predicate, excluded, order, descending, page, count, .. } =>
             select_rows(mut e, tx, schema, access, targets, predicate, excluded, order, descending, page, count, plan.path, at, origins, mut params, mut fetch, plan.forced && plan.path is .Heap)?,
         .Insert { targets, rows, returning, conflict, .. } => {
-            if selected is .Some((input, positions)) {
+            if selected is .Some(input) {
                 return insert_rows(mut e, tx, now, schema, access, plan.writes, targets, input, conflict, returning,
-                    positions, origins, mut params, mut fetch, mut command_started, mut refs)?
+                    at, origins, mut params, mut fetch, mut command_started, mut refs)?
             }
             insert_rows(mut e, tx, now, schema, access, plan.writes, targets, rows, conflict, returning,
                 at, origins, mut params, mut fetch, mut command_started, mut refs)?
