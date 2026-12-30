@@ -251,12 +251,11 @@ def main():
         parser.error("--max-regression-ratio must be finite and positive")
     baseline = None
     if args.compare_baseline:
-        if (args.compare_baseline.resolve() == EVIDENCE.resolve()
-                and (args.save_baseline is None or args.save_baseline.resolve() != EVIDENCE.resolve())):
+        if args.compare_baseline.resolve() == EVIDENCE.resolve():
             parser.error(f"--compare-baseline must be separate from {EVIDENCE} so failed runs preserve the reference")
         baseline = json.loads(args.compare_baseline.read_text())
         if (baseline.get("passed") is not True or baseline.get("repeats_per_trial") != REPEATS
-                or baseline.get("dimensions", DIMENSIONS) != DIMENSIONS
+                or baseline.get("dimensions") != DIMENSIONS
                 or not isinstance(baseline.get("metrics"), dict)):
             raise ValueError("expected a passing baseline with the same trial sizes and dimensions")
     executable = args.bin.resolve()

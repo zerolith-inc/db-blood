@@ -69,6 +69,7 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file("verification/rust/tools/fuzz", purpose = "Require all 10000 AddressSanitizer fuzz iterations."),
         impl.file("formal/check.sh", purpose = "Execute Lean, TLC, Alloy, branch properties, replay checks and the solver."),
         impl.file("formal/vectors/visibility.tsv", purpose = "Keep the exact twelve child-read cases."),
+        impl.file(".github/scripts/review_corpus.json", purpose = "Pin historical pre-fix and control commits and matching topics for reviewer regression checks."),
         impl.file(".github/workflows/verify.yml", purpose = "Run revision checks and preserve failure output in CI.")
     ]
     unverified = [impl.Gap { reason = "A local checkout cannot enforce protected-branch policy. Deliberate changes to the trusted CI entry point and semantic changes to models require independent review." }]
