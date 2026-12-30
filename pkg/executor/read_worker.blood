@@ -8,23 +8,31 @@ pub struct ReadPlan {
 }
 
 pub struct ReadQuery {
-    priv syntax: Syntax,
-    priv plan: ReadPlan,
-    priv decoded: SchemaCache,
-    priv actor: Option<branches.Actor>,
-    priv peer: Option<Connection>,
-    priv database: str,
-    priv origins: bool,
-    priv runtime: SqlRuntime,
-    priv startup: Map<str, str>,
-    priv settings: Map<str, str>,
+    priv syntax: Option<Syntax> = .None,
+    priv decoded: SchemaCache = .{},
+    priv decoded_stamp: Option<(u64, u64, u64)> = .None,
+    priv snapshot_stamp: Option<(u64, u64, u64)> = .None,
+    priv settings_gen: u64 = 0,
+    priv actor: Option<branches.Actor> = .None,
+    priv peer: Option<Connection> = .None,
+    priv database: str = "",
+    priv origins: bool = false,
+    priv entropy_key: Vec<u8> = [],
+    priv wall_ns: i64 = 0,
+    priv statement_no: u64 = 0,
+    priv startup: Map<str, str> = Map.new(),
+    priv settings: Map<str, str> = Map.new(),
 }
 
+pub fn ReadQuery.empty() -> ReadQuery { .{} }
+
 pub fn can_parallel_simple_read(s: Session) -> bool {
-    s.target is .Live(_) && !s.in_transaction() && !s.discard && !s.executed && s.pending.is_none() &&
+    let basic = s.target is .Live(_) && !s.in_transaction() && !s.discard && !s.executed && s.pending.is_none() &&
         s.deferred.is_none() && s.portals.is_empty() && s.cursors.is_empty() && s.temporary.empty() &&
-        s.until == 0 && default_level(s) == "read committed" &&
-        (s.credential.is_none() || (s.rights & branches.READ) != 0)
+        s.until == 0 && (s.credential.is_none() || (s.rights & branches.READ) != 0)
+    if !basic { return false }
+    if s.settings.reply is .Some(r) && r.parallel_ok { return true }
+    default_level(s) == "read committed" && setting(s, "search_path").is_none()
 }
 
 // Catalog expressions share one syntax representation with SELECT INTO,
@@ -53,20 +61,26 @@ priv fn worker_expression(node: std.json.Value) -> bool fails { NotFound } {
     true
 }
 
+priv fn is_point_select(s: Session, item: parser.Located, name: str) -> bool {
+    let .Select { predicate, count, .. } = item.statement else { return false }
+    if !count && predicate is .Some(p) && p.op is .Equal && item.at.target_columns.is_empty() &&
+        s.decoded.tables.get_view(name) is .Some(entry) && entry.1.view.is_empty() && entry.1.primary_tail.is_empty() {
+        for field in entry.1.columns {
+            if field.primary && field.name == p.column { return true }
+        }
+    }
+    false
+}
+
 priv fn worker_plan(s: Session, item: parser.Located) -> ReadPlan fails { NotFound, catalog.Error } {
     if item.tracking || item.locking.is_some() || item.savepoint.is_some() || item.at.update_lock.is_some() ||
         !item.at.target_columns.is_empty() || item.at.lock_projection.is_some() || !item.at.lock_strength.is_empty() { fail NotFound {} }
     let plan = ReadPlan {}
     match item.statement {
-        .Select { schema, table, predicate, count, .. } => {
+        .Select { schema, table, .. } => {
             if schema.is_empty() && catalog.system_relation(table).is_some() { fail NotFound {} }
             let name = relation_name(schema, table)
-            if !count && predicate is .Some(p) && p.op is .Equal && item.at.target_columns.is_empty() &&
-                s.decoded.tables.get_view(name) is .Some(entry) && entry.1.view.is_empty() && entry.1.primary_tail.is_empty() {
-                for field in entry.1.columns {
-                    if field.primary && field.name == p.column { plan.point = true; break }
-                }
-            }
+            plan.point = is_point_select(s, item, name)
             plan.names.push(move name)
         },
         .JoinRows(join) => {
@@ -90,100 +104,169 @@ priv fn worker_plan(s: Session, item: parser.Located) -> ReadPlan fails { NotFou
     move plan
 }
 
-pub fn Session.plan_read(mut s: Session, sql: str) -> Option<ReadPlan> needs { parser.PgQuery, std.sys.Clock } {
-    if !can_parallel_simple_read(s) || timeout_at(s, "statement_timeout") != 0 ||
-        setting(s, "search_path").is_some() { return .None }
+// Returns Some(point) when eligible for parallel execution, keeping the
+// resolved ReadPlan inside s.syntax to avoid per-query vector cloning.
+pub fn Session.plan_read(mut s: Session, sql: str) -> Option<bool> needs { parser.PgQuery, std.sys.Clock } {
+    cache_reply_settings(mut s)
+    if !can_parallel_simple_read(s) { return .None }
+    if !(s.settings.reply is .Some(r) && r.parallel_ok) && timeout_at(s, "statement_timeout") != 0 {
+        return .None
+    }
     if !(s.syntax is .Some(cached) && cached.sql == sql && cached.source.is_none()) {
         let statements = parser.located(sql) ?? return .None
         s.syntax = .Some(.{ sql: sql.clone(), source: .None, statements: move statements })
     }
-    let .Some(syntax) = s.syntax else { return .None }
-    if syntax.statements.len() != 1 { return .None }
-    .Some(worker_plan(s, syntax.statements[0]) ?? return .None)
+    let .Some(syntax) = std.mem.replace(mut s.syntax, .None) else { return .None }
+    if syntax.statements.len() != 1 {
+        s.syntax = .Some(move syntax)
+        return .None
+    }
+    if syntax.read_plan is .Unknown {
+        let built: Option<ReadPlan> = try worker_plan(s, syntax.statements[0])
+        syntax.read_plan = match move built {
+            .Some(plan) => .Plan(move plan),
+            .None => .Ineligible,
+        }
+    }
+    let cached_plan = std.mem.replace(mut syntax.read_plan, .Ineligible)
+    let outcome: Option<bool> = if move cached_plan is .Plan(plan) {
+        if !plan.point && plan.names.len() == 1 && plan.sources.is_empty() {
+            plan.point = is_point_select(s, syntax.statements[0], plan.names[0])
+        }
+        let p = plan.point
+        syntax.read_plan = .Plan(move plan)
+        .Some(p)
+    } else { .None }
+    s.syntax = .Some(move syntax)
+    outcome
 }
 
 // On lock contention leave the live transaction and original syntax with
 // the usual resume path. No snapshot has been taken at this point.
-pub fn Session.pin_read(mut s: Session, mut e: transactions.Engine, mut plan: ReadPlan)
-    -> Option<(u64, std.sync.Shared<branches.ReadImage>)>
+pub fn Session.pin_read(mut s: Session, mut e: transactions.Engine)
+    -> Option<(u64, std.sync.Shared<branches.ReadImage>, bool, Option<(u64, u64, u64)>)>
     needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
+    let .Live(branch) = s.target else { fail transactions.Error.Invalid }
     s.runtime.wall_ns = std.sys.Clock.wall().ns
     let now = (s.runtime.wall_ns / 1000000000).to_u64()
     observe_dispatch(mut s, mut e, now)?
     errdefer { abort_unit(mut s, mut e) ?? () }
     start_unit(mut s, mut e, now, false)?
-    let _ = s.prepared.remove("")
+    if !s.prepared.is_empty() { let _ = s.prepared.remove("") }
     s.fresh = false
     s.runtime.statement += 1
-    s.runtime.key = std.bytes.of_str(s.entropy)
+    let .Some(syntax) = std.mem.replace(mut s.syntax, .None) else { fail transactions.Error.Invalid }
+    let cached_plan = std.mem.replace(mut syntax.read_plan, .Ineligible)
+    let .Plan(plan) = move cached_plan else { fail transactions.Error.Invalid }
+    let live_stamp = e.live_stamp(branch)?
+    let stamp_hit = plan.names.len() == 1 && plan.sources.is_empty() &&
+        s.decoded_stamp == .Some(live_stamp) && s.decoded.tables.contains(plan.names[0])
     // Like execute_one, check a simple relation before joining its queue.
     // A schema change invalidates a cached point classification. No writer
     // can run between this lookup and start_at on the reactor.
-    if plan.names.len() == 1 && plan.sources.is_empty() {
+    if plan.names.len() == 1 && plan.sources.is_empty() && !stamp_hit {
         let current = e.lock_catalog(s.tx, plan.keys[0])? ?? fail transactions.Error.Invalid
-        if plan.point && s.decoded.tables.get_view(plan.names[0]) is .Some(entry) {
-            plan.point = current == entry.0
+        if s.decoded.tables.get_view(plan.names[0]) is .Some(entry) {
+            if current == entry.0 {
+                s.decoded_stamp = .Some(live_stamp)
+            } else {
+                plan.point = false
+                s.decoded_stamp = .None
+            }
         }
     }
-    if !e.read_relations(s.tx, plan.keys)? {
-        let .Some(syntax) = std.mem.replace(mut s.syntax, .None) else { fail transactions.Error.Invalid }
+    let point = plan.point
+    let granted = e.read_relations(s.tx, plan.keys)?
+    if !granted {
         s.pending = .Some(.{ sql: move syntax.sql, statements: move syntax.statements, path: .None, at: 0,
             lock_at: timeout_at(s, "lock_timeout") })
         return .None
     }
+    syntax.read_plan = .Plan(move plan)
+    s.syntax = .Some(move syntax)
     e.start_at(s.tx, now)?
-    .Some(e.shared_read_snapshot(s.tx)?)
+    let (cut, image) = e.shared_read_snapshot(s.tx)?
+    let snapshot_stamp: Option<(u64, u64, u64)> = if cut == live_stamp.2 { .Some(live_stamp) } else { .None }
+    .Some((cut, move image, point, snapshot_stamp))
 }
 
-pub fn Session.take_read(mut s: Session, move plan: ReadPlan) -> ReadQuery fails { transactions.Error } {
+pub fn Session.fill_read(mut s: Session, mut q: ReadQuery, snapshot_stamp: Option<(u64, u64, u64)>)
+    fails { transactions.Error } {
     let .Some(syntax) = std.mem.replace(mut s.syntax, .None) else { fail transactions.Error.Invalid }
+    let .Plan(plan) = syntax.read_plan else { fail transactions.Error.Invalid }
     let catalog_query = !plan.sources.is_empty()
-    .{ plan: move plan, syntax: move syntax, decoded: std.mem.replace(mut s.decoded, .{}),
-        actor: s.actor.clone(), peer: if catalog_query { s.peer.clone() } else { .None }, origins: s.origins,
-        database: if catalog_query { s.database.clone() } else { "" },
-        runtime: s.runtime.clone(), startup: s.startup_settings.clone(), settings: s.committed_settings.clone() }
+    if q.settings_gen != s.settings_gen {
+        q.actor = s.actor.clone()
+        q.peer = s.peer.clone()
+        q.entropy_key = std.bytes.of_str(s.entropy)
+        q.startup = s.startup_settings.clone()
+        q.settings = s.committed_settings.clone()
+        q.settings_gen = s.settings_gen
+    }
+    if catalog_query && q.database != s.database { q.database = s.database.clone() }
+    q.origins = s.origins
+    q.wall_ns = s.runtime.wall_ns
+    q.statement_no = s.runtime.statement
+    q.decoded_stamp = s.decoded_stamp
+    q.snapshot_stamp = snapshot_stamp
+    q.decoded = std.mem.replace(mut s.decoded, .{})
+    q.syntax = .Some(move syntax)
 }
 
-pub fn Session.finish_read(mut s: Session, mut e: transactions.Engine, move q: ReadQuery)
+pub fn Session.finish_read(mut s: Session, mut e: transactions.Engine, mut q: ReadQuery)
     fails { transactions.Error, branches.Error } {
     abort_unit(mut s, mut e)?
-    s.decoded = move q.decoded
-    if q.syntax.sql.len() <= 4096 { s.syntax = .Some(move q.syntax) }
+    s.decoded = std.mem.replace(mut q.decoded, .{})
+    s.decoded_stamp = q.decoded_stamp
+    if std.mem.replace(mut q.syntax, .None) is .Some(syntax) && syntax.sql.len() <= 4096 {
+        s.syntax = .Some(move syntax)
+    }
 }
 
-priv fn read_output(mut e: transactions.Engine, s: Session, q: ReadQuery, mut params: Parameters, mut fetch: Fetch)
+priv fn read_output(mut e: transactions.Engine, s: Session, mut q: ReadQuery, mut params: Parameters, mut fetch: Fetch)
     -> Output needs { std.sys.Clock }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let item = q.syntax.statements[0]
+    let .Some(syntax) = q.syntax else { fail transactions.Error.Invalid }
+    let .Plan(plan) = syntax.read_plan else { fail transactions.Error.Invalid }
+    let item = syntax.statements[0]
     match item.statement {
         .Select { schema, .. } => {
             params.runtime = s.runtime.clone()
             params.role = current_user(s)
             params.date_style = date_style(s)
             params.interval_style = s.interval_style()
-            let table = cached_schema(mut e, s.tx, q.plan.names[0], q.plan.keys[0], item.at.relation, mut params.decoded)?
+            let stamp_hit = q.snapshot_stamp.is_some() && q.decoded_stamp == q.snapshot_stamp
+            let table = if stamp_hit && params.decoded.tables.get_view(plan.names[0]) is .Some(entry) {
+                entry.1.clone()
+            } else {
+                let loaded = cached_schema(mut e, s.tx, plan.names[0], plan.keys[0], item.at.relation, mut params.decoded)?
+                q.decoded_stamp = q.snapshot_stamp
+                move loaded
+            }
             let access = row_access(mut e, s, table, "select", false, schema.is_empty(), item.at.relation)?
             check_qualifiers(table, item.statement, item.at, false)?
             select_rows(mut e, s.tx, table, access, item.statement, .{ writes: [] }, .Deferred, item.at, s.origins, mut params, mut fetch)?
         },
-        .JoinRows(join) => join_rows(mut e, s, s.tx, join, q.plan.names, item.at, s.origins, false, mut params, mut fetch)?,
-        .Catalog(query) => catalog_bound_query(mut e, s, query, q.plan.sources, false, mut params, mut fetch,
+        .JoinRows(join) => join_rows(mut e, s, s.tx, join, plan.names, item.at, s.origins, false, mut params, mut fetch)?,
+        .Catalog(query) => catalog_bound_query(mut e, s, query, plan.sources, false, mut params, mut fetch,
             Map.new(), false, false, false, true)?.0,
         _ => fail transactions.Error.Invalid,
     }
 }
 
-priv fn formatted_read(mut e: transactions.Engine, s: Session, q: ReadQuery, mut params: Parameters, mut fetch: Fetch)
+priv fn formatted_read(mut e: transactions.Engine, s: Session, mut q: ReadQuery, mut params: Parameters, mut fetch: Fetch)
     -> Output needs { std.sys.Clock }
     fails { catalog.Error, branches.Error, transactions.Error } {
     try {
-        let result = read_output(mut e, s, q, mut params, mut fetch)?
+        let result = read_output(mut e, s, mut q, mut params, mut fetch)?
         format_page(s, move result, [])?
     } catch {
-        Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } =>
+        Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
+            let sql = if q.syntax is .Some(syn) { syn.sql } else { "" }
             Output.Failure(.{ code, message, detail: visible_detail(s, code, detail), hint, schema, table, column,
-                datatype, constraint, position: parser.character_position(q.syntax.sql, position) }),
+                datatype, constraint, position: parser.character_position(sql, position) })
+        },
         _ => ?,
     }
 }
@@ -193,16 +276,26 @@ pub fn ReadQuery.execute(mut q: ReadQuery, mut e: transactions.Engine, branch: u
     let s = Session.new(branch)
     s.tx = tx
     s.origins = q.origins
+    s.database = std.mem.replace(mut q.database, "")
     s.peer = std.mem.replace(mut q.peer, .None)
     s.actor = std.mem.replace(mut q.actor, .None)
-    s.database = std.mem.replace(mut q.database, "")
-    s.runtime = std.mem.replace(mut q.runtime, .{})
+    s.runtime = .{ wall_ns: q.wall_ns, statement: q.statement_no, key: std.mem.replace(mut q.entropy_key, []) }
     s.startup_settings = std.mem.replace(mut q.startup, Map.new())
     s.committed_settings = std.mem.replace(mut q.settings, Map.new())
-    let params = Parameters { decoded: std.mem.replace(mut q.decoded, .{}), time_zone: session_zone(s) }
+    defer {
+        q.database = std.mem.replace(mut s.database, "")
+        q.peer = std.mem.replace(mut s.peer, .None)
+        q.actor = std.mem.replace(mut s.actor, .None)
+        q.entropy_key = std.mem.replace(mut s.runtime.key, [])
+        q.startup = std.mem.replace(mut s.startup_settings, Map.new())
+        q.settings = std.mem.replace(mut s.committed_settings, Map.new())
+    }
+    cache_reply_settings(mut s)
+    let zone = session_zone(s)
+    let params = Parameters { decoded: std.mem.replace(mut q.decoded, .{}), time_zone: zone.clone() }
     defer { q.decoded = std.mem.replace(mut params.decoded, .{}) }
-    let fetch = Fetch { time_zone: session_zone(s) }
-    let output = formatted_read(mut e, s, q, mut params, mut fetch) ?? Output.Failure(.{ code: "XX000" })
+    let fetch = Fetch { time_zone: move zone }
+    let output = formatted_read(mut e, s, mut q, mut params, mut fetch) ?? Output.Failure(.{ code: "XX000" })
     let response = Reply { results: [move output], state: .Idle }
     attach_prefix(mut response, mut fetch, false)
     move response

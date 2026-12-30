@@ -4,8 +4,7 @@ namespace branches
 // worker tasks. Workers never mutate Catalog or share mutable BlockCache state.
 pub struct ReadImage {
     priv database: types.DatabaseId,
-    priv root: str,
-    priv runs: Map<u64, (u64, u64)>,
+    priv runs: commit.ReadRuns,
     priv catalog: Catalog,
 }
 
@@ -38,19 +37,10 @@ pub fn Database.shared_read_image(mut db: Database, reader: u64) -> (u64, std.sy
         release_read_image(move shared)
     }
     let .Local(log) = db.journal else { fail Error.Invalid }
-    let runs: Map<u64, (u64, u64)> = Map.new()
-    let live = log.live_runs() ?? fail Error.Unavailable
-    if !live.is_empty() {
-        let sizes = log.usage() ?? fail Error.Unavailable
-        for i in 0..live.len() {
-            let (origin, id) = live[i]
-            if id != sizes.blocks[i].0 { fail Error.Corrupt }
-            runs.insert(id, (origin, sizes.blocks[i].1))
-        }
-    }
+    let runs = log.checked_read_runs() ?? fail Error.Unavailable
     let built = std.sync.Shared.new(ReadImage {
         database: db.database,
-        root: log.run_root(), runs: move runs,
+        runs: move runs,
         catalog: db.catalog.clone(),
     })
     let out = built.share()
@@ -145,24 +135,21 @@ pub fn ReadImage.scan_bounded_at(image: ReadImage, cut: u64, lower: Vec<u8>, upp
     move rows
 }
 
-priv fn image_range(image: ReadImage, header: (u64,u64), size: u64, offset: u64, length: u64)
+priv fn read_image_slice(image: ReadImage, id: u64, offset: u64, length: u64)
     -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    if offset > size || length > size - offset { fail Error.Corrupt }
-    let (origin,id) = header
-    let fd = std.sys.Fs.open("${image.root}/run2-$origin-$id", .ReadNonBlockNoFollow) ?? fail Error.Unavailable
-    defer std.sys.Fs.close_quiet(move fd)
-    let stat = std.sys.Fs.stat_fd(fd) ?? fail Error.Unavailable
-    if stat.kind != .File || stat.len != size { fail Error.Corrupt }
-    std.sys.Fs.read_exact_at(fd, offset, length) ?? fail Error.Unavailable
+    try { image.runs.read_run_range(id, offset, length)? } catch {
+        commit.Error.Corrupt => fail Error.Corrupt,
+        _ => fail Error.Unavailable,
+    }
 }
 
 priv fn image_header(image: ReadImage, mut cache: ReadCache, slot: u64) -> ((u64, u64), u64)
     needs { std.sys.Fs } fails { Error } {
     let node = image.catalog.nodes[slot]
-    let .Some((origin, size)) = image.runs.lookup(node.id) else { fail Error.Corrupt }
+    let .Some((origin, size)) = image.runs.run_meta(node.id) else { fail Error.Corrupt }
     let header = (origin, node.id)
     if !cache.headers.contains(header) {
-        let run = open_cold_run(node.id, size) { off, len => image_range(image, header, size, off, len)? }?
+        let run = open_cold_run(node.id, size) { off, len => read_image_slice(image, node.id, off, len)? }?
         let .Some(line) = image.catalog.index.branches.get_view(node.branch) else { fail Error.Corrupt }
         let matches = for frozen in line.frozen {
             if frozen.node == slot { break matches_authenticated_run(run, node, frozen.index) }
@@ -177,7 +164,7 @@ priv fn image_header(image: ReadImage, mut cache: ReadCache, slot: u64) -> ((u64
 priv fn check_image_row(image: ReadImage, mut cache: ReadCache, mut window: ColdWindow, hit: Revision)
     needs { std.sys.Fs } fails { Error } {
     let node = image.catalog.nodes[hit.node]
-    let (header, size) = image_header(image, mut cache, hit.node)?
+    let (header, _) = image_header(image, mut cache, hit.node)?
     let origin = header.0
     let .Some(run) = cache.headers.get_view(header) else { fail Error.Corrupt }
     let .Indexed(idx) = run else { return }
@@ -188,7 +175,7 @@ priv fn check_image_row(image: ReadImage, mut cache: ReadCache, mut window: Cold
         let cache_key = storage.BlockCacheKey { database: image.database.bytes.to_vec(), origin, run_id: node.id,
             offset: block.offset, length: block.length }
         window.rows = cache.blocks.load_block(cache_key, block, idx.index.value_bytes, commit.MAX_ENTRY_SIZE) { off,len =>
-            image_range(image, header, size, idx.data_base + off, len)?
+            read_image_slice(image, node.id, idx.data_base + off, len)?
         }? ?? fail Error.Corrupt
         window.header = .Some(header)
         window.first = block.row
@@ -198,7 +185,7 @@ priv fn check_image_row(image: ReadImage, mut cache: ReadCache, mut window: Cold
     if row.key != key { fail Error.Corrupt }
     if row.value is .External { offset, length, crc } {
         let _ = fetch_verified_external(idx.payload_base, offset, length, crc) { off,len =>
-            image_range(image, header, size, off, len)?
+            read_image_slice(image, node.id, off, len)?
         }?
     }
 }
@@ -209,10 +196,10 @@ pub fn ReadImage.verify(image: ReadImage, checks: ReadChecks, mut cache: ReadCac
     for slot in checks.headers.items_view() { let _ = image_header(image, mut cache, slot)? }
     for (slot, key) in checks.misses {
         if cancelled.load(.Relaxed) { fail Error.Invalid }
-        let (header, size) = image_header(image, mut cache, slot)?
+        let (header, _) = image_header(image, mut cache, slot)?
         let .Some(run) = cache.headers.get_view(header) else { fail Error.Corrupt }
         let found = get_cold_run(image.database, header.0, run, key, mut cache.blocks) { off, len =>
-            image_range(image, header, size, off, len)?
+            read_image_slice(image, header.1, off, len)?
         }?
         if found.is_some() { fail Error.Corrupt }
     }
@@ -221,6 +208,10 @@ pub fn ReadImage.verify(image: ReadImage, checks: ReadChecks, mut cache: ReadCac
         if cancelled.load(.Relaxed) { fail Error.Invalid }
         check_image_row(image, mut cache, mut window, hit)?
     }
+}
+
+pub fn Database.live_stamp(db: Database, branch: u64) -> (u64, u64, u64) fails { Error } {
+    (db.instance, db.live_generation, db.head(branch)?)
 }
 
 // A worker has no journal handle or admission authority. Its only data

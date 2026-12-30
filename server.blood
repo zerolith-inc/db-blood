@@ -18,6 +18,7 @@ priv struct Client {
     queued: u64 = 0, active_index: Option<u64> = .None,
     conn_gen: u64 = 0, req_gen: u64 = 0,
     fd: i32, pid: u32, branch: Option<u64> = .None, login: pgwire.Handshake, session: executor.Session,
+    read_box: Option<Box<executor.ReadQuery>> = .None,
     cycle: pgwire.Cycle = pgwire.Cycle.new(),
     input: std.bytes.Bytes, output: std.bytes.Bytes, query: QueryState = .Idle, closing: bool = false,
     stream: Option<tls.Stream> = .None, until: u64,
@@ -557,7 +558,7 @@ priv fn deactivate(mut active: Vec<u64>, mut clients: Vec<Client>, index: u64) f
 }
 
 priv fn service_clients(mut clients: Vec<Client>, mut active: Vec<u64>, mut slots: Map<u64, u64>, verifier: pgwire.Verifier, security: Option<tls.Context>,
-    mut e: transactions.Engine, mut poll: std.sys.Poller, mut wal_lane: WalLane, mut read_lane: ReadLane)
+    mut e: transactions.Engine, mut poll: std.sys.Poller, mut read_lane: ReadLane)
     needs { tls.OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, commit.Events, std.sys.Clock } fails { std.sys.IoError, branches.Error } {
     let index = active.len()
     while index > 0 {
@@ -578,8 +579,7 @@ priv fn service_clients(mut clients: Vec<Client>, mut active: Vec<u64>, mut slot
         if clients[i].closing && !clients[i].sending() &&
             !(clients[i].query is .Reading(_)) && !(clients[i].query is .Committing(_)) {
             refresh_meter(mut clients[i], mut e, true)?
-            on_client_closed_wal(mut wal_lane, clients[i].pid, clients[i].conn_gen)
-            on_client_closed_read(mut read_lane, clients[i].pid, clients[i].conn_gen, mut e)
+            on_client_closed_read(mut read_lane, clients[i].pid, clients[i].conn_gen)
             close_client(mut clients[i], mut e, mut poll)
             let _ = slots.remove(clients[i].pid.to_u64())
             deactivate(mut active, mut clients, index)?
@@ -711,10 +711,10 @@ priv fn earlier(clients: Vec<Client>, i: u64, j: u64) -> bool {
 // continually extend a round. Within a branch, take the oldest ready
 // socket. Work shares the same queue order when no protected root is ready.
 priv fn next_client(clients: Vec<Client>, active: Vec<u64>, deferred: bool, last: u64, mut served_expired: bool,
-    mut schedule: Schedule, mut e: transactions.Engine, wal_lane: WalLane)
+    mut schedule: Schedule, mut e: transactions.Engine)
     -> Option<(u64, Option<u64>)> needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery } fails { branches.Error } {
     let refreshed = false
-    let wal_busy = wal_publication_busy(wal_lane, e)
+    let wal_busy = e.publication_busy()
     let best: Option<(u64, Option<u64>)> = .None
     let expired: Option<u64> = .None
     for i in active {
@@ -722,7 +722,7 @@ priv fn next_client(clients: Vec<Client>, active: Vec<u64>, deferred: bool, last
         if c.closing || c.queued == 0 || c.output.len() != 0 ||
             c.query is .Reading(_) || c.query is .Committing(_) ||
             (deferred && needs_admission(c)) { continue }
-        if wal_busy && !can_dispatch_while_wal_busy(wal_lane, c, e) { continue }
+        if wal_busy && !can_dispatch_while_wal_busy(c, e) { continue }
         if !refreshed {
             schedule.refresh(mut e, wall_seconds())?
             refreshed = true
@@ -1003,9 +1003,9 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
     if !has_spare() { release_standby(mut standby) }
     defer release_standby(mut standby)
     let (wal_lane, wal_work, wal_replies) = open_wal_lane(replicated, local_silent_wal, system_poller)
-    defer release_wal_lane(wal_lane, move wal_work, move wal_replies)
+    defer release_wal_lane(move wal_work, move wal_replies)
     let (read_lane, fast_read_work, scan_read_work, read_replies) = open_read_lane(replicated, system_poller)
-    defer release_read_lane(move read_lane, move fast_read_work, move scan_read_work, move read_replies, mut engine)
+    defer release_read_lane(move read_lane, move fast_read_work, move scan_read_work, move read_replies)
     let wal_ctx = wal_worker_context(wal_lane)
     let r0 = read_worker_context(read_lane, 0)
     let r1 = read_worker_context(read_lane, 1)
@@ -1033,9 +1033,9 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
     let immediate = false
     let last_tick = 0u64
     while std.sys.Signals.try_recv(signals)?.is_none() {
-        drain_wal_lane(mut wal_lane, wal_work, wal_replies, mut clients, mut active, slots, mut engine, mut poll)?
+        drain_wal_lane(mut wal_lane, wal_replies, mut clients, mut active, slots, mut engine, mut poll)?
         drain_read_lane(mut read_lane, read_replies, mut clients, mut active, slots, mut engine, mut poll)?
-        if archive && !wal_publication_busy(wal_lane, engine) { poll_archive(work, replies, mut progress, engine, replicated)? }
+        if archive && !engine.publication_busy() { poll_archive(work, replies, mut progress, engine, replicated)? }
         // Each intake covers one Linux listen queue, including the
         // extra entry at the backlog boundary. At most two per SQL turn.
         let capacity = options.backlog.to_u64() + 1
@@ -1056,7 +1056,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             deferred = false
             let incoming = poll_clients(mut poll, mut events, mut clients, mut active, slots, timeout)?
             timeout = 0
-            drain_wal_lane(mut wal_lane, wal_work, wal_replies, mut clients, mut active, slots, mut engine, mut poll)?
+            drain_wal_lane(mut wal_lane, wal_replies, mut clients, mut active, slots, mut engine, mut poll)?
             drain_read_lane(mut read_lane, read_replies, mut clients, mut active, slots, mut engine, mut poll)?
             service_reserved(mut slot, incoming && budget > 0, verifier, security, mut clients, slots, mut engine, mut poll, mut read_lane)?
             if incoming && budget > 0 {
@@ -1075,7 +1075,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 deferred = true
             }
             let before = clients.len()
-            service_clients(mut clients, mut active, mut slots, verifier, security, mut engine, mut poll, mut wal_lane, mut read_lane)?
+            service_clients(mut clients, mut active, mut slots, verifier, security, mut engine, mut poll, mut read_lane)?
             // Closing a holder may free both the row and a descriptor.
             // Retry within the same intake budget before resuming the waiter.
             if deferred && clients.len() != before { continue }
@@ -1093,7 +1093,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     !(clients[i].query is .Committing(_)) && clients[i].output.len() == 0
                 refresh_meter(mut clients[i], mut engine, done)?
                 if prepare(mut clients[i], turn) {
-                    if !wal_publication_busy(wal_lane, engine) || can_dispatch_while_wal_busy(wal_lane, clients[i], engine) {
+                    if !engine.publication_busy() || can_dispatch_while_wal_busy(clients[i], engine) {
                         if service_frame(mut clients[i], mut engine, !replicated)? {
                             prepared = true
                             if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, tx_id)) {
@@ -1114,12 +1114,12 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     deactivate(mut active, mut clients, index)?
                 } else { index += 1 }
                 if !replicated && sync_commits.len() >= 32 {
-                    submit_or_flush_commits(mut wal_lane, wal_work, wal_replies, mut clients, sync_commits, sync_now, mut engine, mut poll)?
+                    submit_or_flush_commits(mut wal_lane, wal_work, mut clients, sync_commits, sync_now, mut engine, mut poll)?
                     sync_commits.clear()
                 }
             }
             if !replicated && !sync_commits.is_empty() {
-                submit_or_flush_commits(mut wal_lane, wal_work, wal_replies, mut clients, sync_commits, sync_now, mut engine, mut poll)?
+                submit_or_flush_commits(mut wal_lane, wal_work, mut clients, sync_commits, sync_now, mut engine, mut poll)?
             }
             if !prepared { break }
             budget = capacity
@@ -1130,14 +1130,14 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 else { std.sys.Fs.close_quiet(move fd) }
             }
         }
-        if try_dispatch_parallel_reads(mut read_lane, fast_read_work, scan_read_work, wal_publication_busy(wal_lane, engine), mut clients, active, deferred, slot.is_some(), mut schedule, mut engine, mut poll, mut turn)? {
+        if try_dispatch_parallel_reads(mut read_lane, fast_read_work, scan_read_work, engine.publication_busy(), mut clients, active, deferred, slot.is_some(), mut engine, mut poll, mut turn)? {
             immediate = true
         }
         // A retry can release one lock and wait on another without a
         // reply. Take cancellation traffic before the next SQL dispatch
         // even then, and only charge a turn for a grant.
         let expired = served_expired
-        let next = try { next_client(clients, active, deferred, last, mut expired, mut schedule, mut engine, wal_lane)? } catch {
+        let next = try { next_client(clients, active, deferred, last, mut expired, mut schedule, mut engine)? } catch {
             branches.Error.Unavailable if replicated => oldest_client(clients, active, deferred),
             _ => ?,
         }
@@ -1169,7 +1169,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     clients[j].output.len() < 65536 && clients[j].meter.is_none() {
                     tag = clients[j].cycle.buffered(clients[j].input.view_of())
                     if tag.is_none() { break }
-                    if wal_publication_busy(wal_lane, engine) && !can_dispatch_while_wal_busy(wal_lane, clients[j], engine) { break }
+                    if engine.publication_busy() && !can_dispatch_while_wal_busy(clients[j], engine) { break }
                     if steps == 0 {
                         let client_branch = clients[j].session.branch_id()
                         let blocked = for k in active {
@@ -1248,7 +1248,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 }
                 if intake_ready { break }
                 let next_expired = served_expired
-                let candidate = next_client(clients, batch_candidates, deferred, last, mut next_expired, mut schedule, mut engine, wal_lane)?
+                let candidate = next_client(clients, batch_candidates, deferred, last, mut next_expired, mut schedule, mut engine)?
                 let .Some((k, next_branch)) = candidate else { break }
                 let k_view = clients[k].input.view_of()
                 if next_branch != first_branch || clients[k].session.branch_id() != first_client_branch ||
@@ -1259,7 +1259,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 current_expired = next_expired
                 current = .Some((k, next_branch))
             }
-            if !replicated { submit_or_flush_commits(mut wal_lane, wal_work, wal_replies, mut clients, pending_commits, batch_now, mut engine, mut poll)? }
+            if !replicated { submit_or_flush_commits(mut wal_lane, wal_work, mut clients, pending_commits, batch_now, mut engine, mut poll)? }
             for idx in batched { update_watch(mut clients[idx], mut poll)? }
         }
         if engine.has_listeners() {
@@ -1273,7 +1273,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 }
             }
         }
-        if !wal_publication_busy(wal_lane, engine) {
+        if !engine.publication_busy() {
             service_operator(mut admin, mut poll, mut engine)?
             let now = wall_seconds()
             if now != last_tick {
@@ -1282,7 +1282,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             }
         }
     }
-    wait_wal_lane_idle(mut wal_lane, wal_work, wal_replies, mut clients, mut active, slots, mut engine, mut poll)?
+    wait_wal_lane_idle(mut wal_lane, wal_replies, mut clients, mut active, slots, mut engine, mut poll)?
     if std.mem.replace(mut slot, .None) is .Some(r) { close_client(mut r.client, mut engine, mut poll) }
     for i in 0..clients.len() {
         let _ = tick_meter(mut clients[i], mut engine, true) ?? false
@@ -1296,8 +1296,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
 
 
 priv const WAL_WAKE_TOKEN: u64 = 18446744073709551614
-priv const READ_WAKE_TOKEN: u64 = 18446744073709551613
 
 priv fn is_lane_wake_token(raw: u64) -> bool {
-    raw == WAL_WAKE_TOKEN || raw == READ_WAKE_TOKEN
+    raw == WAL_WAKE_TOKEN
 }
