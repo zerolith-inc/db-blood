@@ -1,7 +1,7 @@
 # Zerolith DB
 
 - Use English for documentation, specifications, code comments, diagnostics, commit messages, pull requests and automated reviews. Preserve multilingual test inputs and expected results.
-- Build the Phase 1 product in the root Blood package. Keep Cargo and Rust-only comparison fixtures under `verification/rust` in their own Nix shell and CI job. Do not add a Rust dependency to the default build or tests. Follow the AEL acceptance flows in [.ael/phase1.k](.ael/phase1.k) and keep the [Phase 1 guide](docs/phase-1.md) aligned with the contracts.
+- Rust is selected for the [next engine](docs/next-engine.md). Design and verify each boundary before implementing it. Keep the current Phase 1 Blood product runnable in the root package until cutover. Keep Rust comparison fixtures under `verification/rust` in their own Nix shell and CI job, separate from candidate code. Preserve the default build and tests without Rust until cutover. Follow the AEL acceptance flows in [.ael/phase1.k](.ael/phase1.k) and keep the [Phase 1 guide](docs/phase-1.md) aligned with the contracts.
 - Preserve PostgreSQL 18 application behavior by default. Resolve ambiguity on the pinned server, keep a minimal regression and obtain maintainer agreement on material compatibility tradeoffs before changing the contract.
 - Use the Nix environment and verification commands in the [development guide](docs/development.md). Keep the repository runnable without a managed service.
 - The initial storage direction is shared immutable sorted runs with branch-local deltas. Keep the visibility contract independent of physical layout.

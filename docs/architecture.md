@@ -1,5 +1,8 @@
 # Engine architecture and package ownership
 
+This map describes the running Blood implementation. The [next engine design](next-engine.md)
+defines the target boundaries, Rust adoption and evidence required to switch.
+
 For improvement investigations, start with the [design assessment](design-assessment.md).
 In a design brief, cite the affected questions and [work bounds](../.ael/performance.k)
 where applicable. Revisit the evidence when the owning path changes.

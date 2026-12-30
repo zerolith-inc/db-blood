@@ -35,6 +35,9 @@ on the child hides the inherited value there. The parent can still read it.
 
 ## Work on the engine
 
+See the [next engine design](next-engine.md) for the Rust decision, proposed execution
+and storage boundaries, and the first comparison with the current engine.
+
 Follow the [contribution guide](../CONTRIBUTING.md), [engine architecture map](architecture.md)
 and [preflight](preflight.md) before changing behavior. The [development guide](development.md)
 lists build commands and maps each contract to its evidence.
