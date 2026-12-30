@@ -489,7 +489,12 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
         return output
     }
     let order: Vec<Tuple> = []
-    let (page_limit, page_offset) = query_page_bounds(query)?
+    if !data.describing && demand != .Some(0) && rest.is_empty() &&
+        (input.rows.is_empty() || query.get_view("limitCount").is_some()) {
+        for value in values { check_constant_math(data, value)? }
+        check_constant_math(data, filters)?
+    }
+    let (page_limit, page_offset) = query_page_bounds(data, query, columns)?
     let can_stream = sort.is_empty() && distinct_slots.is_empty() &&
         (try query.get("distinctClause")) is .Err(_) && (attribute(query, "limitOption") ?? "") != "LIMIT_OPTION_WITH_TIES"
     let stream_limit: Option<u64> = if can_stream {
@@ -617,12 +622,10 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
         distinct_rows(mut output)?
     }
     if !sort.is_empty() {
-        // DISTINCT ON and WITH TIES can need rows past the prefix. Defer
-        // invalid page diagnostics to catalog_page, after evaluating keys.
+        // DISTINCT ON and WITH TIES can need rows past the prefix.
         let bound = 0u64
         if distinct_slots.is_empty() && (attribute(query, "limitOption") ?? "") != "LIMIT_OPTION_WITH_TIES" {
-            let page: Option<(Option<u64>, u64)> = try query_page_bounds(query)
-            if page is .Some((.Some(limit), offset)) { bound = sort_bound(.{ limit, offset }, output.rows.len()) }
+            if page_limit is .Some(limit) { bound = sort_bound(.{ limit, offset: page_offset }, output.rows.len()) }
         }
         for i in 0..output.rows.len() {
             let key = catalog_sort_key(output.rows[i], sort)?
@@ -928,22 +931,37 @@ priv fn catalog_set(data: CatalogData, query: std.json.Value, move left: Catalog
     output
 }
 
-priv fn query_page_bounds(query: std.json.Value) -> (Option<u64>, u64) fails { NotFound, Diagnostic } {
+priv fn query_page_bounds(data: CatalogData, query: std.json.Value, columns: [CatalogColumn] = []) -> (Option<u64>, u64) fails { NotFound, Diagnostic } {
     let limit: Option<u64> = .None
     let offset = 0u64
-    for clause in ["limitCount", "limitOffset"] {
-        let .Ok(bound) = try query.get(clause) else { continue }
-        let value = catalog_literal(bound.get("A_Const")?)?
-        let .Some(text) = value.value else { continue }
+    for clause in ["limitOffset", "limitCount"] {
+        let .Some(bound) = query.get_view(clause) else { continue }
+        let label = if clause == "limitCount" { "LIMIT" } else { "OFFSET" }
+        if bound.get_view("SubLink").is_some() { fail NotFound {} }
+        let value = catalog_target(data, columns, bound, query)?
+        if value.op is .Window(_) { fail Diagnostic { code: "42P20", position: value.position } }
+        if contains_aggregate(value) { fail Diagnostic { code: "42803", position: value.position } }
+        if !numeric_type(value.field.oid) && value.field.oid != 705 {
+            fail Diagnostic { code: "42804", position: value.position }
+        }
+        if catalog_variable(value) {
+            fail Diagnostic { code: "42P10", position: value.position, message: "argument of $label must not contain variables" }
+        }
+        if !local_projection(value) { fail NotFound {} }
+        let cell = if value.op is .Literal || value.op is .Parameter(_) { value.value.clone() }
+            else { catalog_eval(data, [], [], value)? }
+        let .Some(text) = if catalog_integer(value.field.oid) { move cell }
+            else { catalog_value(value.field.oid, cell, 20, value.position)? } else { continue }
         let n = std.num.parse_i64(text) ?? fail NotFound {}
+        if data.describing && n < 0 { continue }
         if n < 0 { fail Diagnostic { code: if clause == "limitCount" { "2201W" } else { "2201X" } } }
         if clause == "limitCount" { limit = .Some(n.to_u64()) } else { offset = n.to_u64() }
     }
     (limit, offset)
 }
 
-priv fn catalog_page(move result: CatalogRows, query: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
-    let (explicit_limit, offset) = query_page_bounds(query)?
+priv fn catalog_page(data: CatalogData, move result: CatalogRows, query: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
+    let (explicit_limit, offset) = query_page_bounds(data, query)?
     let limit = explicit_limit ?? result.rows.len()
     if attribute(query, "limitOption")? == "LIMIT_OPTION_WITH_TIES" && !result.rows.is_empty() {
         if result.order_keys.is_empty() { fail Diagnostic { code: "42601" } }
@@ -1004,7 +1022,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
             input.rows = if row.is_empty() { [] } else { [row.to_vec()] }
         }
         let result = catalog_project_with(mut effects, data, move input, query, !outer.is_empty() && row.is_empty(), [], false, demand)?
-        return catalog_page(move result, query)?
+        return catalog_page(data, move result, query)?
     }
     let from = query.get("fromClause")?
     // Only the default and C collations can be used by the engine.
@@ -1020,7 +1038,8 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
     let heap_filter = if from.len() == 1 && (try from.at(0)?.get("RangeVar")) is .Ok(_) {
         where_clause
     } else { restriction.clone() }
-    let (p_lim, p_off) = query_page_bounds(query)?
+    // Analysis of the target list takes precedence over page errors.
+    let (p_lim, p_off) = query_page_bounds(data, query) ?? (.None, 0u64)
     let range_streamable = from.len() == 1 && (try query.get("whereClause")) is .Err(_) &&
         (try query.get("sortClause")) is .Err(_) && (try query.get("groupClause")) is .Err(_) &&
         (try query.get("havingClause")) is .Err(_) && (try query.get("distinctClause")) is .Err(_) &&
@@ -1055,7 +1074,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
         defer_errors && (try query.get("sortClause")) is .Err(_) && (try query.get("limitCount")) is .Err(_) &&
         (try query.get("limitOffset")) is .Err(_) && (try query.get("distinctClause")) is .Err(_), demand)?
     effects.settings.truncate(range_base)
-    let paged = catalog_page(move result, query)?
+    let paged = catalog_page(data, move result, query)?
     if !range_changes.is_empty() {
         let tail_lead = std.mem.replace(mut paged.lead_settings, move range_changes)
         for ch in move tail_lead { paged.lead_settings.push(move ch) }
@@ -1173,10 +1192,13 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     // Bind parameters against descriptors before choosing any heap bounds.
     try {
         if params.enabled {
-            if params.sql_plan { infer_query_parameters(query,data,mut params)? }
+            let paged = query.get_view("limitCount").is_some() || query.get_view("limitOffset").is_some()
+            if paged { page_references(query, params)? }
+            if params.sql_plan || paged { infer_query_parameters(query,data,mut params)? }
             session_parameters(query, mut params, mut data)?
         }
         catalog_parameters(query, mut params, mut data)?
+        if params.enabled { page_parameters(query, mut params, mut data)? }
     } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
     let skip_indexes = forced_heap || !index_scans_enabled(s)
     if bind_indexes && !skip_indexes {
@@ -1185,16 +1207,29 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             if source.temporary { continue }
             let descriptor = data.heaps.get_view(source.position) ?? fail catalog.Error.Corrupt
             let terms = query_terms(data, query, heaps[i].table, source.position, descriptor.columns) ?? []
-            let selected: Option<str> = if !terms.is_empty() { selected_index(mut e, tx, heaps[i].table, terms, mut params.decoded)? }
-                else if direct_index_enabled(s) && !heaps[i].access.enabled && ordered_probe(mut e, tx, query, heaps[i].table, terms, mut params.decoded)? is .Some(plan) {
-                    plan.index
-                } else { .None }
-            if selected is .Some(idx) && !data.bound_indexes.contains(idx) { data.bound_indexes.push(move idx) }
+            let use_bitmap = bitmap_only ?? (!direct_index_enabled(s) && bitmap_scan_enabled(s))
+            let probed: Option<OrderedProbe> = if use_bitmap { .None }
+                else { ordered_probe(mut e, tx, query, heaps[i].table, descriptor.columns, mut params.decoded, data, heaps[i].access.enabled)? }
+            if probed is .Some(plan) {
+                if plan.index is .Some(idx) && !data.bound_indexes.contains(idx) {
+                    data.bound_indexes.push(idx.clone())
+                }
+                if (!(plan.filter is .All) || heaps[i].access.enabled) && !plan.ranges.is_empty() &&
+                    page_path(mut e, tx, heaps[i].table, plan, mut params.decoded)? is .Index(idx) &&
+                    !data.bound_indexes.contains(idx) {
+                    data.bound_indexes.push(move idx)
+                }
+            } else if !terms.is_empty() && selected_index(mut e, tx, heaps[i].table, terms, mut params.decoded)? is .Some(idx) &&
+                !data.bound_indexes.contains(idx) {
+                data.bound_indexes.push(move idx)
+            }
         }
     }
     let no_scan = (try query.get("havingClause")) is .Ok(_) && (try query.get("groupClause")) is .Err(_) &&
         !needs_group_input(query)
-    if !describe && !no_scan {
+    let empty = !describe && sources.len == 1 && heaps[0].table.view.is_empty() &&
+        !heaps[0].access.enabled && (empty_heap(data, query, sources[0]) ?? false)
+    if !describe && !no_scan && !empty {
         let eq_cols: Set<str> = Set.new()
         if !sources.is_empty() { collect_eq_columns(query, mut eq_cols) }
         // Materialize a sublink's already-authorized input before probing
@@ -1203,10 +1238,18 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         let order: Vec<u64> = []
         for i in 0..sources.len { if outer != .Some(sources[i].position) { order.push(i) } }
         for i in 0..sources.len { if outer == .Some(sources[i].position) { order.push(i) } }
+        let lookup: Option<JoinLookup> = if sources.len == 2 && !skip_indexes && bitmap_only != .Some(true) && query.get_view("whereClause").is_some() {
+            try join_lookup(data, query, sources, heaps)
+        } else { .None }
+        if lookup is .Some(plan) { order = [plan.first, plan.second] }
         for i in order {
             let source = sources[i]
+            let partner: Option<BoundTerm> = if lookup is .Some(plan) && plan.second == i {
+                let input = data.heaps.get_view(sources[plan.first].position) ?? fail catalog.Error.Corrupt
+                partner_keys(plan, input, heaps[i].table)
+            } else { .None }
             let descriptor = data.heaps.remove(source.position) ?? fail catalog.Error.Corrupt
-            let heap = heap_rows(mut e, s, source, heaps[i], data, query, mut params.decoded, move descriptor, skip_indexes, bitmap_only)?
+            let heap = heap_rows(mut e, s, source, heaps[i], data, query, mut params.decoded, move descriptor, skip_indexes, bitmap_only, move partner)?
             if !eq_cols.is_empty() && heap.rows.len() >= 32 {
                 let loc_bits = (source.position.to_u64() & 0xffffffffu64) << 16
                 for col_idx in 0..heap.columns.len() {

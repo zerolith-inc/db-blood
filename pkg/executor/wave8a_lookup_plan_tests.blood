@@ -1,0 +1,171 @@
+namespace executor
+
+@tag("native")
+test "wave8a commuted comparisons retain positions and complete disjunctions probe distinct keys" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int PRIMARY KEY,g int); INSERT INTO t VALUES(1,2),(2,4),(3,1),(4,NULL)")?
+        for (symbol, reverse) in [("=", "="), ("<>", "<>"), ("<", ">"), ("<=", ">="), (">", "<"), (">=", "<=")] {
+            let sql = "SELECT id FROM t WHERE 2 $symbol id ORDER BY id"
+            assert parser.located(sql)?[0].statement is .Select { .. }
+            let result = s.query(mut e,2,sql)?
+            assert result.results == s.query(mut e,3,"SELECT id FROM t WHERE id $reverse 2 ORDER BY id")?.results
+        }
+        for (sql, code, pos) in [("SELECT id FROM t WHERE 'bad'=id", "22P02", 24i32),
+            ("SELECT id FROM t WHERE id=5 OR id='bad'", "22P02", 35i32),
+            ("SELECT id FROM t WHERE 2=missing", "42703", 26i32),
+            ("SELECT id FROM t WHERE id=NULL OR id=true", "42883", 37i32),
+            ("SELECT id FROM t WHERE 40000::smallint=id", "22003", 0i32),
+            ("SELECT id FROM t WHERE id BETWEEN 1 AND true", "42883", 27i32)] {
+            assert s.query(mut e,4,sql)?.results[0] is .Failure(d) && d.code == code && d.position == pos
+        }
+        let plain = "SELECT id FROM t WHERE (1=id OR (id IN(3,1) OR id=NULL)) AND g<3 ORDER BY id"
+        assert parser.located(plain)?[0].statement is .Select { predicate: .Some(p), .. } && p.op is .In
+        // An explicit array cast may also read type metadata.
+        let heap = catalog.heap_group("t")?
+        let primary = catalog.primary_group("t")?
+        for sql in [plain, "SELECT id+0 FROM t WHERE 1=id OR (id IN(3,NULL) OR id=ANY(ARRAY[1,3,NULL])) ORDER BY id",
+            "SELECT id FROM t WHERE id=ANY(ARRAY[1,3,1,NULL]) ORDER BY id",
+            "SELECT id FROM t WHERE id=ANY('{3,1,NULL,1}'::int[]) ORDER BY id"] {
+            e.trace_scans()
+            assert s.query(mut e,5,sql)?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")],[.Some("3")]]
+            for span in e.take_scans() { assert span.lower != heap.lower && span.lower != primary.lower }
+        }
+        for arg in ["NULL::int[]", "ARRAY[]::int[]", "ARRAY[NULL]::int[]"] {
+            e.trace_scans()
+            assert s.query(mut e,6,"SELECT id FROM t WHERE id=ANY($arg)")?.results[0] is .Rows { rows, .. } && rows.is_empty()
+            for span in e.take_scans() { assert span.lower != heap.lower && span.lower != primary.lower }
+        }
+        for clause in ["id=1 OR g=1", "id=1 OR id=ANY(ARRAY[g+2])", "id=1 OR (id=3 AND g=1)"] {
+            let sql = "SELECT id FROM t WHERE $clause ORDER BY id"
+            let result = s.query(mut e,7,sql)?
+            assert result.results[0] is .Rows { .. } && result.results == s.execute(mut e,8,sql,.Heap)?.results
+        }
+    }
+}
+
+@tag("native")
+test "wave8a BETWEEN preserves unknown and independent comparisons through generic plans and row locking" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e,"CREATE TABLE t(id int PRIMARY KEY); INSERT INTO t VALUES(-1),(1),(2),(3),(4)")?
+        let truth = "SELECT NULL BETWEEN 2 AND 4, 1 BETWEEN NULL AND 0, 1 NOT BETWEEN NULL AND 0, 3 BETWEEN SYMMETRIC 4 AND 1, 3 NOT BETWEEN SYMMETRIC 4 AND 1"
+        assert s.query_live(mut e,truth)?.results[0] is .Rows { rows, .. } &&
+            rows == [[.None,.Some("f"),.Some("t"),.Some("t"),.Some("f")]]
+        for cond in ["id BETWEEN NULL AND 4", "id BETWEEN 4 AND 1", "id BETWEEN 2147483648 AND 2147483649", "2147483648=id"] {
+            assert s.query_live(mut e,"SELECT id FROM t WHERE $cond")?.results[0] is .Rows { rows, .. } && rows.is_empty()
+        }
+        assert s.query_live(mut e,"SELECT id+0 FROM t WHERE id BETWEEN -2 AND '1' ORDER BY id")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("-1")],[.Some("1")]]
+        let _ = s.query_live(mut e,"BEGIN")?
+        let sql = r"SELECT id FROM t WHERE id BETWEEN $1 AND $2 ORDER BY id DESC LIMIT 1 FOR UPDATE"
+        assert s.parse_live(mut e,sql,[],"range")?.results[0] is .Rows { .. }
+        assert s.resolve_live(mut e,.None,.{},"range")?.parameter_types == .Some([23,23])
+        for i in 0..8 {
+            let high = if i % 2 == 0 { '2' } else { '3' }
+            let args = BindInputs { count: 2, values: [.{ format: 0, bytes: .Some(['1']) }, .{ format: 0, bytes: .Some([high]) }] }
+            let _ = s.resolve_live(mut e,.Some(0),args,"range")?
+            let expected = if i % 2 == 0 { "2" } else { "3" }
+            assert s.execute_live(mut e)?.results[0] is .Rows { rows, .. } && rows == [[.Some(expected)]]
+        }
+        assert s.prepared.get_view("range") is .Some(plan) && plan.batch.params.history.generic.is_some()
+        let other = Session.new(0)
+        assert other.query_live(mut e,"SELECT id FROM t WHERE id BETWEEN 1 AND 4 ORDER BY id FOR UPDATE SKIP LOCKED")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("1")],[.Some("4")]]
+        assert s.query_live(mut e,"ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "wave8a composite products count typed distinct keys before the point lookup cap" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(a int,b int,PRIMARY KEY(a,b)); INSERT INTO t VALUES(0,0),(7,7),(7,8)")?
+        for expr in ["a", "a+0"] {
+            let sql = "SELECT $expr FROM t WHERE a IN(0,1,2,3,4,5,6,7) AND b IN(0,1,2,3,4,5,6,7,'07') ORDER BY a"
+            e.trace_scans()
+            assert s.query(mut e,2,sql)?.results[0] is .Rows { rows, .. } && rows == [[.Some("0")],[.Some("7")]]
+            assert e.take_scans().is_empty()
+        }
+        e.trace_scans()
+        assert s.query(mut e,3,"SELECT a FROM t WHERE a IN(0,1,2,3,4,5,6,7) AND b IN(0,1,2,3,4,5,6,7,8)")?.results[0] is .Rows { rows, .. } && rows.len() == 3
+        assert !e.take_scans().is_empty()
+    }
+}
+
+@tag("native")
+test "wave8a bounded secondary postings switch to ordered pages only on saturation and refill under RLS" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let data: Vec<str> = []
+        for i in 1..81 { data.push("($i,${i%2},${81-i})") }
+        let tuples = std.text.join(data,",")
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int PRIMARY KEY,g int,v int); CREATE INDEX tg ON t(g); CREATE INDEX tv ON t(v); INSERT INTO t VALUES $tuples")?
+        let _ = s.query(mut e,2,"CREATE ROLE reader; GRANT SELECT ON t TO reader; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY visible ON t USING(id>12); SET ROLE reader")?
+        for (order, first) in [("id", "15"), ("v DESC", "15"), ("id DESC", "77")] {
+            let sql = "SELECT id FROM t WHERE g=1 ORDER BY $order LIMIT 3 OFFSET 1"
+            e.trace_scans()
+            assert s.query(mut e,3,sql)?.results[0] is .Rows { rows, .. } && rows.len() == 3 && rows[0] == [.Some(first.clone())]
+            let scans = e.take_scans()
+            assert scans.len() > 2 && scans[1].lower == catalog.index_group("t","tg",.Int4,.Int4(1))?.lower
+        }
+        e.trace_scans()
+        assert s.query(mut e,4,"SELECT id FROM t WHERE g=100 ORDER BY id LIMIT 5")?.results[0] is .Rows { rows, .. } && rows.is_empty()
+        let scans = e.take_scans()
+        assert scans.len() == 2 && scans[1].lower == catalog.index_group("t","tg",.Int4,.Int4(100))?.lower
+    }
+}
+
+@tag("native")
+test "wave8a prepared bounds use comparison OIDs and bound arrays retain NULL and empty semantics" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e,"CREATE TABLE t(id int PRIMARY KEY,v varchar(10)); INSERT INTO t VALUES(1,'1'),(2,'2'),(3,'3')")?
+        assert s.query_live(mut e,r"PREPARE bounds AS SELECT id FROM t WHERE id BETWEEN $1 AND $2 ORDER BY id")?.results == [.Command("PREPARE")]
+        assert s.query_live(mut e,r"PREPARE lock_range AS SELECT id FROM t WHERE id BETWEEN $1 AND $2 ORDER BY id DESC FOR UPDATE")?.results == [.Command("PREPARE")]
+        assert s.query_live(mut e,"EXECUTE lock_range(1,2)")?.results[0] is .Rows { rows, .. } && rows == [[.Some("2")],[.Some("1")]]
+        assert s.query_live(mut e,"EXECUTE bounds(1,2)")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")],[.Some("2")]]
+        for sql in [r"SELECT id FROM t WHERE v BETWEEN $1 AND $2", r"SELECT id+0 FROM t WHERE v BETWEEN $1 AND $2 AND id>0"] {
+            assert s.parse_live(mut e,sql)?.results[0] is .Rows { .. }
+            assert s.resolve_live(mut e,.None,.{})?.parameter_types == .Some([25,25])
+        }
+        assert s.query_live(mut e,"CREATE TABLE narrow(g smallint)")?.results == [.Command("CREATE TABLE")]
+        assert s.parse_live(mut e,r"SELECT g FROM narrow WHERE g=1 OR g=$1")?.results[0] is .Rows { .. }
+        assert s.resolve_live(mut e,.None,.{})?.parameter_types == .Some([21])
+        assert s.parse_live(mut e,r"SELECT id FROM t WHERE id = $1 OR id = $2",[23,16])?.results[0] is .Failure(d) &&
+            d.code == "42883" && d.position == 38
+        assert s.sync_live(mut e)? == .Idle
+        let _ = s.query_live(mut e,"BEGIN")?
+        assert s.parse_live(mut e,r"SELECT id FROM t WHERE id=ANY($1) ORDER BY id",[],"keys")?.results[0] is .Rows { .. }
+        assert s.resolve_live(mut e,.None,.{},"keys")?.parameter_types == .Some([1007])
+        for i in 0..9 {
+            let input: pgcodec.Input = match i % 3 {
+                0 => .{ format: 0, bytes: .Some(['{','2',',','N','U','L','L',',','1',',','2','}']) },
+                1 => .{ format: 0, bytes: .Some(['{','}']) },
+                _ => .{ format: 0, bytes: .None },
+            }
+            let args = BindInputs { count: 1, values: [move input] }
+            let _ = s.resolve_live(mut e,.Some(0),args,"keys")?
+            e.trace_scans()
+            let .Rows { rows, .. } = s.execute_live(mut e)?.results[0] else { fail NotFound {} }
+            if i % 3 == 0 { assert rows == [[.Some("1")],[.Some("2")]] } else { assert rows.is_empty() }
+            for span in e.take_scans() { assert span.lower != catalog.heap_group("t")?.lower }
+        }
+        assert s.query_live(mut e,"ROLLBACK")?.state == .Idle
+    }
+}

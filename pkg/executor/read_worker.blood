@@ -1,0 +1,343 @@
+namespace executor
+
+pub struct ReadPlan {
+    point: bool = false,
+    priv names: Vec<str> = [],
+    priv keys: Vec<Vec<u8>> = [],
+    priv sources: Vec<HeapSource> = [],
+}
+
+pub struct ReadQuery {
+    priv syntax: Option<Syntax> = .None,
+    priv decoded: SchemaCache = .{},
+    priv snapshot_stamp: Option<(u64, u64, u64)> = .None,
+    priv settings_gen: u64 = 0,
+    priv actor: Option<branches.Actor> = .None,
+    priv peer: Option<Connection> = .None,
+    priv database: str = "",
+    priv origins: bool = false,
+    priv entropy_key: Vec<u8> = [],
+    priv started_us: i64 = 0,
+    priv wall_ns: i64 = 0,
+    priv statement_no: u64 = 0,
+    priv startup: Map<str, str> = Map.new(),
+    priv settings: Map<str, str> = Map.new(),
+}
+
+pub enum PinnedRead {
+    Ineligible,
+    Blocked,
+    Ready {
+        cut: u64,
+        image: branches.ReadImage,
+        point: bool,
+        stamp: Option<(u64, u64, u64)>,
+    },
+}
+
+pub fn ReadQuery.empty() -> ReadQuery { .{} }
+
+pub fn can_parallel_simple_read(s: Session) -> bool {
+    let basic = s.target is .Live(_) && !s.in_transaction() && !s.discard && !s.executed && s.pending.is_none() &&
+        s.deferred.is_none() && s.portals.is_empty() && s.cursors.is_empty() && s.temporary.empty() &&
+        s.until == 0 && (s.credential.is_none() || (s.rights & branches.READ) != 0)
+    if !basic { return false }
+    if s.settings.reply is .Some(r) && r.parallel_ok { return true }
+    default_level(s) == "read committed" && setting(s, "search_path").is_none()
+}
+
+// Catalog expressions share one syntax representation with SELECT INTO,
+// locking subqueries and effectful function calls. Fail closed on functions
+// whose behavior isn't independent of the executing backend.
+priv fn worker_expression(node: std.json.Value) -> bool fails { NotFound } {
+    if node.is_array() {
+        for i in 0..node.len() {
+            if !worker_expression(node.at_view(i) ?? fail NotFound {})? { return false }
+        }
+    } else if node is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let value = node.get_view(key) ?? fail NotFound {}
+            match key {
+                "lockingClause" | "intoClause" | "InsertStmt" | "DeleteStmt" | "UpdateStmt" | "MergeStmt" => return false,
+                "FuncCall" => match catalog_name(value.get_view("funcname") ?? fail NotFound {})? {
+                    "count" | "sum" | "min" | "max" | "avg" | "bool_and" | "bool_or" | "array_agg" | "string_agg" => {},
+                    name => if !reusable_call_name(name) { return false },
+                },
+                _ => {},
+            }
+            if !worker_expression(value)? { return false }
+        }
+    }
+    true
+}
+
+priv fn is_point_select(s: Session, item: parser.Located, name: str) -> bool {
+    let .Select { predicate, count, .. } = item.statement else { return false }
+    if !count && predicate is .Some(p) && p.op is .Equal && item.at.target_columns.is_empty() &&
+        s.decoded.tables.get_view(name) is .Some(entry) && entry.1.view.is_empty() && entry.1.primary_tail.is_empty() {
+        for field in entry.1.columns {
+            if field.primary && field.name == p.column { return true }
+        }
+    }
+    false
+}
+
+priv fn worker_plan(s: Session, item: parser.Located) -> ReadPlan fails { NotFound, catalog.Error } {
+    if item.tracking || item.locking.is_some() || item.savepoint.is_some() || item.at.update_lock.is_some() ||
+        !item.at.target_columns.is_empty() || item.at.lock_projection.is_some() || !item.at.lock_strength.is_empty() { fail NotFound {} }
+    let plan = ReadPlan {}
+    match item.statement {
+        .Select { schema, table, .. } => {
+            if schema.is_empty() && catalog.system_relation(table).is_some() { fail NotFound {} }
+            let name = relation_name(schema, table)
+            plan.point = is_point_select(s, item, name)
+            plan.names.push(move name)
+        },
+        .JoinRows(join) => {
+            for r in [join.left.clone(), join.right.clone()] {
+                if r.schema.is_empty() && catalog.system_relation(r.table).is_some() { fail NotFound {} }
+                plan.names.push(relation_name(r.schema, r.table))
+            }
+        },
+        .Catalog(query) => {
+            if !worker_expression(query)? || parser.has_modifying_cte(query) { fail NotFound {} }
+            let need = CatalogNeeds {}
+            catalog_dependencies(query, mut need)?
+            if need.activity || need.prepared || need.settings { fail NotFound {} }
+            query_sources(query, mut plan.sources)?
+            if plan.sources.is_empty() { fail NotFound {} }
+            for source in plan.sources { plan.names.push(source.name.clone()) }
+        },
+        _ => fail NotFound {},
+    }
+    for name in plan.names { plan.keys.push(catalog.table_key(name)?) }
+    move plan
+}
+
+// Returns Some(point) when eligible for parallel execution, keeping the
+// resolved ReadPlan inside s.syntax to avoid per-query vector cloning.
+pub fn Session.plan_read(mut s: Session, sql: str) -> Option<bool> needs { parser.PgQuery, std.sys.Clock } {
+    cache_reply_settings(mut s)
+    if !can_parallel_simple_read(s) { return .None }
+    if !(s.settings.reply is .Some(r) && r.parallel_ok) && timeout_at(s, "statement_timeout") != 0 {
+        return .None
+    }
+    if !(s.syntax is .Some(cached) && cached.sql == sql && cached.source.is_none()) {
+        let statements = parser.located(sql) ?? return .None
+        s.syntax = .Some(.{ sql: sql.clone(), source: .None, statements: move statements })
+    }
+    let .Some(syntax) = std.mem.replace(mut s.syntax, .None) else { return .None }
+    if syntax.statements.len() != 1 {
+        s.syntax = .Some(move syntax)
+        return .None
+    }
+    if syntax.read_plan is .Unknown {
+        let built: Option<ReadPlan> = try worker_plan(s, syntax.statements[0])
+        syntax.read_plan = match move built {
+            .Some(plan) => .Plan(move plan),
+            .None => .Ineligible,
+        }
+    }
+    let cached_plan = std.mem.replace(mut syntax.read_plan, .Ineligible)
+    let outcome: Option<bool> = if move cached_plan is .Plan(plan) {
+        if !plan.point && plan.names.len() == 1 && plan.sources.is_empty() {
+            plan.point = is_point_select(s, syntax.statements[0], plan.names[0])
+        }
+        let p = plan.point && index_scans_enabled(s)
+        syntax.read_plan = .Plan(move plan)
+        .Some(p)
+    } else { .None }
+    s.syntax = .Some(move syntax)
+    outcome
+}
+
+// On lock contention leave the live transaction and original syntax with
+// the usual resume path. Views and missing relations fall back before a
+// transaction is started so view base-table locks execute on the reactor.
+pub fn Session.pin_read(mut s: Session, mut e: transactions.Engine) -> PinnedRead
+    needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    bind(mut s, e)?
+    let .Live(branch) = s.target else { return .Ineligible }
+    s.runtime.wall_ns = std.sys.Clock.wall().ns
+    let now = (s.runtime.wall_ns / 1000000000).to_u64()
+    observe_dispatch(mut s, mut e, now)?
+    let .Some(syntax) = std.mem.replace(mut s.syntax, .None) else { fail transactions.Error.Invalid }
+    let cached_plan = std.mem.replace(mut syntax.read_plan, .Ineligible)
+    let .Plan(plan) = move cached_plan else {
+        s.syntax = .Some(move syntax)
+        return .Ineligible
+    }
+    let live_stamp = e.live_stamp(branch)?
+    for i in 0..plan.names.len() {
+        let name = plan.names[i]
+        let stamp_hit = s.decoded.stamps.lookup(name) == .Some(live_stamp) && s.decoded.tables.contains(name)
+        let is_view = if stamp_hit && s.decoded.tables.get_view(name) is .Some(entry) {
+            !entry.1.view.is_empty()
+        } else {
+            let .Some(current) = e.catalog_at(live_stamp.2, plan.keys[i])? else {
+                syntax.read_plan = .Plan(move plan)
+                s.syntax = .Some(move syntax)
+                return .Ineligible
+            }
+            if current.is_empty() {
+                syntax.read_plan = .Plan(move plan)
+                s.syntax = .Some(move syntax)
+                return .Ineligible
+            }
+            if s.decoded.tables.get_view(name) is .Some(entry) && entry.0 == current {
+                let v = !entry.1.view.is_empty()
+                s.decoded.stamps.insert(name.clone(), live_stamp)
+                v
+            } else {
+                let .Ok(schema) = try insert_cached_schema(name, move current, mut s.decoded) else {
+                    s.syntax = .Some(move syntax)
+                    return .Ineligible
+                }
+                let v = !schema.view.is_empty()
+                if plan.names.len() == 1 && plan.sources.is_empty() {
+                    plan.point = !v && is_point_select(s, syntax.statements[0], name)
+                }
+                s.decoded.stamps.insert(name.clone(), live_stamp)
+                v
+            }
+        }
+        if is_view {
+            syntax.read_plan = .Plan(move plan)
+            s.syntax = .Some(move syntax)
+            return .Ineligible
+        }
+    }
+    errdefer { abort_unit(mut s, mut e) ?? () }
+    start_unit(mut s, mut e, now, false)?
+    if !s.prepared.is_empty() { let _ = s.prepared.remove("") }
+    s.fresh = false
+    s.runtime.statement += 1
+    let point = plan.point && index_scans_enabled(s)
+    let granted = e.read_relations(s.tx, plan.keys)?
+    if !granted {
+        s.pending = .Some(.{ sql: move syntax.sql, statements: move syntax.statements, path: .None, at: 0,
+            lock_at: timeout_at(s, "lock_timeout") })
+        return .Blocked
+    }
+    syntax.read_plan = .Plan(move plan)
+    s.syntax = .Some(move syntax)
+    e.start_at(s.tx, now)?
+    let (cut, image) = e.shared_read_snapshot(s.tx)?
+    let stamp: Option<(u64, u64, u64)> = if cut == live_stamp.2 { .Some(live_stamp) } else { .None }
+    .Ready { cut, image: move image, point, stamp }
+}
+
+pub fn Session.fill_read(mut s: Session, mut q: ReadQuery, snapshot_stamp: Option<(u64, u64, u64)>)
+    fails { transactions.Error } {
+    let .Some(syntax) = std.mem.replace(mut s.syntax, .None) else { fail transactions.Error.Invalid }
+    let .Plan(plan) = syntax.read_plan else { fail transactions.Error.Invalid }
+    let catalog_query = !plan.sources.is_empty()
+    if q.settings_gen != s.settings_gen {
+        q.actor = s.actor.clone()
+        q.peer = s.peer.clone()
+        q.entropy_key = std.bytes.of_str(s.entropy)
+        q.startup = s.startup_settings.clone()
+        q.settings = s.committed_settings.clone()
+        q.settings_gen = s.settings_gen
+    }
+    if catalog_query && q.database != s.database { q.database = s.database.clone() }
+    q.origins = s.origins
+    q.started_us = s.runtime.started_us
+    q.wall_ns = s.runtime.wall_ns
+    q.statement_no = s.runtime.statement
+    q.snapshot_stamp = snapshot_stamp
+    q.decoded = std.mem.replace(mut s.decoded, .{})
+    q.syntax = .Some(move syntax)
+}
+
+pub fn Session.finish_read(mut s: Session, mut e: transactions.Engine, mut q: ReadQuery)
+    fails { transactions.Error, branches.Error } {
+    abort_unit(mut s, mut e)?
+    s.decoded = std.mem.replace(mut q.decoded, .{})
+    if std.mem.replace(mut q.syntax, .None) is .Some(syntax) && syntax.sql.len() <= 4096 {
+        s.syntax = .Some(move syntax)
+    }
+}
+
+priv fn read_output(mut e: transactions.Engine, s: Session, mut q: ReadQuery, mut params: Parameters, mut fetch: Fetch)
+    -> Output needs { std.sys.Clock }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let .Some(syntax) = q.syntax else { fail transactions.Error.Invalid }
+    let .Plan(plan) = syntax.read_plan else { fail transactions.Error.Invalid }
+    let item = syntax.statements[0]
+    match item.statement {
+        .Select { schema, .. } => {
+            params.runtime = s.runtime.clone()
+            params.role = current_user(s)
+            params.date_style = date_style(s)
+            params.interval_style = s.interval_style()
+            let stamp_hit = if q.snapshot_stamp is .Some(snap) {
+                params.decoded.stamps.lookup(plan.names[0]) == .Some(snap)
+            } else { false }
+            let table = if stamp_hit && params.decoded.tables.get_view(plan.names[0]) is .Some(entry) {
+                entry.1.clone()
+            } else {
+                let loaded = cached_schema(mut e, s.tx, plan.names[0], plan.keys[0], item.at.relation, mut params.decoded)?
+                if q.snapshot_stamp is .Some(snap) {
+                    params.decoded.stamps.insert(plan.names[0].clone(), snap)
+                }
+                move loaded
+            }
+            let access = row_access(mut e, s, table, "select", false, schema.is_empty(), item.at.relation)?
+            check_qualifiers(table, item.statement, item.at, false)?
+            let select_plan = configure_statement_plan(mut e, s, s.tx, table, item.statement, .None, .Deferred, mut params, mut fetch)?
+            select_rows(mut e, s.tx, table, access, item.statement, select_plan, .Deferred, item.at, s.origins, mut params, mut fetch)?
+        },
+        .JoinRows(join) => join_rows(mut e, s, s.tx, join, plan.names, item.at, s.origins, false, mut params, mut fetch)?,
+        .Catalog(query) => catalog_bound_query(mut e, s, query, plan.sources, false, mut params, mut fetch,
+            Map.new(), false, false, false, true)?.0,
+        _ => fail transactions.Error.Invalid,
+    }
+}
+
+priv fn formatted_read(mut e: transactions.Engine, s: Session, mut q: ReadQuery, mut params: Parameters, mut fetch: Fetch)
+    -> Output needs { std.sys.Clock }
+    fails { catalog.Error, branches.Error, transactions.Error } {
+    try {
+        let result = read_output(mut e, s, mut q, mut params, mut fetch)?
+        format_page(s, move result, [])?
+    } catch {
+        Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
+            let sql = if q.syntax is .Some(syn) { syn.sql } else { "" }
+            Output.Failure(.{ code, message, detail: visible_detail(s, code, detail), hint, schema, table, column,
+                datatype, constraint, position: parser.character_position(sql, position) })
+        },
+        _ => ?,
+    }
+}
+
+pub fn ReadQuery.execute(mut q: ReadQuery, mut e: transactions.Engine, branch: u64, tx: u64)
+    -> Reply needs { std.sys.Clock } {
+    let s = Session.new(branch)
+    s.tx = tx
+    s.origins = q.origins
+    s.database = std.mem.replace(mut q.database, "")
+    s.peer = std.mem.replace(mut q.peer, .None)
+    s.actor = std.mem.replace(mut q.actor, .None)
+    s.runtime = .{ started_us: q.started_us, wall_ns: q.wall_ns, statement: q.statement_no, key: std.mem.replace(mut q.entropy_key, []) }
+    s.startup_settings = std.mem.replace(mut q.startup, Map.new())
+    s.committed_settings = std.mem.replace(mut q.settings, Map.new())
+    defer {
+        q.database = std.mem.replace(mut s.database, "")
+        q.peer = std.mem.replace(mut s.peer, .None)
+        q.actor = std.mem.replace(mut s.actor, .None)
+        q.entropy_key = std.mem.replace(mut s.runtime.key, [])
+        q.startup = std.mem.replace(mut s.startup_settings, Map.new())
+        q.settings = std.mem.replace(mut s.committed_settings, Map.new())
+    }
+    cache_reply_settings(mut s)
+    let zone = session_zone(s)
+    let params = Parameters { decoded: std.mem.replace(mut q.decoded, .{}), time_zone: zone.clone() }
+    defer { q.decoded = std.mem.replace(mut params.decoded, .{}) }
+    let fetch = Fetch { time_zone: move zone }
+    let output = formatted_read(mut e, s, mut q, mut params, mut fetch) ?? Output.Failure(.{ code: "XX000" })
+    let response = Reply { results: [move output], state: .Idle }
+    attach_prefix(mut response, mut fetch, false)
+    move response
+}
