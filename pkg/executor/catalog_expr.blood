@@ -51,6 +51,14 @@ priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound, Diagno
     fail NotFound {}
 }
 
+priv fn missing_operator(a: u64, b: u64, name: str, position: i32) -> Diagnostic {
+    let types = catalog_types()
+    let left = type_display(types, "$a") ?? "unknown"
+    let right = type_display(types, "$b") ?? "unknown"
+    .{ code: "42883", position, message: "operator does not exist: $left $name $right",
+        hint: "No operator matches the given name and argument types. You might need to add explicit type casts." }
+}
+
 // Bind each expression before scanning. Only scalar evaluation receives a row.
 priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
@@ -119,6 +127,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let oid = match kind {
             "float4" => 700u64, "float8" => 701u64, "uuid" => 2950u64, "jsonb" => 3802u64, "bytea" => 17u64, "regproc" => 24u64, "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
             "char" => 18u64, "text" => 25u64, "varchar" => 1043u64, "name" => 19u64, "bool" => 16u64,
+            "oidvector" => 30u64, "point" => 600u64, "lseg" => 601u64, "path" => 602u64, "macaddr" => 829u64,
             "oid" => 26u64, "int8" => 20u64, "int2" => 21u64, "int4" => 23u64, _ => fail NotFound {},
         }
         let source = arg.field.oid
@@ -132,7 +141,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             if oid == 16 || oid == 19 { fail NotFound {} }
         }
         let result = catalog_coerce(move arg, oid)?
-        if oid == 3802 && result.field.name == "?column?" { result.field.name = "jsonb" }
+        if (oid == 30 || oid == 3802 || oid == 600 || oid == 601 || oid == 602 || oid == 829) && result.field.name == "?column?" { result.field.name = kind.clone() }
         return result
     }
     // int2vector uses zero-based offsets. Constraint arrays start at one.
@@ -190,7 +199,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             let arg = catalog_expr(data,columns,nodes.at(0)?)?
             return .{ field: .{ name, oid: 2206 }, op: .Call("pg_typeof"), args: [move arg] }
         }
-        if name == "timezone" || name == "extract" { return time_call(data,columns,call,name)? }
+        if name == "timezone" || name == "extract" || name == "date_part" { return time_call(data,columns,call,name)? }
         if name == "jsonb_typeof" || name == "jsonb_set" || name == "jsonb_set_lax" {
             return json_function(data,columns,call,name)?
         }
@@ -216,7 +225,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             }
             return result
         }
-        if name == "string_agg" || name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" {
+        if aggregate_function_name(name) {
             return catalog_aggregate(data, columns, call, name)?
         }
         return catalog_call(data, columns, call)?
@@ -303,7 +312,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if kind == "AEXPR_OP" && name == "~" && (try op.get("lexpr")) is .Err(_) {
         let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
         let oid = rhs.field.oid
-        if !catalog_integer(oid) { fail Diagnostic { code: "42883", position: parser.value_location(op) } }
+        if !catalog_integer(oid) && oid != 829 { fail Diagnostic { code: "42883", position: parser.value_location(op) } }
         return .{ field: .{ name: "?column?", oid }, op: .Bitwise(name), args: [move rhs] }
     }
     if kind == "AEXPR_OP" && (name == "-" || name == "+") && (try op.get("lexpr")) is .Err(_) {
@@ -322,13 +331,18 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     }
     let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
     let comparison = name == "=" || name == "<>" || name == "<" || name == ">" || name == "<=" || name == ">="
-    if kind == "AEXPR_OP" && (temporal_type(lhs.field.oid) || temporal_type(rhs.field.oid)) && (!comparison || lhs.field.oid == rhs.field.oid) {
+    if kind == "AEXPR_OP" && name == "+" && lhs.field.oid == 1083 && rhs.field.oid == 1083 {
+        fail Diagnostic { code: "42725", position: parser.value_location(op),
+            message: "operator is not unique: time without time zone + time without time zone",
+            hint: "Could not choose a best candidate operator. You might need to add explicit type casts." }
+    }
+    if kind == "AEXPR_OP" && name != "||" && (temporal_type(lhs.field.oid) || temporal_type(rhs.field.oid)) && (!comparison || lhs.field.oid == rhs.field.oid) {
         // An unknown literal takes the other operand's type, or an interval.
         let unknown = if name == "+" && lhs.field.oid != 1082 { 1186u64 } else { lhs.field.oid }
         if rhs.field.oid == 705 && name != "+" || rhs.field.oid == 705 && unknown == 1186 { rhs = catalog_coerce(move rhs, unknown, data.time_zone)? }
         return temporal_operator(move lhs,move rhs,name)?
     }
-    if kind == "AEXPR_OP" && lhs.field.oid == 3802 && !comparison { return json_operator(move lhs,move rhs,name)? }
+    if kind == "AEXPR_OP" && lhs.field.oid == 3802 && !comparison && !(name == "||" && text_operand(rhs.field.oid) && rhs.field.oid != 705) { return json_operator(move lhs,move rhs,name)? }
     if (kind == "AEXPR_OP_ALL" || kind == "AEXPR_OP_ANY") && rhs.field.oid == 705 {
         // varchar compares through the text operators.
         let element = if lhs.field.oid == 1043 || lhs.field.oid == 705 { 25u64 } else { lhs.field.oid }
@@ -368,20 +382,20 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             return .{ field: .{ name: "?column?", oid }, op: .Math(name.clone()),
                 args: [catalog_coerce(move lhs, oid)?, catalog_coerce(move rhs, oid)?] }
         }
-        if a == 25 || b == 25 { fail Diagnostic { code: "42883", position: parser.value_location(op) } }
+        if a == 25 || b == 25 || a == 26 || b == 26 { fail missing_operator(a, b, name, parser.value_location(op)) }
         fail NotFound {}
     }
     if kind == "AEXPR_OP" && (name == "&" || name == "|" || name == "#" || name == "<<" || name == ">>") {
         let shift = name == "<<" || name == ">>"
         let a = lhs.field.oid
         let b = rhs.field.oid
+        if (name == "&" || name == "|") && ((a == 829 && (b == 705 || b == 829)) || (a == 705 && b == 829)) {
+            return .{ field: .{ name: "?column?", oid: 829 }, op: .Bitwise(name),
+                args: [catalog_coerce(move lhs, 829)?, catalog_coerce(move rhs, 829)?] }
+        }
         let oid = if shift { a } else { catalog_common(a, b) ?? 0 }
         if !catalog_integer(oid) || (shift && b != 21 && b != 23 && b != 705) {
-            let left = type_display(catalog_types(), "$a") ?? "unknown"
-            let right = type_display(catalog_types(), "$b") ?? "unknown"
-            fail Diagnostic { code: "42883", position: parser.value_location(op),
-                message: "operator does not exist: $left $name $right",
-                hint: "No operator matches the given name and argument types. You might need to add explicit type casts." }
+            fail missing_operator(a, b, name, parser.value_location(op))
         }
         return .{ field: .{ name: "?column?", oid }, op: .Bitwise(name),
             args: [catalog_coerce(move lhs, oid)?, catalog_coerce(move rhs, if shift { 23 } else { oid })?] }
@@ -389,10 +403,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if kind == "AEXPR_OP" && name == "||" {
         let a = lhs.field.oid
         let b = rhs.field.oid
-        let first = a == 19 || a == 25 || a == 705
-        let second = b == 19 || b == 25 || b == 705
-        if !(first && second) && !(a == 25 && (catalog_integer(b) || b == 16)) &&
-            !(b == 25 && (catalog_integer(a) || a == 16)) { fail NotFound {} }
+        if !text_operand(a) && !text_operand(b) {
+            fail missing_operator(a, b, name, parser.value_location(op))
+        }
         return .{ field: .{ name: "?column?", oid: 25 }, op: .Concat, collation, collate_position,
             args: [catalog_coerce(move lhs, 25)?, catalog_coerce(move rhs, 25)?] }
     }
@@ -659,6 +672,9 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         let args = call.get("args")?
         if args.len() < 1 || args.len() > 2 { fail NotFound {} }
         let value = catalog_expr(data, columns, args.at(0)?)?
+        if name == "trunc" && value.field.oid == 829 && args.len() == 1 {
+            return .{ field: .{ name, oid: 829 }, op: .Call("trunc"), args: [move value] }
+        }
         let oid = if args.len() == 2 || value.field.oid == 1700 { 1700u64 } else { 701u64 }
         let result = scalar(name, oid)
         result.op = .Call(name.clone())
@@ -704,7 +720,13 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         for schema in active_schemas(data, flag.value == .Some("t")) { items.push("v$schema") }
         return scalar(name, 1003, .Some(array_pack(vector(move items))))
     }
-    let oid = match name { "pg_advisory_lock" | "pg_advisory_xact_lock" => 2278u64, "pg_try_advisory_lock" | "pg_try_advisory_xact_lock" => 16u64, "pg_blocking_pids" => 1007u64, "pg_isolation_test_session_is_blocked" => 16u64, "json_build_object" => 114u64, "pg_type_is_visible" => 16u64, "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "to_regclass" | "pg_partition_ancestors" => 2205u64, _ => 25u64 }
+    let oid = match name {
+        "pg_advisory_lock" | "pg_advisory_xact_lock" |
+        "pg_advisory_lock_shared" | "pg_advisory_xact_lock_shared" => 2278u64,
+        "pg_try_advisory_lock" | "pg_try_advisory_xact_lock" |
+        "pg_try_advisory_lock_shared" | "pg_try_advisory_xact_lock_shared" => 16u64,
+        "pg_blocking_pids" => 1007u64, "pg_isolation_test_session_is_blocked" => 16u64, "json_build_object" => 114u64, "pg_type_is_visible" => 16u64, "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "to_regclass" | "pg_partition_ancestors" => 2205u64, _ => 25u64
+    }
     let result = scalar(name, oid, .None, parser.value_location(call))
     result.op = .Call(name.clone())
     let .Ok(args) = try call.get("args") else { fail NotFound {} }
@@ -730,6 +752,8 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         },
         "to_regtype" | "to_regclass" => [25],
         "pg_advisory_lock" | "pg_advisory_xact_lock" | "pg_try_advisory_lock" | "pg_try_advisory_xact_lock" |
+        "pg_advisory_lock_shared" | "pg_advisory_xact_lock_shared" |
+        "pg_try_advisory_lock_shared" | "pg_try_advisory_xact_lock_shared" |
         "current_setting" | "set_config" | "pg_blocking_pids" | "pg_isolation_test_session_is_blocked" =>
             session_signature(name, args.len()),
         "pg_table_is_visible" | "pg_type_is_visible" => [26],
@@ -739,7 +763,13 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         "uuid_extract_timestamp" => { result.field.oid = 1184; [2950] },
         "pg_input_error_info" => { result.field.oid = 2249; [25, 25] },
         "pg_input_is_valid" => { result.field.oid = 16; [25, 25] },
-        "to_char" if args.len() == 2 && catalog_integer(result.args[0].field.oid) => [result.args[0].field.oid, 25],
+        "to_char" if args.len() == 2 && numeric_type(result.args[0].field.oid) => [result.args[0].field.oid, 25],
+        "point" => { result.field.oid = 600; [701, 701] },
+        "lseg" => { result.field.oid = 601; [600, 600] },
+        "isopen" | "isclosed" => { result.field.oid = 16; [602] },
+        "popen" | "pclose" => { result.field.oid = 602; [602] },
+        "md5" => [if args.len() == 1 && result.args[0].field.oid == 17 { 17u64 } else { 25u64 }],
+        "to_date" => { result.field.oid = 1082; [25, 25] },
         "replace" => [25, 25, 25],
         "lower" | "upper" | "reverse" => [25],
         "char_length" | "character_length" => { result.field.oid = 23; [25] },
@@ -762,7 +792,7 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         "pg_get_partkeydef" | "pg_get_statisticsobjdef_columns" => [26],
         _ => fail NotFound {},
     }
-    if types.len() != args.len() { fail Diagnostic { code: "42883", position: result.position } }
+    if types.len() != args.len() { fail missing_function(name, result.args, result.position) }
     for i in 0..types.len() {
         let source = result.args[i].field.oid
         if source == types[i] || source == 705 { continue }
@@ -770,9 +800,10 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         if types[i] == 25 && (source == 19 || source == 1042 || source == 1043) { continue }
         if types[i] == 2205 && (source == 26 || catalog_integer(source)) { continue }
         if types[i] == 26 && (catalog_integer(source) || catalog_oid_alias(source)) { continue }
+        if types[i] == 701 && numeric_type(source) { continue }
         if types[i] == 20 && (source == 21 || source == 23) { continue }
         if types[i] == 23 && source == 21 { continue }
-        fail Diagnostic { code: "42883", position: result.position }
+        fail missing_function(name, result.args, result.position)
     }
     for i in 0..types.len() {
         let arg = std.mem.replace(mut result.args[i], scalar("", 705))
@@ -918,7 +949,10 @@ priv fn catalog_in(data: CatalogData, columns: [CatalogColumn], move lhs: Scalar
 priv fn session_signature(name: str, count: u64) -> Vec<u64> {
     match name {
         "pg_advisory_lock" | "pg_advisory_xact_lock" |
-        "pg_try_advisory_lock" | "pg_try_advisory_xact_lock" => if count == 1 { [20] } else { [] },
+        "pg_try_advisory_lock" | "pg_try_advisory_xact_lock" |
+        "pg_advisory_lock_shared" | "pg_advisory_xact_lock_shared" |
+        "pg_try_advisory_lock_shared" | "pg_try_advisory_xact_lock_shared" =>
+            if count == 1 { [20] } else if count == 2 { [23, 23] } else { [] },
         "current_setting" => if count == 1 { [25] } else { [25,16] },
         "set_config" => [25,25,16],
         "pg_blocking_pids" => [23],

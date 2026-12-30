@@ -30,6 +30,7 @@ priv fn message_level(s: Session) -> str { setting(s, "client_min_messages") ?? 
 
 priv fn show_setting(s: Session, name: str) -> (str, str) fails { Diagnostic } {
     match name {
+        "lock_timeout" | "statement_timeout" => (name.clone(), setting(s, name) ?? "0"),
         "deadlock_timeout" => (name.clone(), setting(s, name) ?? "1s"),
         "application_name" => (name.clone(), s.application_name() ?? ""),
         "datestyle" => ("DateStyle", date_style(s)),
@@ -89,7 +90,7 @@ priv fn normalize_setting(name: str, value: str, current: str) -> str fails { Di
     if name == "role" || name == "session_authorization" || name == "search_path" { return value.clone() }
     let word = std.text.ascii_lower_str(value)
     match name {
-        "deadlock_timeout" => deadlock_interval(value)?,
+        "lock_timeout" | "statement_timeout" | "deadlock_timeout" => timeout_interval(name, value)?,
         "datestyle" => normalize_date_style(value, current)?,
         "default_transaction_isolation" => {
             let _ = isolation_level(word) ?? fail invalid_setting(name, value,
@@ -139,7 +140,7 @@ pub fn startup_setting(name: str, value: str, current: str) -> str fails { Diagn
     match name {
         "application_name" | "datestyle" | "timezone" | "intervalstyle" | "client_encoding" |
         "extra_float_digits" | "client_min_messages" | "standard_conforming_strings" | "search_path" |
-        "default_transaction_isolation" => normalize_setting(name, value, current)?,
+        "lock_timeout" | "statement_timeout" | "default_transaction_isolation" => normalize_setting(name, value, current)?,
         _ => fail Diagnostic { code: "0A000" },
     }
 }
@@ -178,6 +179,7 @@ priv fn config_default(data: CatalogData, name: str) -> str fails { Diagnostic }
         "intervalstyle" => "postgres", "client_min_messages" => "notice",
         "search_path" => "\"$$user\", public", "default_transaction_isolation" => "read committed",
         "standard_conforming_strings" => "on",
+        "lock_timeout" | "statement_timeout" => "0",
         _ => fail Diagnostic { code: "42704" },
     }
 }
@@ -210,25 +212,49 @@ priv fn config_call(data: CatalogData, mut changes: Vec<SettingChange>, function
 }
 
 priv fn deadlock_ms(value: str) -> u64 fails { Diagnostic } {
-    let number = value.clone()
-    let scale = 1i64
-    for (unit, multiple) in [("ms",1i64), ("s",1000), ("min",60000), ("h",3600000), ("d",86400000)] {
-        if value.ends_with(unit) {
-            number = value[..value.len()-unit.len()].clone()
-            scale = multiple
+    timeout_ms("deadlock_timeout", value)?
+}
+
+// Fractional units round to the next smaller unit before conversion to
+// milliseconds. PostgreSQL uses ties-to-even, including for microseconds.
+priv fn timeout_ms(name: str, value: str) -> u64 fails { Diagnostic } {
+    let text = value.trim()
+    let number = text.clone()
+    let factor = "1"
+    let multiple = 1i64
+    for (unit, scale, step) in [("us","0.001",1i64), ("ms","1",1), ("s","1000",1),
+        ("min","60",1000), ("h","60",60000), ("d","24",3600000)] {
+        if text.ends_with(unit) {
+            number = text[..text.len()-unit.len()].trim().clone()
+            factor = scale.clone()
+            multiple = step
             break
         }
     }
-    let n = std.num.parse_i64(number.trim()) ?? fail invalid_setting("deadlock_timeout", value)
-    if n < -2147483648 || n > 2147483647 { fail invalid_setting("deadlock_timeout", value) }
-    if n < 1 || n > 2147483647 / scale {
-        fail Diagnostic { code: "22023", message: "${n * scale} ms is outside the valid range for parameter \"deadlock_timeout\" (1 ms .. 2147483647 ms)" }
+    let range = invalid_setting(name, value, "Value exceeds integer range.", true)
+    let units = "Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\"."
+    let integer: Option<i64> = try std.num.parse_i64(number)
+    let n = if factor == "1" && integer is .Some(parsed) {
+        parsed
+    } else {
+        let .Ok(converted) = try decimal_math(number, factor, "*") else { fail invalid_setting(name, value, units, true) }
+        let amount = decimal_input(converted)?
+        decimal_round(mut amount, 0, false, true)
+        std.num.parse_i64(decimal_output(amount)?) ?? fail range
     }
-    (n * scale).to_u64()
+    if n < -2147483648 || n > 2147483647 { fail range }
+    let ms = n * multiple
+    if ms < -2147483648 || ms > 2147483647 { fail range }
+    let minimum = if name == "deadlock_timeout" { 1i64 } else { 0i64 }
+    if ms < minimum {
+        fail Diagnostic { code: "22023", message: "$ms ms is outside the valid range for parameter \"$name\" ($minimum ms .. 2147483647 ms)" }
+    }
+    ms.to_u64()
 }
 
-priv fn deadlock_interval(value: str) -> str fails { Diagnostic } {
-    let ms = deadlock_ms(value)?
+priv fn timeout_interval(name: str, value: str) -> str fails { Diagnostic } {
+    let ms = timeout_ms(name, value)?
+    if ms == 0 { return "0" }
     for (unit, multiple) in [("d",86400000u64), ("h",3600000), ("min",60000), ("s",1000)] {
         if ms % multiple == 0 { return "${ms / multiple}$unit" }
     }

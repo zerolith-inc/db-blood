@@ -11,6 +11,7 @@ priv fn session_zone(s: Session) -> str { setting(s, "timezone") ?? "UTC" }
 priv fn typed_field(oid: u64, modifier: i64) -> catalog.Field {
     let length = if modifier >= 4 { (modifier - 4).to_u32() } else { 0u32 }
     match oid {
+        26 => .{ name: "", kind: .Bigint, stored_oid: 26 },
         1700 => .{ name: "", kind: .TextC, numeric: .Some(modifier) },
         1043 => .{ name: "", kind: .Varchar(length) },
         1042 => .{ name: "", kind: .Varchar(length), stored_oid: 1042 },
@@ -108,13 +109,56 @@ priv fn order_json(mut out: Vec<u8>, node: std.json.Value, root: bool = false) f
     }
 }
 
+priv fn no_default_opclass(oid: u64) -> Option<str> {
+    let base = if catalog.element_type(oid) != 0 { catalog.element_type(oid) } else { oid }
+    match base { 600 => .Some("point"), 601 => .Some("lseg"), 602 => .Some("path"), _ => .None }
+}
+
+priv fn require_default_equality(oid: u64, position: i32 = 0) fails { Diagnostic } {
+    if no_default_opclass(oid) is .Some(name) {
+        fail Diagnostic { code: "42883", position, message: "could not identify an equality operator for type $name" }
+    }
+}
+
+priv fn require_default_ordering(oid: u64, position: i32 = 0) fails { Diagnostic } {
+    if no_default_opclass(oid) is .Some(name) {
+        fail Diagnostic { code: "42883", position, message: "could not identify an ordering operator for type $name" }
+    }
+}
+
+priv fn require_default_comparison(oid: u64, position: i32 = 0) fails { Diagnostic } {
+    if no_default_opclass(oid) is .Some(name) {
+        fail Diagnostic { code: "42883", position, message: "could not identify a comparison function for type $name" }
+    }
+}
+
+priv fn check_index_opclass(field: catalog.Field, method: str) fails { Diagnostic } {
+    let oid = field_oid(field)
+    if oid == 600 || oid == 601 || oid == 602 {
+        let label = if oid == 600 { "point" } else if oid == 601 { "lseg" } else { "path" }
+        fail Diagnostic {
+            code: "42704",
+            message: "data type $label has no default operator class for access method \"$method\"",
+            hint: "You must specify an operator class for the index or define a default operator class for the data type.",
+        }
+    }
+}
+
 // Compare elements first, with NULL above every value and a prefix below
 // the longer array, and only then the number of dimensions and the bounds.
 priv fn order_array(element: u64, raw: str) -> str fails { Diagnostic } {
+    require_default_comparison(element)?
     let array = stored_array(raw)?
     let out: Vec<u8> = []
     for item in array.cells {
-        if item == "n" { out.push('2') } else { out.push('1'); order_part(mut out, order_text(element, item[1..].clone())?) }
+        if item == "n" { out.push('2') }
+        else {
+            out.push('1')
+            let cell = item[1..].clone()
+            let key = if catalog_integer(element) { biased(std.num.parse_i64(cell) ?? fail Diagnostic { code: "22P02" }) }
+                else { order_text(element, cell)? }
+            order_part(mut out, key)
+        }
     }
     out.push('0')
     order_count(mut out, array.bounds.len())
@@ -127,7 +171,17 @@ priv fn order_array(element: u64, raw: str) -> str fails { Diagnostic } {
 priv fn order_text(oid: u64, text: str) -> str fails { Diagnostic } {
     let element = catalog.element_type(oid)
     if element != 0 { return order_array(element, text)? }
+    if oid == 26 || catalog_oid_alias(oid) { return biased(std.num.parse_i64(text) ?? fail Diagnostic { code: "22P02" }) }
     match oid {
+        30 => {
+            let out: Vec<u8> = []
+            let parts: Vec<str> = if text.is_empty() { [] } else { text.split(" ") }
+            order_count(mut out, parts.len())
+            for part in parts { out.push_str(biased(std.num.parse_i64(part) ?? fail Diagnostic { code: "22P02" })) }
+            std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
+        },
+        600 => fail Diagnostic { code: "42883", message: "could not identify a comparison function for type point" },
+        602 => biased(path_points(text) ?? fail Diagnostic { code: "22P02" }),
         3802 => {
             let out: Vec<u8> = []
             order_json(mut out, json_input(text)?, true)?
@@ -165,7 +219,7 @@ priv fn key_cells(table: catalog.Table, values: [keys.Value], first: u64, tail: 
 // PostgreSQL's implicit and assignment casts between the supported types.
 // Assignment to a string type uses the source's output function.
 priv fn assignable(source: u64, oid: u64) -> bool {
-    if source == oid || source == 705 { return true }
+    if source == oid || source == 705 || (oid == 26 && catalog_integer(source)) { return true }
     let element = catalog.element_type(oid)
     if element != 0 {
         // Each element follows the same rule as a value of its own.
@@ -268,7 +322,7 @@ priv fn assign_cell(field: catalog.Field, source: u64, value: Option<str>, zone:
         return .Text(array_pack(move array))
     }
     if field.numeric is .Some(modifier) { return .Text(decimal_cast(text, modifier, 0)?) }
-    if !custom_field(field) || oid == 21 { return bounded(field.kind, convert(field.kind, .String(text), position)?)? }
+    if !custom_field(field) || oid == 21 || oid == 26 { return bounded(field.kind, convert(field.kind, .String(text), position)?)? }
     if field.kind is .Varchar(n) && n > 0 {
         let .Text(fitted) = bounded(field.kind, .Text(text)) ?? fail Diagnostic {
             code: "22001", message: "value too long for type character($n)",
@@ -282,6 +336,7 @@ priv fn assign_cell(field: catalog.Field, source: u64, value: Option<str>, zone:
 // A value read from outside the executor must already have the stored form.
 priv fn stored_form(field: catalog.Field, value: keys.Value) -> bool {
     if !custom_field(field) || value is .Null { return true }
+    if field.stored_oid == 26 { return value is .Bigint(n) && n >= 0 && n <= 4294967295 }
     if field.stored_oid == 21 { return value is .Int4(n) && n.to_i16().to_i32() == n }
     let .Text(text) = value else { return false }
     let .Some(item) = element_field(field) else { return (try assign_cell(field, 705, .Some(text.clone()), "UTC", 0)) == .Ok(value.clone()) }
@@ -349,6 +404,13 @@ priv fn typed_filter(pos: u64, field: catalog.Field, operand: parser.Literal, op
     comparison: i32, mut params: Parameters) -> RowFilter fails { Diagnostic } {
     let oid = field_oid(field)
     let (source, value) = typed_operand(operand, mut params, oid, location, comparison)?
+    if oid == 600 || (oid == 601 && op is .AtLeast) {
+        fail Diagnostic { code: if oid == 600 { "42883" } else { "0A000" }, position: comparison }
+    }
+    if oid == 26 {
+        if !assignable(source, oid) { fail Diagnostic { code: "42883", position: comparison } }
+        return .Column(pos, oid, assign_cell(field, source, value, params.time_zone, location)?, op)
+    }
     let numbers = numeric_type(source) && numeric_type(oid)
     let strings = oid == 1042 && (source == 25 || source == 1043)
     let instants = (oid == 1114 || oid == 1184) && (source == 1082 || source == 1114 || source == 1184)
@@ -421,6 +483,8 @@ priv fn type_names(oid: u64) -> (str, str) fails { catalog.Error } {
         return ("$name[]", "_$label")
     }
     match oid {
+        26 => ("oid", "oid"), 30 => ("oidvector", "oidvector"), 600 => ("point", "point"), 601 => ("lseg", "lseg"), 602 => ("path", "path"),
+        829 => ("macaddr", "macaddr"),
         16 => ("boolean", "bool"), 17 => ("bytea", "bytea"), 19 => ("name", "name"), 20 => ("bigint", "int8"),
         21 => ("smallint", "int2"), 23 => ("integer", "int4"), 25 => ("text", "text"), 700 => ("real", "float4"),
         701 => ("double precision", "float8"), 1042 => ("character", "bpchar"), 1043 => ("character varying", "varchar"),
@@ -447,7 +511,7 @@ priv fn type_label(field: catalog.Field) -> str fails { catalog.Error } {
 priv fn numeric_scale(modifier: i64) -> i64 { (((modifier - 4) & 2047) ^ 1024) - 1024 }
 
 priv fn custom_type(oid: u64) -> bool {
-    match oid { 700 | 701 | 1042 | 1700 | 2950 | 3802 => true, _ => temporal_type(oid) || catalog.element_type(oid) != 0 }
+    match oid { 30 | 600 | 601 | 602 | 829 | 700 | 701 | 1042 | 1700 | 2950 | 3802 => true, _ => temporal_type(oid) || catalog.element_type(oid) != 0 }
 }
 
 // pg_get_expr prints the folded constant with its type.

@@ -97,6 +97,8 @@ impl.Bind(ref.invariant("lock_compatibility")) {
         impl.file("pkg/transactions/allocation_tests.blood", purpose = "Exercise counter reservation waits, deadlock, cancellation and concurrent shared holders."),
         impl.file("formal/SavepointWaiters.tla", purpose = "Distinguish row queue priority from top-level XID waits through RELEASE and ROLLBACK TO."),
         impl.file("formal/SavepointWaiters.cfg", purpose = "Check queue order, surviving rows, wait lifetime and schedule reachability."),
+        impl.file("formal/TupleLockChain.tla", purpose = "Model bounded tuple update-chain locking, FOR KEY SHARE snapshot retention across non-key updates, EvalPlanQual vs 40001 resolution and post-commit lock protection."),
+        impl.file("formal/TupleLockChain.cfg", purpose = "Check lock exclusion, snapshot retention, conflicting-update resolution, writer-abort recovery and surviving lock protection."),
         impl.file("pkg/transactions/conflict_tests.blood", purpose = "Keep both waiters ordered when a released write commits."),
         impl.file("pkg/locks/modes_tests.blood", purpose = "Exercise all 80 ordered mode pairs and independent branch and object namespaces."),
         impl.file("pkg/locks/manager_tests.blood", purpose = "Check queue priority, upgrades, cancellation and deadlock handling."),

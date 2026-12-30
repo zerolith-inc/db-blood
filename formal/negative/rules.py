@@ -252,6 +252,18 @@ RULES = [
     ("NamedBindings", "    /\\ pin' = [pin EXCEPT ![p] = 0]\n    /\\ UNCHANGED <<plan,head,bound>>",
      "    /\\ pin' = Empty\n    /\\ UNCHANGED <<plan,head,bound>>", "Independent"),
     ("NamedBindings", "[bound EXCEPT ![p] = Vacant]", "bound", "Closed"),
+    ("TupleLockChain", "ELSE IF ~ChainConflicts(mode, lSnapRow, head)\n               THEN /\\ lState' = \"locked\"\n                    /\\ lObserved' = lSnapRow",
+     "ELSE IF ~ChainConflicts(mode, lSnapRow, head)\n               THEN /\\ lState' = \"locked\"\n                    /\\ lObserved' = head", "KeyShareSnapshotRetention"),
+    ("TupleLockChain", "ELSE IF ~ChainConflicts(mode, lSnapRow, head)\n               THEN /\\ lState' = \"locked\"\n                    /\\ lObserved' = lSnapRow",
+     "ELSE IF ~ChainConflicts(mode, lSnapRow, head) /\\ level = \"RC\"\n               THEN /\\ lState' = \"locked\"\n                    /\\ lObserved' = lSnapRow", "KeyShareSnapshotRetention"),
+    ("TupleLockChain", "ELSE IF level \\in {\"RR\", \"S\"}\n                    THEN /\\ lState' = \"aborted_40001\"",
+     "ELSE IF FALSE /\\ level \\in {\"RR\", \"S\"}\n                    THEN /\\ lState' = \"aborted_40001\"", "ConflictingUpdateResolution"),
+    ("TupleLockChain", "ELSE IF level \\in {\"RR\", \"S\"}\n                    THEN /\\ lState' = \"aborted_40001\"",
+     "ELSE IF level \\in {\"RC\", \"RR\", \"S\"}\n                    THEN /\\ lState' = \"aborted_40001\"", "ConflictingUpdateResolution"),
+    ("TupleLockChain", "~(wState = \"active\" /\\ ConflictsWithWrite(mode, wLock))",
+     "TRUE", "LockExclusion"),
+    ("TupleLockChain", "w2Blocked' = ConflictsWithWrite(mode, reqLock)",
+     "w2Blocked' = FALSE", "TraversedLockProtectsSuccessor"),
 ]
 
 
@@ -323,7 +335,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) < 209 or len({r[0] for r in RULES}) < 38:
+    if len(RULES) < 215 or len({r[0] for r in RULES}) < 39:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

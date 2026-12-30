@@ -239,38 +239,62 @@ priv fn remove_sequence(mut e: transactions.Engine, tx: u64, name: str)
 
 // A dependent view disappears. A referencing table survives and loses
 // just its FK. Neither blocks RESTRICT if it is itself an explicit target.
-priv fn drop_dependents(mut e: transactions.Engine, s: Session, names: Vec<str>, cascade: bool)
+priv fn drop_dependents(mut e: transactions.Engine, s: Session, names: Vec<str>, cascade: bool, target_temporary: bool = false)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if names.is_empty() { return }
     let tx = s.tx
     let group = catalog.tables()
-    for entry in e.reference_rows(tx, group.lower, group.upper)? {
-        let bytes = entry.value ?? fail catalog.Error.Corrupt
-        if bytes.is_empty() { continue }
-        let child = catalog.decode(bytes)?
-        if names.contains(child.name) { continue }
-        if !names.contains(child.view) && !(child.reference is .Some(fk) && names.contains(fk.parent)) { continue }
-        e.reference_lock(tx, entry.key, .TableAccessExclusive)?
-        let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
-        if current.is_empty() { continue }
-        let table = catalog.decode(current)?
-        let view = names.contains(table.view)
-        if !view && !(table.reference is .Some(fk) && names.contains(fk.parent)) { continue }
-        if !cascade { fail Diagnostic { code: "2BP01" } }
-        if in_use(s, table.name, false) { fail Diagnostic { code: "55006" } }
-        check_pending_references(s, table.name)?
-        if view { remove_table(mut e, tx, table)? }
-        else {
-            table.reference = .None
-            put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+    if !target_temporary {
+        let dropped_views: Vec<str> = []
+        e.use_temporary(tx, false)?
+        for entry in e.reference_rows(tx, group.lower, group.upper)? {
+            let bytes = entry.value ?? fail catalog.Error.Corrupt
+            if bytes.is_empty() { continue }
+            let child = catalog.decode(bytes)?
+            if names.contains(child.name) { continue }
+            if !view_depends_any(child, names, false) && !(child.reference is .Some(fk) && names.contains(fk.parent)) { continue }
+            e.reference_lock(tx, entry.key, .TableAccessExclusive)?
+            let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
+            if current.is_empty() { continue }
+            let table = catalog.decode(current)?
+            let view = view_depends_any(table, names, false)
+            if !view && !(table.reference is .Some(fk) && names.contains(fk.parent)) { continue }
+            if !cascade { fail Diagnostic { code: "2BP01" } }
+            if in_use(s, table.name, false) { fail Diagnostic { code: "55006" } }
+            check_pending_references(s, table.name)?
+            if view {
+                dropped_views.push(table.name.clone())
+                remove_table(mut e, tx, table)?
+            } else {
+                table.reference = .None
+                put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+            }
         }
+        if !dropped_views.is_empty() { drop_dependents(mut e, s, dropped_views, cascade, false)? }
     }
+    let dropped_temp_views: Vec<str> = []
+    e.use_temporary(tx, true)?
+    for entry in e.scan(tx, group.lower, group.upper)? {
+        let bytes = entry.value ?? { e.use_temporary(tx, target_temporary)?; fail catalog.Error.Corrupt }
+        if bytes.is_empty() { continue }
+        let table = catalog.decode(bytes)?
+        if target_temporary && names.contains(table.name) { continue }
+        if !view_depends_any(table, names, target_temporary) { continue }
+        if !cascade { e.use_temporary(tx, target_temporary)?; fail Diagnostic { code: "2BP01" } }
+        if in_use(s, table.name, true) { e.use_temporary(tx, target_temporary)?; fail Diagnostic { code: "55006" } }
+        put(mut e, tx, catalog.temporary_action(table.name)?, .None)?
+        dropped_temp_views.push(table.name.clone())
+        remove_table(mut e, tx, table)?
+    }
+    e.use_temporary(tx, target_temporary)?
+    if !dropped_temp_views.is_empty() { drop_dependents(mut e, s, dropped_temp_views, cascade, true)? }
 }
 
 priv fn remove_drop_tables(mut e: transactions.Engine, s: Session, names: Vec<str>, temporary: bool, cascade: bool)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
-    if !temporary { drop_dependents(mut e, s, names, cascade)? }
+    drop_dependents(mut e, s, names, cascade, temporary)?
+    e.use_temporary(tx, temporary)?
     for name in names {
         if in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
         if temporary { put(mut e, tx, catalog.temporary_action(name)?, .None)? }
@@ -301,7 +325,7 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
             if names.is_empty() && owned.is_empty() { continue }
             e.use_temporary(tx, temporary)?
             if cmd.tag == "DROP INDEX" {
-                for name in names { drop_index(mut e, s, name, temporary)? }
+                for name in names { drop_index(mut e, s, name, temporary, cmd.cascade)? }
             } else if cmd.tag == "DROP SEQUENCE" {
                 for (owner, seq_name) in owned { drop_owned_sequence(mut e, s, owner, seq_name, temporary, cmd.cascade)? }
                 for name in names { remove_sequence(mut e, tx, name)? }

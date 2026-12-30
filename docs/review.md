@@ -41,7 +41,9 @@ If the previous result is available and the base tree, request and review code m
 
 ## Maintainer operations
 
-Assign the `nix` runner label to Linux x64 workers provisioned for the engine, models and extended verification groups. Leave it off shared builders where concurrent disk writes cause test timeouts. Evidence collection and the Rust reference job can use either Linux pool.
+In public repositories, GitHub [blocks `pull_request_target` by default](https://github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/). Scope an active Actions event policy to `.github/workflows/review.yml` alone and allow both `pull_request_target` and `workflow_dispatch`. If automatic reviews report `startup_failure` while manual reviews work, check the policy in Settings → Actions → Policies. Keep the checkout on trusted `main` and read PR objects only as data.
+
+Assign the `nix` runner label to Linux x64 workers provisioned for the engine, models and extended verification groups. Leave it off shared builders where concurrent disk writes cause test timeouts. Assign `cloud-builder` to the shared Linux x64 Nix workers that run the base evidence comparison and the short independent suite. Final evidence collection and the Rust reference job can use either Linux pool.
 
 Assign `db-ci` to trusted self-hosted Linux x64 and Apple Silicon macOS runners that can run the pinned `review` shell. They share the review queue, so Linux runners can take new reviews while a Mac sleeps. The Blood build and database tests still require Linux x64.
 

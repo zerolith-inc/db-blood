@@ -155,6 +155,7 @@ priv enum CopyKind { Text, Csv, Binary }
 priv enum CopyHeader { None, Skip, Match }
 
 priv struct CopyFormat {
+    force_all: bool = false, force_names: Vec<str> = [],
     kind: CopyKind = .Text, delimiter: u8 = 9, null: str = "\\N", header: CopyHeader = .None, quote: u8 = 34, escape: u8 = 34,
 }
 
@@ -187,9 +188,25 @@ priv fn copy_format(options: [(str, Option<str>)], from: bool) -> CopyFormat fai
             "encoding" => match std.text.ascii_lower_str(value ?? "") { "utf8" | "utf-8" | "unicode" => {}, _ => fail Diagnostic { code: "0A000" } },
             "freeze" => if copy_flag(value) != .Some(false) { fail Diagnostic { code: "0A000" } },
             "on_error" => if value != .Some("stop") { fail Diagnostic { code: "0A000" } },
-            "force_quote" | "force_not_null" | "force_null" | "default" | "log_verbosity" | "reject_limit" => fail Diagnostic { code: "0A000" },
+            "force_quote" => {
+                let raw = value ?? fail Diagnostic { code: "42601" }
+                if raw == "*" { format.force_all = true }
+                else {
+                    let list = std.json.Value.parse(raw) ?? fail Diagnostic { code: "42601" }
+                    if !list.is_array() || list.len() == 0 { fail Diagnostic { code: "42601" } }
+                    for i in 0..list.len() {
+                        let .Ok(col) = try { attribute(list.at(i)?.get("String")?, "sval")? } else { fail Diagnostic { code: "42601" } }
+                        format.force_names.push(col)
+                    }
+                }
+            },
+            "force_not_null" | "force_null" | "default" | "log_verbosity" | "reject_limit" => fail Diagnostic { code: "0A000" },
             _ => fail Diagnostic { code: "42601" },
         }
+    }
+    if given.contains("force_quote") {
+        if format.kind != .Csv { fail Diagnostic { code: "0A000", message: "COPY FORCE_QUOTE requires CSV mode" } }
+        if from { fail Diagnostic { code: "0A000", message: "COPY FORCE_QUOTE cannot be used with COPY FROM" } }
     }
     if format.kind == .Binary {
         if given.contains("delimiter") || given.contains("null") { fail Diagnostic { code: "42601" } }
@@ -319,6 +336,12 @@ priv fn copy_table(mut e: transactions.Engine, s: Session, now: u64, table: cata
     let access = row_access(mut e, s, table, if from { "insert" } else { "select" }, false, schema.is_empty(), at.relation)?
     if !from {
         if format.kind == .Binary { fetch.formats = [1] }
+        for name in format.force_names {
+            let .Ok(pos) = try column(table, name, 0) else {
+                fail Diagnostic { code: "42703", message: "column \"$name\" of relation \"${local_name(table.name)}\" does not exist" }
+            }
+            if !positions.contains(pos) { fail Diagnostic { code: "42P10", message: "FORCE_QUOTE column \"$name\" not referenced by COPY" } }
+        }
         fetch.sources = positions.clone()
         fetch.data = records(mut e, tx, table, .All, .Heap, .Constant, access)?
         return copy_output(format, take_rows(mut fetch, row_fields(table, 0, positions))?)?
@@ -374,8 +397,8 @@ priv fn text_escape(mut out: Vec<u8>, text: str, delimiter: u8) {
 }
 
 // Quote only what a reader could mistake for something else.
-priv fn csv_escape(mut out: Vec<u8>, text: str, format: CopyFormat, alone: bool) {
-    let quote = text == format.null || (alone && text == "\\.")
+priv fn csv_escape(mut out: Vec<u8>, text: str, format: CopyFormat, alone: bool, force: bool) {
+    let quote = force || text == format.null || (alone && text == "\\.")
     let bytes: [u8] = text
     for byte in bytes { if byte == format.delimiter || byte == format.quote || byte == '\n' || byte == '\r' { quote = true } }
     if !quote { out.push_str(text); return }
@@ -403,30 +426,38 @@ priv fn copy_output(format: CopyFormat, move result: Output) -> Output fails { D
         return .CopyOut { tag: "COPY ${rows.len()}", binary: true, width: fields.len(), data: move data }
     }
     let .Rows { fields, rows, .. } = move result else { fail catalog.Error.Corrupt }
+    let forced: Set<u64> = Set.new()
+    for name in format.force_names {
+        let pos = for i in 0..fields.len() { if fields[i].name == name { break i } } else {
+            fail Diagnostic { code: "42703", message: "column \"$name\" does not exist" }
+        }
+        if !forced.insert(pos) { fail Diagnostic { code: "42701", message: "column \"$name\" specified more than once" } }
+    }
     if format.header != .None {
         let names: Vec<Option<str>> = []
         for field in fields { names.push(.Some(field.name.clone())) }
         data.push(copy_text_row(format, names, [])?)
     }
     for row in rows {
-        data.push(copy_text_row(format, row, fields)?)
+        data.push(copy_text_row(format, row, fields, forced)?)
     }
     .CopyOut { tag: "COPY ${rows.len()}", binary: false, width: fields.len(), data: move data }
 }
 
-priv fn copy_escape(mut out: Vec<u8>, text: str, format: CopyFormat, alone: bool) {
-    if format.kind == .Csv { csv_escape(mut out, text, format, alone) }
+priv fn copy_escape(mut out: Vec<u8>, text: str, format: CopyFormat, alone: bool, force: bool) {
+    if format.kind == .Csv { csv_escape(mut out, text, format, alone, force) }
     else { text_escape(mut out, text, format.delimiter) }
 }
 
-priv fn copy_text_row(format: CopyFormat, cells: [Option<str>], fields: [Field]) -> Vec<u8> fails { Diagnostic } {
+priv fn copy_text_row(format: CopyFormat, cells: [Option<str>], fields: [Field], forced: Set<u64> = Set.new()) -> Vec<u8> fails { Diagnostic } {
     let out: Vec<u8> = []
     for i in 0..cells.len {
         if i > 0 { out.push(format.delimiter) }
         let .Some(text) = cells[i] else { out.push_str(format.null); continue }
+        let force = !fields.is_empty() && (format.force_all || forced.contains(i))
         if !fields.is_empty() && catalog.element_type(fields[i].oid) != 0 {
-            copy_escape(mut out, array_output(text)?, format, cells.len == 1)
-        } else { copy_escape(mut out, text, format, cells.len == 1) }
+            copy_escape(mut out, array_output(text)?, format, cells.len == 1, force)
+        } else { copy_escape(mut out, text, format, cells.len == 1, force) }
     }
     out.push('\n')
     out
