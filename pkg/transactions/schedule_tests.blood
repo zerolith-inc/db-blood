@@ -23,24 +23,84 @@ test "schedule revision skips only contiguous data publications" {
     }
 }
 
+priv struct BatchSyncState {
+    syncs: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    fail_before: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+}
+
+priv fn release_batch_state(move state: std.sync.Shared<BatchSyncState>) {
+    std.sync.Shared.release(move state)
+}
+
+priv layer BatchSyncProbe(
+    move state: std.sync.Shared<BatchSyncState>
+): commit.Events {
+    defer release_batch_state(move state)
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "before" && (state.with { s => s.fail_before.load(.Acquire) }) {
+            fail std.sys.io(.Invalid, "injected group write failure")
+        }
+        if stage == "wal_synced" {
+            state.with { s => let _ = s.syncs.fetch_add(1, .AcqRel) }
+        }
+    }
+}
+
 @tag("native")
-test "group commit batches multi-transaction writes and recovers atomically across crash" {
-    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+test "commit_batch withholds visibility until one durable WAL sync and recovers atomically across crash" {
+    let state = std.sync.Shared.new(BatchSyncState {})
+    defer std.sync.Shared.release(move state)
+    provide { std.sim.SimDisk, std.sys.SimFs, BatchSyncProbe(move state.share()) } {
         std.sys.Fs.make_dir_all("data")?
         {
             let e = open_store(.Create)?
             defer Engine.close(move e)
-            e.begin_group_commit()
+            let items: Vec<CommitItem> = []
             for k in 1u64..5 {
                 let tx = e.begin_at(0, .ReadCommitted, false, 10)?
                 e.start_at(tx, 10)?
                 put(mut e, tx, k.to_u8(), (k * 10).to_u8())?
                 e.end_statement(tx)?
-                assert e.commit_tx(tx, 10)? == .Published(k)
+                items.push(.{ id: tx })
             }
-            assert e.staged_commits() == 4
-            e.flush_group_commit()?
-            assert e.staged_commits() == 0
+            // No staged transaction is visible in memory before commit_batch syncs the WAL.
+            let probe_reader = e.begin_at(0, .ReadCommitted, true, 10)?
+            e.start_at(probe_reader, 10)?
+            for k in 1u64..5 {
+                assert e.get(probe_reader, [k.to_u8()])?.is_none()
+            }
+            e.abort(probe_reader)?
+            let before_syncs = state.with { s => s.syncs.load(.Acquire) }
+            let base_rev = e.schedule_revision(10)?
+            let outcomes = e.commit_batch(10, items)?
+            assert (state.with { s => s.syncs.load(.Acquire) }) == before_syncs + 1
+            assert outcomes == [
+                .Ok(.Published(1)),
+                .Ok(.Published(2)),
+                .Ok(.Published(3)),
+                .Ok(.Published(4)),
+            ]
+            assert e.schedule_revision(10)? == base_rev
+
+            // A failed WAL flush publishes nothing in memory and nothing on disk.
+            let doomed: Vec<CommitItem> = []
+            for k in 5u64..7 {
+                let tx = e.begin_at(0, .ReadCommitted, false, 10)?
+                e.start_at(tx, 10)?
+                put(mut e, tx, k.to_u8(), (k * 10).to_u8())?
+                e.end_statement(tx)?
+                doomed.push(.{ id: tx })
+            }
+            state.with { s => s.fail_before.store(true, .Release) }
+            let failed = try {
+                let _ = e.commit_batch(10, doomed)?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+                _ => ?,
+            }
+            assert failed
+            state.with { s => s.fail_before.store(false, .Release) }
         }
         std.sim.Disk.crash(0)
         let e = open_store(.Recover)?
@@ -49,6 +109,9 @@ test "group commit batches multi-transaction writes and recovers atomically acro
         e.start_at(tx, 11)?
         for k in 1u64..5 {
             assert e.get(tx, [k.to_u8()])? == .Some([(k * 10).to_u8()])
+        }
+        for k in 5u64..7 {
+            assert e.get(tx, [k.to_u8()])?.is_none()
         }
         e.abort(tx)?
     }

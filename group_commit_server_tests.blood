@@ -265,27 +265,71 @@ priv fn run_test_clients(
     defer std.sys.Net.close_quiet(move a.fd)
     let b = connect_sql(port, password, salt_b64, iterations)?
     defer std.sys.Net.close_quiet(move b.fd)
+    let c = connect_sql(port, password, salt_b64, iterations)?
+    defer std.sys.Net.close_quiet(move c.fd)
+    let d = connect_sql(port, password, salt_b64, iterations)?
+    defer std.sys.Net.close_quiet(move d.fd)
 
     send_query_frame(a.fd, "CREATE TABLE ctl_gate(id bigint PRIMARY KEY, v bigint); INSERT INTO ctl_gate VALUES (1, 0); CREATE TABLE items(id bigint PRIMARY KEY, tag text); CREATE INDEX items_tag_idx ON items(tag)")?
     let .Ok(created_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "create tags") }
     assert created_tags == ["CREATE TABLE", "INSERT 0 1", "CREATE TABLE", "CREATE INDEX"]
 
-    // 1. Two concurrent SQL client writes share a single WAL durability sync.
-    stage_concurrent_pair(
-        mut ctl,
-        a.fd, "INSERT INTO items VALUES (1, 'alpha')",
-        b.fd, "INSERT INTO items VALUES (2, 'beta')",
-        entered_ch, release_ch, probe, false, false
-    )?
+    // 1. Four concurrent SQL client writes share a single WAL durability sync.
+    let before_group = probe.with { s => s.wal_syncs.load(.Acquire) }
+    probe.with { s => s.gate_arm.store(true, .Release) }
+    send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
+    let _ = try entered_ch.recv()
+    send_query_frame(a.fd, "INSERT INTO items VALUES (1, 'alpha')")?
+    send_query_frame(b.fd, "INSERT INTO items VALUES (2, 'beta')")?
+    send_query_frame(c.fd, "INSERT INTO items VALUES (5, 'gamma')")?
+    send_query_frame(d.fd, "INSERT INTO items VALUES (6, 'delta')")?
+    let _ = release_ch.send(())
+    let _ = read_until_ready(mut ctl)?
     let .Ok(a_ins) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "insert a") }
     let .Ok(b_ins) = try command_tags(read_until_ready(mut b)?) else { fail std.sys.io(.Invalid, "insert b") }
+    let .Ok(c_ins) = try command_tags(read_until_ready(mut c)?) else { fail std.sys.io(.Invalid, "insert c") }
+    let .Ok(d_ins) = try command_tags(read_until_ready(mut d)?) else { fail std.sys.io(.Invalid, "insert d") }
     assert a_ins == ["INSERT 0 1"]
     assert b_ins == ["INSERT 0 1"]
-    // Setup (1 sync) + ctl_gate step 1 (1 sync) + shared A+B group (1 sync) = 3 total syncs,
-    // whereas ungrouped A and B would have required 4 total syncs.
-    assert (probe.with { s => s.wal_syncs.load(.Acquire) }) == 3
+    assert c_ins == ["INSERT 0 1"]
+    assert d_ins == ["INSERT 0 1"]
+    // ctl_gate step 1 (1 sync) + shared A+B+C+D group (1 sync) = +2 syncs (vs +5 ungrouped).
+    assert (probe.with { s => s.wal_syncs.load(.Acquire) }) == before_group + 2
 
-    // 2. A CancelRequest arriving during A's execution cancels B's queued UPDATE before it runs.
+    // 2. Concurrent conflicting primary-key writers serialize through lock handoff:
+    // the winner commits durably first, and the contender wakes to observe 23505.
+    stage_concurrent_pair(
+        mut ctl,
+        a.fd, "INSERT INTO items VALUES (10, 'winner')",
+        b.fd, "INSERT INTO items VALUES (10, 'contender')",
+        entered_ch, release_ch, probe, false, false
+    )?
+    let a_conflict_frames = read_until_ready(mut a)?
+    let b_conflict_frames = read_until_ready(mut b)?
+    let .Ok(a_conflict_tags) = try command_tags(a_conflict_frames) else { fail std.sys.io(.Invalid, "conflict a") }
+    assert a_conflict_tags == ["INSERT 0 1"]
+    assert sqlstate_of(b_conflict_frames) == .Some("23505")
+
+    // 3. A writer queued ahead of read-only SELECT clients flushes without read-only delay,
+    // and the queued SELECT clients observe a consistent durable state.
+    let before_fair = probe.with { s => s.wal_syncs.load(.Acquire) }
+    probe.with { s => s.gate_arm.store(true, .Release) }
+    send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
+    let _ = try entered_ch.recv()
+    send_query_frame(a.fd, "UPDATE items SET tag = 'gamma_2' WHERE id = 5")?
+    send_query_frame(c.fd, "SELECT id FROM items WHERE id = 2")?
+    send_query_frame(d.fd, "SELECT id FROM items WHERE id = 6")?
+    let _ = release_ch.send(())
+    let _ = read_until_ready(mut ctl)?
+    let .Ok(a_fair) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "fair a") }
+    let .Ok(c_sel) = try command_tags(read_until_ready(mut c)?) else { fail std.sys.io(.Invalid, "select c") }
+    let .Ok(d_sel) = try command_tags(read_until_ready(mut d)?) else { fail std.sys.io(.Invalid, "select d") }
+    assert a_fair == ["UPDATE 1"]
+    assert c_sel == ["SELECT 1"]
+    assert d_sel == ["SELECT 1"]
+    assert (probe.with { s => s.wal_syncs.load(.Acquire) }) == before_fair + 2
+
+    // 4. A CancelRequest arriving during A's execution cancels B's queued UPDATE before it runs.
     // A's explicit COMMIT flushes mid-query (firing cancel_armed while A is still in service_frame),
     // and A's trailing UPDATE stages 1 group commit so the loop reaches the inter-client poll guard.
     probe.with { s =>
@@ -302,7 +346,7 @@ priv fn run_test_clients(
     assert a_upd == ["BEGIN", "UPDATE 1", "COMMIT", "UPDATE 1"]
     assert sqlstate_of(read_until_ready(mut b)?) == .Some("57014")
 
-    // 3. If the shared WAL flush fails, neither client socket receives an acknowledgment.
+    // 5. If the shared WAL flush fails, neither client socket receives an acknowledgment.
     stage_concurrent_pair(
         mut ctl,
         a.fd, "INSERT INTO items VALUES (3, 'unflushed_a')",
@@ -379,7 +423,7 @@ test "server batches concurrent SQL commits under one sync, withholds acks on fl
             }
         }
 
-        // 4. Reopen after the aborted group flush: committed rows and secondary indexes match the acknowledged prefix.
+        // 6. Reopen after the aborted group flush: committed rows and secondary indexes match the acknowledged prefix.
         provide { commit.Silent } {
             let recovered = host.Local.open_profile(root, .Local)?
             defer host.Local.close(move recovered)
@@ -388,7 +432,13 @@ test "server batches concurrent SQL commits under one sync, withholds acks on fl
             let s = executor.Session.new(0)
             let heap = s.query(mut recovered.engine, now, "SELECT id, tag FROM items ORDER BY id")?
             let .Rows { rows: heap_rows, .. } = heap.results[0] else { assert false; return }
-            assert heap_rows == [[.Some("1"), .Some("alpha_2")], [.Some("2"), .Some("beta")]]
+            assert heap_rows == [
+                [.Some("1"), .Some("alpha_2")],
+                [.Some("2"), .Some("beta")],
+                [.Some("5"), .Some("gamma_2")],
+                [.Some("6"), .Some("delta")],
+                [.Some("10"), .Some("winner")],
+            ]
 
             let idx = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'alpha_2'")?
             let .Rows { rows: idx_rows, .. } = idx.results[0] else { assert false; return }
@@ -397,6 +447,14 @@ test "server batches concurrent SQL commits under one sync, withholds acks on fl
             let idx_kept = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'beta'")?
             let .Rows { rows: kept_rows, .. } = idx_kept.results[0] else { assert false; return }
             assert kept_rows == [[.Some("2")]]
+
+            let idx_gamma = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'gamma_2'")?
+            let .Rows { rows: gamma_rows, .. } = idx_gamma.results[0] else { assert false; return }
+            assert gamma_rows == [[.Some("5")]]
+
+            let idx_winner = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'winner'")?
+            let .Rows { rows: winner_rows, .. } = idx_winner.results[0] else { assert false; return }
+            assert winner_rows == [[.Some("10")]]
 
             let idx_cancelled = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE tag = 'beta_cancelled'")?
             let .Rows { rows: cancelled_rows, .. } = idx_cancelled.results[0] else { assert false; return }

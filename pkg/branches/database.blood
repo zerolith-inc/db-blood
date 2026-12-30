@@ -27,8 +27,6 @@ pub linear struct Database {
     priv deadlines: Deadlines,
     priv instance: u64,
     priv live_generation: u64 = 0,
-    priv batching: bool = false,
-    priv staged_frames: Vec<Vec<u8>> = [],
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
@@ -161,34 +159,82 @@ pub fn Database.write_charged(mut db: Database, now: u64, branch: u64, changes: 
     db.catalog.version
 }
 
-pub fn Database.begin_batch(mut db: Database) {
-    if db.ready && (db.journal is .Local(_)) { db.batching = true }
+pub struct BatchWrite {
+    branch: u64,
+    changes: Vec<types.Change>,
+    charge: Option<WorkCharge> = .None,
+    actor: Option<Actor> = .None,
 }
 
-pub fn Database.staged_count(db: Database) -> u64 { db.staged_frames.len() }
+priv fn prepare_batch_write(w: BatchWrite) -> Edit fails { Error } {
+    let ordered = sorted(w.changes)
+    if ordered.is_empty() { fail Error.Invalid }
+    if w.charge is .Some(charge) {
+        return .ChargedWrite { branch: w.branch, changes: move ordered, charge: charge.clone(), actor: w.actor.clone() }
+    }
+    match w.actor {
+        .Some(a) => .Sql { branch: w.branch, changes: move ordered, actor: a.clone() },
+        .None => .Write { branch: w.branch, changes: move ordered },
+    }
+}
 
-priv fn flush_staged(mut db: Database)
-    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
-    if db.staged_frames.is_empty() { return }
-    let frames = std.mem.replace(mut db.staged_frames, [])
+priv fn validate_batch_charge(mut spent: Vec<WorkCharge>, charge: WorkCharge) fails { Error } {
+    if !valid_charge(charge) { fail Error.Invalid }
+    for i in 0..spent.len() {
+        if spent[i].principal != charge.principal { continue }
+        if charge.rows > std.u64.MAX - spent[i].rows ||
+            charge.write_bytes > std.u64.MAX - spent[i].write_bytes { fail Error.Invalid }
+        spent[i].rows += charge.rows
+        spent[i].write_bytes += charge.write_bytes
+        return
+    }
+    spent.push(charge.clone())
+}
+
+// Validate and durably sync all frames before advancing the in-memory catalog.
+// Callers never observe an unsynced version, even if close or crash follows.
+pub fn Database.write_batch(mut db: Database, now: u64, writes: [BatchWrite]) -> Vec<u64>
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    if writes.is_empty() { return [] }
+    if writes.len() > 1 && !(db.journal is .Local(_)) { fail Error.Invalid }
+    start_publication(mut db, now)?
+    let base = db.catalog.version
+    if base + 1 != db.catalog.times.len() || writes.len() > std.u64.MAX - base { fail Error.Invalid }
+    let edits: Vec<Edit> = Vec.with_capacity(writes.len())
+    let frames: Vec<Vec<u8>> = Vec.with_capacity(writes.len())
+    let spent = db.catalog.spent.clone()
+    for idx in 0..writes.len() {
+        let edit = prepare_batch_write(writes[idx])?
+        if sql_actor(edit) is .Some(actor) && !valid_actor(actor) { fail Error.Invalid }
+        let root_i = live_root(db.catalog, writes[idx].branch)?
+        if expired(db.catalog.live[root_i], now) { fail Error.Invalid }
+        if edit is .ChargedWrite { charge, .. } { validate_batch_charge(mut spent, charge)? }
+        let version = base + 1 + idx
+        let data = encode_edit(version, now, edit)?
+        if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
+        frames.push(move data)
+        edits.push(move edit)
+    }
+    let reserved = deadline_wal(db.deadlines)
+    let admitted = if frames.len() == 1 { admit_append(db.journal, frames[0].len(), reserved) }
+        else { admit_append_batch(db.journal, frames, reserved) }
+    if !admitted { fail Error.Capacity }
     db.ready = false
     if frames.len() == 1 {
         db.journal.append(frames[0])?
     } else {
         db.journal.append_batch(frames)?
     }
+    let versions: Vec<u64> = Vec.with_capacity(edits.len())
+    for edit in edits {
+        let version = db.catalog.version + 1
+        publish_validated(mut db.catalog, version, now, edit)?
+        track_edit(mut db.deadlines, db.catalog, now, edit)
+        versions.push(version)
+    }
+    db.observed = now
     db.ready = true
-}
-
-pub fn Database.flush_staged_batch(mut db: Database)
-    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
-    flush_staged(mut db)?
-}
-
-pub fn Database.flush_batch(mut db: Database)
-    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
-    db.batching = false
-    flush_staged(mut db)?
+    move versions
 }
 
 // The caller supplies authoritative UTC seconds. The exclusive mutable
@@ -211,7 +257,6 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
     }
     let version = db.catalog.version + 1
     if command is .Checkpoint {
-        flush_staged(mut db)?
         let next = checkpoint(db.catalog, now)?
         let blocks = encode_blocks(next)?
         if !admit_rotation(db.journal, blocks, deadline_wal(db.deadlines)) { fail Error.Capacity }
@@ -243,20 +288,6 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
         _ => 0u64,
     }
     let reserved = deadline_wal(db.deadlines, extra)
-    if db.batching && (db.journal is .Local(_)) {
-        if db.staged_frames.len() >= 32 { flush_staged(mut db)? }
-        db.staged_frames.push(data.clone())
-        if !admit_append_batch(db.journal, db.staged_frames, reserved) {
-            db.staged_frames.truncate(db.staged_frames.len() - 1)
-            flush_staged(mut db)?
-            if !admit_append(db.journal, data.len(), reserved) { fail Error.Capacity }
-            db.staged_frames.push(move data)
-        }
-        publish_validated(mut db.catalog, version, now, edit)?
-        track_edit(mut db.deadlines, db.catalog, now, edit)
-        db.observed = now
-        return
-    }
     if !admit_append(db.journal, data.len(), reserved) { fail Error.Capacity }
     db.ready = false
     db.journal.append(data)?

@@ -296,6 +296,9 @@ priv fn execute_frame(mut c: Client, mut e: transactions.Engine) -> Option<execu
                                 branches.Error.Capacity => c.session.protocol_error(mut e, "53100", .Sync)?,
                                 _ => ?,
                             }
+                            if c.session.has_deferred_commit() {
+                                return .None
+                            }
                             if !synced.waiting && synced.results.is_empty() {
                                 c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style)?
                                 return .None
@@ -330,13 +333,125 @@ priv fn execute_frame(mut c: Client, mut e: transactions.Engine) -> Option<execu
 priv fn dispatch(mut c: Client, mut e: transactions.Engine)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { pgwire.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    let .Some(reply) = execute_frame(mut c, mut e)? else { return }
+    c.session.set_defer_commit(!e.majority_log() && c.meter.is_none())
+    defer c.session.set_defer_commit(false)
+    let maybe_reply = execute_frame(mut c, mut e)?
+    if c.session.has_deferred_commit() {
+        c.query = .Complete
+        return
+    }
+    let .Some(reply) = move maybe_reply else { return }
     // Once the executor has stopped, deliver its diagnostic even if the
     // grant ran out while producing it. Active result streams stay metered.
     if c.meter.is_some() && !reply.results.is_empty() && reply.results[reply.results.len()-1] is .Failure(_) {
         let _ = tick_meter(mut c, mut e, true)?
     }
     send_reply(mut c, reply)?
+}
+
+priv fn ascii_prefix_ignore_case(bytes: [u8], word: str) -> bool {
+    let target = std.bytes.of_str(word)
+    if bytes.len() < target.len() { return false }
+    for i in 0..target.len() {
+        let b = bytes[i]
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lower != target[i] { return false }
+    }
+    bytes.len() == target.len() || !(bytes[target.len()] >= 'A' && bytes[target.len()] <= 'Z') &&
+        !(bytes[target.len()] >= 'a' && bytes[target.len()] <= 'z') &&
+        !(bytes[target.len()] >= '0' && bytes[target.len()] <= '9') &&
+        bytes[target.len()] != '_'
+}
+
+// Continue an open group-commit batch only for buffered frames that can
+// contribute a transaction commit, avoiding delaying a writer behind SELECTs.
+priv fn buffered_may_commit(c: Client) -> bool {
+    let view = c.input.view_of()
+    if view.len() < 5 { return false }
+    if view[0] != 'Q' {
+        let at = 0u64
+        while at + 5 <= view.len() {
+            let tag = view[at]
+            let size = std.bytes.load_u32_be(view, at + 1).to_u64()
+            if size < 4 || at + 1 + size > view.len() { break }
+            if tag == 'S' { return true }
+            at += 1 + size
+        }
+        return false
+    }
+    if c.session.in_transaction() { return true }
+    let size = std.bytes.load_u32_be(view, 1).to_u64()
+    if size < 5 || 1 + size > view.len() { return false }
+    let body = view[5..size]
+    let pos = 0u64
+    while pos < body.len() {
+        if std.bytes.is_space(body[pos]) || body[pos] == ';' { pos += 1; continue }
+        if pos + 1 < body.len() && body[pos] == '-' && body[pos + 1] == '-' {
+            pos += 2
+            while pos < body.len() && body[pos] != '\n' { pos += 1 }
+            continue
+        }
+        if pos + 1 < body.len() && body[pos] == '/' && body[pos + 1] == '*' {
+            pos += 2
+            while pos + 1 < body.len() && !(body[pos] == '*' && body[pos + 1] == '/') { pos += 1 }
+            pos = std.num.min(pos + 2, body.len())
+            continue
+        }
+        break
+    }
+    let head = body[pos..]
+    for kw in ["insert", "update", "delete", "merge", "commit", "end", "begin", "start",
+               "create", "alter", "drop", "truncate", "with", "copy", "grant", "revoke", "security"] {
+        if ascii_prefix_ignore_case(head, kw) { return true }
+    }
+    false
+}
+
+priv fn apply_deferred_reply(mut c: Client, move outcome: executor.DeferredReply) fails { pgwire.Error } {
+    match move outcome {
+        .Query(reply) => send_reply(mut c, reply)?,
+        .Sync(synced) => {
+            if !synced.waiting && synced.results.is_empty() {
+                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style)?
+                return
+            }
+            c.cycle.begin_query()
+            send_reply(mut c, synced)?
+        },
+    }
+}
+
+priv fn flush_deferred_commits(mut clients: Vec<Client>, pending: [(u64, transactions.CommitItem)], now: u64, mut e: transactions.Engine)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { branches.Error, pgwire.Error } {
+    if pending.is_empty() { return }
+    let items: Vec<transactions.CommitItem> = Vec.with_capacity(pending.len())
+    for (_, item) in pending { items.push(item.clone()) }
+    let outcomes = try { e.commit_batch(now, items)? } catch {
+        _ => fail branches.Error.Unavailable,
+    }
+    for m in 0..pending.len() {
+        let j = pending[m].0
+        match outcomes[m] {
+            .Ok(resolution) => {
+                let .Ok(done) = try clients[j].session.complete_deferred_commit(resolution) else {
+                    fail branches.Error.Unavailable
+                }
+                apply_deferred_reply(mut clients[j], move done)?
+            },
+            .Err(.Branch(.Capacity)) => {
+                let .Some(failed): Option<executor.DeferredReply> = try clients[j].session.fail_deferred_capacity(mut e) else {
+                    fail branches.Error.Unavailable
+                }
+                apply_deferred_reply(mut clients[j], move failed)?
+            },
+            .Err(.Branch(.Invalid)) => {
+                clients[j].session.abandon_deferred_commit()
+                reject_target(mut clients[j], mut e)?
+            },
+            .Err(_) => fail branches.Error.Unavailable,
+        }
+    }
 }
 
 // Query, Parse, Bind, Describe and Execute can wait and become cancel targets.
@@ -979,8 +1094,9 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
         }
         immediate = next.is_some()
         if next is .Some((first_j, first_branch)) {
-            if !replicated { engine.begin_group_commit() }
             let batched: Vec<u64> = []
+            let pending_commits: Vec<(u64, transactions.CommitItem)> = []
+            let batch_now = 0u64
             let current = Option<(u64, Option<u64>)>.Some((first_j, first_branch))
             let current_expired = expired
             let first_protected = first_branch.is_some()
@@ -1010,6 +1126,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 while !other_branch_contended && (!same_branch_contended || steps < 5) &&
                     granted && tag.is_some() && tag != .Some('S') && tag != .Some('H') &&
                     !clients[j].closing && clients[j].query is .Complete &&
+                    !clients[j].session.has_deferred_commit() &&
                     clients[j].output.len() < 65536 && clients[j].meter.is_none() {
                     tag = clients[j].cycle.buffered(clients[j].input.view_of())
                     if tag.is_none() { break }
@@ -1033,14 +1150,20 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     if !service_frame(mut clients[j], mut engine)? { break }
                     steps += 1
                 }
+                if clients[j].session.deferred_commit_item() is .Some((at_now, item)) {
+                    if pending_commits.is_empty() { batch_now = at_now }
+                    else if at_now > batch_now { batch_now = at_now }
+                    pending_commits.push((j, move item))
+                }
                 if granted {
                     turn += 1
                     served_expired = current_expired
                     if branch is .Some(id) { last = id }
                 }
-                if replicated || !granted || deferred || slot.is_some() || intake_ready ||
-                    clients[j].meter.is_some() || clients[j].input.len() != 0 ||
-                    engine.staged_commits() == 0 || engine.staged_commits() >= 32 {
+                if replicated || !granted || !(clients[j].query is .Complete) || deferred || slot.is_some() ||
+                    intake_ready || clients[j].meter.is_some() || clients[j].input.len() != 0 ||
+                    pending_commits.is_empty() || pending_commits.len() >= 32 || batched.len() >= 32 ||
+                    wall_seconds() != batch_now {
                     break
                 }
                 // Yield immediately to intake when any startup socket is open
@@ -1055,13 +1178,14 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 let candidate = next_client(clients, active, deferred, last, mut next_expired, mut schedule, mut engine)?
                 let .Some((k, next_branch)) = candidate else { break }
                 if next_branch.is_some() != first_protected || !(clients[k].query is .Idle) ||
-                    clients[k].meter.is_some() || pgwire.buffered_query_size(clients[k].input.view_of()).is_none() {
+                    clients[k].meter.is_some() || pgwire.buffered_query_size(clients[k].input.view_of()).is_none() ||
+                    !buffered_may_commit(clients[k]) {
                     break
                 }
                 current_expired = next_expired
                 current = .Some((k, next_branch))
             }
-            if !replicated { engine.flush_group_commit()? }
+            if !replicated { flush_deferred_commits(mut clients, pending_commits, batch_now, mut engine)? }
             for idx in batched { update_watch(mut clients[idx], mut poll)? }
         }
         service_operator(mut admin, mut poll, mut engine)?
