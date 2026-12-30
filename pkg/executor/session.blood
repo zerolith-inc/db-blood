@@ -89,6 +89,8 @@ priv struct Pending {
     // SQL PREPARE stores a nested query with the enclosing batch's text.
     // Only wire statements have an exact text key for syntax reuse.
     nested: bool = false,
+    retry_parse_fallback: bool = false,
+    fell_back: bool = false,
     deadlock_at: u64 = 0,
     statement_at: u64 = 0,
     lock_at: u64 = 0,
@@ -839,6 +841,23 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
         },
     }
     if phase == .Parse && statements.len() > 1 { return s.protocol_error(mut e, "42601")? }
+    // Keep newly promoted SELECTs on the zero-JSON typed fast path whenever wire
+    // parameter OIDs match native column comparisons; only oid/regclass wire OIDs
+    // require upfront promotion before the protocol precheck below.
+    let retry_parse_fallback = false
+    if phase == .Parse && statements.len() == 1 && statements[0].statement is .Select { predicate, conjuncts, .. } {
+        let has_typed = for oid in types { if oid != 0 { break true } } else { false }
+        let catalog_only_oid = for oid in types { if oid == 26 || oid == 2205 { break true } } else { false }
+        let promoted = !conjuncts.is_empty() || (predicate is .Some(p) &&
+            !(p.op is .Equal || p.op is .AtLeast || p.op is .In || p.op is .IsNull || p.op is .IsNotNull))
+        if catalog_only_oid && promoted {
+            if parser.catalog_select_fallback(sql) is .Some(fallback) {
+                statements[0] = move fallback
+            }
+        } else if has_typed && promoted {
+            retry_parse_fallback = true
+        }
+    }
     // An empty Parse has no expressions to type-check. Describe echoes
     // the supplied OIDs even when Bind cannot decode those types.
     let catalog_inputs = !statements.is_empty() && statements[0].statement is .Catalog(_)
@@ -850,8 +869,17 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
     }
     let params = Parameters { enabled: phase == .Parse, types: types.to_vec() }
     if phase == .Parse && !statements.is_empty() { params.casts = statements[0].at.casts.clone() }
-    let batch = Pending { statement_at, sql: sql.clone(), statements, path: path.clone(), at: 0, phase, params, statement: name.clone() }
-    run(mut s, mut e, fixed, mut batch)?
+    let batch = Pending { retry_parse_fallback, statement_at, sql: sql.clone(), statements, path: path.clone(), at: 0, phase, params, statement: name.clone() }
+    let first = run(mut s, mut e, fixed, mut batch)?
+    if batch.fell_back {
+        if parser.catalog_select_fallback(sql) is .Some(fallback) {
+            let retry_params = Parameters { enabled: true, types: types.to_vec(), casts: fallback.at.casts.clone() }
+            let retry_batch = Pending { statement_at, sql: sql.clone(), statements: [move fallback], path: path.clone(), at: 0, phase, params: move retry_params, statement: name.clone() }
+            return run(mut s, mut e, fixed, mut retry_batch)?
+        }
+        reject(mut s, mut e, true)?
+    }
+    first
 }
 
 // A deferred check can block or produce ErrorResponse before ReadyForQuery.
@@ -1107,6 +1135,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
         } else {
             // Borrow the tree across dispatch without aliasing mutable
             // execution state. A wait transfers ownership to the retry.
+            let prior_statement = s.runtime.statement
             let tree = std.mem.replace(mut batch.statements, [])
             let stage_dml = s.defer_commit && batch.phase == .Simple && (s.state is .Idle) &&
                 tree.len() == 1 && batch.at == 0 && !(s.target is .Historical(_, _))
@@ -1116,7 +1145,16 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             if std.mem.replace(mut s.pending, .None) is .Some(wait) {
                 wait.statements = move tree
                 s.pending = .Some(move wait)
-            } else { batch.statements = move tree }
+            } else {
+                batch.statements = move tree
+                if batch.retry_parse_fallback && results.len() == 1 && results[0] is .Failure(diag) &&
+                    (diag.code == "42883" || diag.code == "42804" || diag.code == "0A000") {
+                    if s.tx != 0 { e.end_statement(s.tx)? }
+                    s.runtime.statement = prior_statement
+                    batch.fell_back = true
+                    return reply(s, move results)
+                }
+            }
         }
         if analyzing(batch.phase) && s.pending.is_none() && !(results[0] is .Failure(_)) {
             if batch.phase == .Parse {

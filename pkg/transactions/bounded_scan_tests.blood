@@ -1,0 +1,228 @@
+namespace transactions
+
+@tag("native")
+test "bounded scans preserve the statement cut, private overrides and temporary namespace" {
+    for temporary in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let base = Temporary.new()
+            let rows: Vec<types.Change> = [.{ key: [], value: .Some([]) }]
+            for i in 0..196u64 {
+                rows.push(.{ key: [i.to_u8()], value: .Some([i.to_u8()]) })
+                rows.push(.{ key: [i.to_u8(), 0], value: .Some([]) })
+            }
+            if temporary { base.install(move rows) }
+            else {
+                let _ = e.db.apply(1, .Write { branch: 0, changes: move rows })?
+                let _ = e.manage(2, .Checkpoint)?
+            }
+            let tx = e.begin(0, .ReadCommitted, false)?
+            if temporary { e.swap_temporary(tx, mut base)? }
+            e.start(tx, 3)?
+            e.use_temporary(tx, temporary)?
+            for i in 0..196u64 {
+                let k = i.to_u8()
+                if i < 48 || i >= 150 {
+                    for key in [[k].to_vec(), [k, 0].to_vec()] {
+                        assert e.lock(tx, key, .Wait)? is .Locked(_)
+                        e.stage(tx, .{ key: key.clone(), value: .None })?
+                    }
+                } else if i % 2 == 0 { put(mut e, tx, k, 19)? }
+            }
+            put(mut e, tx, 78, 29)?
+            e.end_statement(tx)?
+            e.start(tx, 4)?
+            e.use_temporary(tx, temporary)?
+            put(mut e, tx, 78, 39)?
+            put(mut e, tx, 255, 1)?
+            let ranges: Vec<(Vec<u8>, Option<Vec<u8>>)> = [
+                ([], .None), ([12], .Some([192])), ([78], .Some([78, 0])), ([90], .Some([75])), ([195], .None),
+            ]
+            for (lo, hi) in ranges {
+                let full = e.scan(tx, lo, hi)?
+                for reverse in [false, true] {
+                    for limit in [0u64, 1, 5, 64, std.u64.MAX] {
+                        let want = full.clone()
+                        if reverse { want.reverse() }
+                        if want.len() > limit { want.truncate(limit) }
+                        assert e.scan_bounded(tx, lo, hi, limit, reverse)? == want
+                    }
+                }
+            }
+            e.abort(tx)?
+        }
+    }
+}
+
+@tag("native")
+test "zero bound still validates statement state and records the entire serializable read" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let tx = e.begin(0, .Serializable, false)?
+        assert try { let _ = e.scan_bounded(tx, [], .None, 0, false)?; false } catch { Error.Invalid => true, _ => ? }
+        e.start(tx, 1)?
+        e.trace_scans()
+        assert e.scan_bounded(tx, [3], .Some([17]), 0, true)?.is_empty()
+        let spans = e.take_scans()
+        assert spans.len() == 1 && spans[0].lower == [3] && spans[0].upper == .Some([17])
+        let reads = e.active[index(e, tx)?].reads
+        assert reads.len() == 1 && reads[0].lower == [3] && reads[0].upper == .Some([17])
+        e.abort(tx)?
+    }
+}
+
+@tag("native")
+test "temporary reverse pages preserve empty keys, adjacent prefixes and maximal suffixes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let tx = e.begin(0, .ReadCommitted, false)?
+        let base = Temporary.new()
+        let keys: Vec<Vec<u8>> = [
+            [], [0], [0, 0], [0, 0, 0], [0, 255], [1], [1, 255, 255], [2],
+            [254], [254, 255], [255], [255, 0], [255, 255], [255, 255, 0], [255, 255, 255],
+        ]
+        for key in keys { base.install([.{ key: key.clone(), value: .Some(key.clone()) }]) }
+        e.swap_temporary(tx, mut base)?
+        e.start(tx, 1)?
+        e.use_temporary(tx, true)?
+        for lo in keys {
+            for end in 0..=keys.len() {
+                let hi: Option<Vec<u8>> = if end == keys.len() { .None } else { .Some(keys[end].clone()) }
+                let want = e.scan(tx, lo, hi)?
+                want.reverse()
+                for limit in [5u64, 2, 1] {
+                    if want.len() > limit { want.truncate(limit) }
+                    assert e.scan_bounded(tx, lo, hi, limit, true)? == want
+                }
+            }
+        }
+        e.abort(tx)?
+    }
+}
+
+@tag("native")
+test "LIMIT 1 with an available base key does not clone thousands of private tombstones" {
+    for temporary in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let base = Temporary.new()
+            let initial: Vec<types.Change> = [
+                .{ key: [0, 1], value: .Some([11]) },
+                .{ key: [250, 1], value: .Some([99]) },
+            ]
+            for idx in 0..4096u64 {
+                initial.push(.{ key: [((idx / 256) + 1).to_u8(), (idx % 256).to_u8()], value: .Some([1]) })
+            }
+            if temporary { base.install(move initial) }
+            else { let _ = e.db.apply(1, .Write { branch: 0, changes: move initial })? }
+            let tx = e.begin(0, .ReadCommitted, false)?
+            if temporary { e.swap_temporary(tx, mut base)? }
+            e.start(tx, 2)?
+            e.use_temporary(tx, temporary)?
+            for idx in 0..4096u64 {
+                let key: Vec<u8> = [((idx / 256) + 1).to_u8(), (idx % 256).to_u8()]
+                assert e.lock(tx, key, .Wait)? is .Locked(_)
+                e.stage(tx, .{ key, value: .None })?
+            }
+            e.end_statement(tx)?
+            e.start(tx, 3)?
+            e.use_temporary(tx, temporary)?
+
+            let (fwd, fwd_cloned) = scan_bounded_counted(mut e, tx, [], .None, 1, false)?
+            assert fwd.len() == 1 && fwd[0].key == [0, 1] && fwd[0].value == .Some([11])
+            assert fwd_cloned <= 8
+
+            let (rev, rev_cloned) = scan_bounded_counted(mut e, tx, [], .None, 1, true)?
+            assert rev.len() == 1 && rev[0].key == [250, 1] && rev[0].value == .Some([99])
+            assert rev_cloned <= 8
+            e.abort(tx)?
+        }
+    }
+}
+
+@tag("native")
+test "reverse scans over long zero-byte prefix chains inspect O(limit) private keys" {
+    for temporary in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let tx = e.begin(0, .ReadCommitted, false)?
+            let base = Temporary.new()
+            if temporary { e.swap_temporary(tx, mut base)? }
+            e.start(tx, 1)?
+            e.use_temporary(tx, temporary)?
+            for len in 0..512u64 {
+                let key = Vec.filled(len, 0u8)
+                assert e.lock(tx, key, .Wait)? is .Locked(_)
+                e.stage(tx, .{ key: key.clone(), value: .Some([len.to_u8()]) })?
+            }
+            e.end_statement(tx)?
+            e.start(tx, 2)?
+            e.use_temporary(tx, temporary)?
+            let (top, steps) = scan_bounded_counted(mut e, tx, [], .Some(Vec.filled(400, 0u8)), 3, true)?
+            assert top.len() == 3
+            assert top[0].key == Vec.filled(399, 0u8)
+            assert top[1].key == Vec.filled(398, 0u8)
+            assert top[2].key == Vec.filled(397, 0u8)
+            assert steps <= 8
+            e.abort(tx)?
+        }
+    }
+}
+
+@tag("native")
+test "held portal scans skip thousands of keys staged after the portal cut" {
+    for temporary in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let tx = e.begin(0, .ReadCommitted, false)?
+            let base = Temporary.new()
+            if temporary { e.swap_temporary(tx, mut base)? }
+            e.start(tx, 1)?
+            e.use_temporary(tx, temporary)?
+            assert e.lock(tx, [128, 0], .Wait)? is .Locked(_)
+            e.stage(tx, .{ key: [128, 0], value: .Some([42]) })?
+            e.end_statement(tx)?
+
+            e.start(tx, 2)?
+            e.use_temporary(tx, temporary)?
+            e.hold_portal(tx, "p")?
+
+            // Stage 4,096 newer private keys both below and above [128, 0] after portal "p" was bound.
+            e.start(tx, 3)?
+            e.use_temporary(tx, temporary)?
+            for i in 0..2048u64 {
+                let lo_k: Vec<u8> = [1, (i / 256).to_u8(), (i % 256).to_u8()]
+                let hi_k: Vec<u8> = [240, (i / 256).to_u8(), (i % 256).to_u8()]
+                assert e.lock(tx, lo_k, .Wait)? is .Locked(_)
+                e.stage(tx, .{ key: lo_k, value: .Some([1]) })?
+                assert e.lock(tx, hi_k, .Wait)? is .Locked(_)
+                e.stage(tx, .{ key: hi_k, value: .Some([2]) })?
+            }
+            e.end_statement(tx)?
+
+            e.start_portal_at(tx, 4, "p")?
+            e.use_temporary(tx, temporary)?
+            let (fwd, fwd_steps) = scan_bounded_counted(mut e, tx, [], .None, 1, false)?
+            assert fwd.len() == 1 && fwd[0].key == [128, 0] && fwd[0].value == .Some([42])
+            assert fwd_steps <= 8
+
+            let (rev, rev_steps) = scan_bounded_counted(mut e, tx, [], .None, 1, true)?
+            assert rev.len() == 1 && rev[0].key == [128, 0] && rev[0].value == .Some([42])
+            assert rev_steps <= 8
+            e.end_statement(tx)?
+            e.abort(tx)?
+        }
+    }
+}

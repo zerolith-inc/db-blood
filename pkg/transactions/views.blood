@@ -98,6 +98,69 @@ pub fn Engine.scan(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>
     e.db.scan_with(tx.reader, lower, upper, edits)?
 }
 
+pub fn Engine.scan_bounded(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool) -> Vec<types.Change> fails { Error, branches.Error } {
+    scan_bounded_counted(mut e, id, lower, upper, limit, reverse)?.0
+}
+
+priv fn scan_bounded_counted(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool) -> (Vec<types.Change>, u64) fails { Error, branches.Error } {
+    let i = require_state(e, id, true)?
+    if e.active[i].temp.selected {
+        let _ = e.db.cut(e.active[i].reader)?
+        if limit == 0 { return ([], 0) }
+        return temporary_bounded(e.active[i].temp, lower, upper, limit, reverse)
+    }
+    if e.active[i].level is .Serializable {
+        serial_read(mut e, i, .{ lower: lower.clone(), upper: upper.clone() })?
+    }
+    if std.mem.replace(mut e.trace, .None) is .Some(spans) {
+        spans.push(.{ lower: lower.clone(), upper: upper.clone() })
+        e.trace = .Some(move spans)
+    }
+    let tx = e.active[i]
+    let _ = e.db.cut(tx.reader)?
+    if limit == 0 { return ([], 0) }
+    let cur_lo = lower.clone()
+    let cur_hi = upper.clone()
+    let out: Vec<types.Change> = []
+    let inspected = 0u64
+    let page_cap = std.num.min(std.num.max(limit, 8u64), 64u64)
+    let cur = open_edit_cursor(tx.edits, tx.visible_edits, cur_lo, cur_hi, reverse, mut inspected)
+    while out.len() < limit {
+        if cur_hi is .Some(end) && std.bytes.cmp(cur_lo, end) != .Less { break }
+        let need = limit - out.len()
+        let edits = private_edit_cursor_page(mut cur, tx.edits, tx.visible_edits, cur_lo, cur_hi, page_cap, reverse, mut inspected)
+        if edits.len() < page_cap {
+            if reverse { edits.reverse() }
+            let part = if edits.is_empty() {
+                e.db.scan_bounded(tx.reader, cur_lo, cur_hi, need, reverse)?
+            } else {
+                e.db.scan_with_bounded(tx.reader, cur_lo, cur_hi, edits, need, reverse)?
+            }
+            for row in move part { out.push(move row) }
+            break
+        }
+        if !reverse {
+            let last_key = edits[edits.len() - 1].key.clone()
+            let sub_hi = successor(last_key)
+            let part = e.db.scan_with_bounded(tx.reader, cur_lo, sub_hi, edits, need, false)?
+            for row in move part { out.push(move row) }
+            let .Some(next_lo) = move sub_hi else { break }
+            cur_lo = move next_lo
+        } else {
+            let floor_key = edits[edits.len() - 1].key.clone()
+            edits.reverse()
+            let part = e.db.scan_with_bounded(tx.reader, floor_key, cur_hi, edits, need, true)?
+            for row in move part { out.push(move row) }
+            if floor_key == cur_lo { break }
+            cur_hi = .Some(move floor_key)
+        }
+        page_cap = std.num.min(page_cap * 2, 256u64)
+    }
+    (move out, inspected)
+}
+
 // Observe actual KV intervals independently of the executor's plan label.
 // Normal execution retains no keys for tracing.
 pub fn Engine.trace_scans(mut e: Engine) { e.trace = .Some([]) }
@@ -114,4 +177,50 @@ pub fn Engine.read_history<T>(mut e: Engine, now: u64, access: branches.Access,
     e.check_history(access, now)?
     let .Some(reader) = access.reader() else { fail branches.Error.Invalid }
     read(e.db, reader)?
+}
+
+priv fn private_edit_cursor_page(mut cur: EditCursor, log: EditLog, before: u64, lower: Vec<u8>,
+    upper: Option<Vec<u8>>, max_edits: u64, reverse: bool, mut inspected: u64) -> Vec<types.Change> {
+    let rows: Vec<types.Change> = []
+    if before == 0 || max_edits == 0 { return rows }
+    while rows.len() < max_edits {
+        let .Some(pos) = next_cursor_edit(mut cur, log, before, lower, upper, reverse, mut inspected) else { break }
+        rows.push(log.entries[pos].clone())
+    }
+    move rows
+}
+
+priv fn temporary_bounded(view: PrivateView, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool) -> (Vec<types.Change>, u64) {
+    let rows: Vec<types.Change> = []
+    if limit == 0 { return (rows, 0) }
+    let inspected = 0u64
+    let b_slot = temp_start_slot(view.base, lower, upper, reverse)
+    let cur = open_edit_cursor(view.edits, view.visible, lower, upper, reverse, mut inspected)
+    let e_pos = next_cursor_edit(mut cur, view.edits, view.visible, lower, upper, reverse, mut inspected)
+    while rows.len() < limit && (b_slot != NO_LINK || e_pos.is_some()) {
+        if b_slot == NO_LINK {
+            let .Some(pos) = e_pos else { break }
+            if view.edits.entries[pos].value.is_some() { rows.push(view.edits.entries[pos].clone()) }
+            e_pos = next_cursor_edit(mut cur, view.edits, view.visible, lower, upper, reverse, mut inspected)
+            continue
+        }
+        if e_pos is .Some(pos) {
+            let order = std.bytes.cmp(view.edits.entries[pos].key, view.base.items[b_slot].key)
+            if (!reverse && order == .Less) || (reverse && order == .Greater) {
+                if view.edits.entries[pos].value.is_some() { rows.push(view.edits.entries[pos].clone()) }
+                e_pos = next_cursor_edit(mut cur, view.edits, view.visible, lower, upper, reverse, mut inspected)
+                continue
+            }
+            if order == .Equal {
+                if view.edits.entries[pos].value.is_some() { rows.push(view.edits.entries[pos].clone()) }
+                e_pos = next_cursor_edit(mut cur, view.edits, view.visible, lower, upper, reverse, mut inspected)
+                b_slot = step_temp_slot(view.base, b_slot, lower, upper, reverse)
+                continue
+            }
+        }
+        rows.push(.{ key: view.base.items[b_slot].key.clone(), value: .Some(view.base.items[b_slot].value.clone()) })
+        b_slot = step_temp_slot(view.base, b_slot, lower, upper, reverse)
+    }
+    (move rows, inspected)
 }

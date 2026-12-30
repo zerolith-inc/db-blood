@@ -61,14 +61,92 @@ test "ineligible clauses never discard syntax or widen write predicates" {
 @tag("live")
 test "whole-query diagnostics and plans agree with the JSON path on PostgreSQL transcripts" {
     provide { std.sys.Host, PgQuery } {
-        for name in ["parser", "queries", "sessions", "boundaries", "migrations", "catalog"] {
+        let messages = 0u64
+        for name in ["parser", "queries", "sessions", "boundaries", "migrations", "catalog", "direct_sql"] {
             let input = std.text.from_utf8(std.sys.Fs.read("formal/postgres/$name.jsonl")?)?
             for line in input.split("\n") {
                 if line.is_empty() { continue }
                 let item = std.json.Value.parse(line)?
                 let sql = item.get("sql")?.as_str() ?? fail NotFound {}
-                assert (try located(sql)) == (try located_json(sql))
+                let oracle = try located_json(sql)
+                assert (try located(sql)) == oracle
+                if (try project(sql)) is .Ok(.Binary(bytes)) {
+                    let .Some(actual) = decode_tape(bytes) else { fail NotFound {} }
+                    assert oracle == .Ok(actual)
+                }
+                messages += 1
             }
+        }
+        assert messages >= 839
+    }
+}
+
+@tag("native")
+test "nested AND keeps the first filter and all later byte locations in source order" {
+    provide { PgQuery } {
+        let sql = r"SELECT * FROM t WHERE a='猫' AND (b IS NULL AND c IN (1, 2, $3))"
+        let expected = Located {
+            statement: .Select { table: "t", order: .None,
+                predicate: .Some(.{ column: "a", value: .String("猫") }),
+                conjuncts: [
+                    .{ column: "b", op: .IsNull, value: .Null },
+                    .{ column: "c", op: .In, value: .Integer(1), alternatives: [(.Integer(2),59), (.Parameter(3),62)] },
+                ] },
+            at: .{ values: [], relation: 15, filter: 23, comparison: 24, operand: 25,
+                conjunct_locations: [.{ filter: 36, comparison: 38 }, .{ filter: 50, comparison: 52, operand: 56 }] },
+        }
+        assert located_json(sql)? == [expected.clone()]
+        let .Binary(bytes) = project(sql)? else { fail NotFound {} }
+        assert decode_tape(bytes) == .Some([expected.clone()])
+        assert located(sql)? == [expected]
+    }
+}
+
+@tag("native")
+test "raw SELECT terms include every comparison and preserve locking and batch locations" {
+    provide { PgQuery } {
+        let many = std.text.repeat("k > 0 AND ", 128)
+        for sql in ["SELECT * FROM t WHERE $many k < 2",
+            "SELECT count(*) AS n FROM s.t WHERE a IS NOT NULL AND b >= 0",
+            "SELECT * FROM t WHERE a < 9 AND b <= 3 AND c > 1 AND d >= 0 AND e = 2 AND f != 2 AND g <> 3",
+            r"SELECT * FROM t WHERE a = $1 AND (b <> $2 AND (c IS NOT NULL AND d IN (1, $3, NULL))) FOR UPDATE SKIP LOCKED",
+            r"BEGIN; /* 猫 */ SELECT id AS x FROM t WHERE a IN (1) AND b = -1.25e+3 ORDER BY x DESC LIMIT $1 OFFSET $2; END",
+            r"SELECT * FROM t WHERE a >= 9223372036854775808 AND b IN (-9223372036854775809, true, 'it''s', 0x12, $0)"] {
+            let .Binary(bytes) = project(sql)? else { fail NotFound {} }
+            assert decode_tape(bytes) == .Some(located_json(sql)?)
+            assert located(sql)? == located_json(sql)?
+        }
+    }
+}
+
+@tag("native")
+test "one ineligible SELECT term returns the complete expression plan" {
+    provide { PgQuery } {
+        for term in ["b NOT IN (1,2)", "NOT b = 1", "(b = 1 OR c = 2)", "b = c", "b = current_user",
+            "b = 1::int", r"b = $1::int", r"b IN (1, $1::int)", "b::int = 1", "b + 1 > 2",
+            "b IN (SELECT c FROM s)", "b IN (1, c)", "b IN (1, 2 + 3)", "b BETWEEN 1 AND 3",
+            "b IS DISTINCT FROM 1", "b LIKE 'x%'", "b = ANY (ARRAY[1,2])", "(b, c) = (1,2)",
+            "other.b = 1", "t.b = 1", "t.b IS NULL", "1 = 0"] {
+            let sql = "SELECT * FROM t WHERE a = 1 AND ($term) AND d IS NOT NULL"
+            assert project(sql)? is .Json(_)
+            let items = located(sql)?
+            assert items == located_json(sql)?
+            assert items[0].statement is .Catalog(_)
+            assert items[0].at.conjunct_locations.is_empty()
+        }
+        for sql in ["SELECT * FROM t WHERE a NOT IN (1)", "SELECT * FROM t WHERE a = 0 OR b = 1",
+            "SELECT * FROM t WHERE a = 0 AND b = 1 ORDER BY b NULLS FIRST",
+            "SELECT * FROM t AS s WHERE a = 0 AND b = 1", "SELECT * FROM ONLY t WHERE a = 0 AND b = 1",
+            "SELECT * FROM pg_class WHERE a = 0 AND b = 1", "SELECT * FROM pg_catalog.t WHERE a = 0 AND b = 1",
+            "SELECT * FROM information_schema.t WHERE a = 0 AND b = 1"] {
+            assert project(sql)? is .Json(_)
+            assert located(sql)? == located_json(sql)?
+            assert located(sql)?[0].statement is .Catalog(_)
+        }
+        for sql in ["UPDATE t SET x=2 WHERE a=0 AND b=1", "DELETE FROM t WHERE a=0 AND b=1",
+            "UPDATE t SET x=2 WHERE a > 0", "DELETE FROM t WHERE a != 1"] {
+            assert project(sql)? is .Json(_)
+            assert located(sql)? == located_json(sql)?
         }
     }
 }

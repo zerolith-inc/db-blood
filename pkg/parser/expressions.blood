@@ -23,7 +23,16 @@ priv fn numeric_literal(move decimal: str) -> Literal fails { NotFound } {
     match try parse_integer(decimal, std.i64.MIN) {
         .Ok(n) => .Integer(n),
         .Err(.Syntax) => .Decimal(decimal),
-        .Err(.Range) => .WideInteger(wide_integer(decimal)?),
+        .Err(.Range) => {
+            // A long mantissa can overflow before parse_integer reaches
+            // the decimal point or exponent. Hex digits can include E.
+            let start = if decimal.starts_with("-") { 1u64 } else { 0u64 }
+            if integer_base(decimal, start) == 10 &&
+                (decimal.contains(".") || decimal.contains("e") || decimal.contains("E")) {
+                return .Decimal(decimal)
+            }
+            .WideInteger(wide_integer(decimal)?)
+        },
     }
 }
 
@@ -80,7 +89,7 @@ priv fn reference(node: std.json.DocNode) -> ResultTarget fails { NotFound } {
 
 // Reduce literal integer equalities in a conjunction, retaining at most
 // one row comparison. Even an empty result must bind the row operand.
-priv fn conjunct(node: std.json.DocNode, mut at: Locations, read: bool,
+priv fn conjunct(node: std.json.DocNode, mut at: Locations, join: bool,
     mut filter: Option<Comparison>, mut excluded: bool) fails { NotFound } {
     if node.get("NullTest") is .Some(null_check) {
         if filter.is_some() { fail NotFound {} }
@@ -97,11 +106,11 @@ priv fn conjunct(node: std.json.DocNode, mut at: Locations, read: bool,
     let op = match text(child(one(child(expr, "name")?)?, "String")?, "sval")? {
         "=" => Operator.Equal,
         ">=" if kind == "AEXPR_OP" => Operator.AtLeast,
-        // Other read operators already use the general expression plan.
-        "<>" if !read && kind == "AEXPR_OP" => Operator.NotEqual,
-        "<" if !read && kind == "AEXPR_OP" => Operator.Less,
-        "<=" if !read && kind == "AEXPR_OP" => Operator.AtMost,
-        ">" if !read && kind == "AEXPR_OP" => Operator.Greater,
+        // Keep the existing join predicate subset.
+        "<>" if !join && kind == "AEXPR_OP" => Operator.NotEqual,
+        "<" if !join && kind == "AEXPR_OP" => Operator.Less,
+        "<=" if !join && kind == "AEXPR_OP" => Operator.AtMost,
+        ">" if !join && kind == "AEXPR_OP" => Operator.Greater,
         _ => fail NotFound {},
     }
     let left = child(expr, "lexpr")?
@@ -130,7 +139,7 @@ priv fn conjunct(node: std.json.DocNode, mut at: Locations, read: bool,
     filter = .Some(.{ column: field.name, qualifier: field.qualifier, value, op, alternatives })
 }
 
-priv fn predicate(node: std.json.DocNode, mut at: Locations, read: bool = false) -> (Option<Comparison>, bool) fails { NotFound } {
+priv fn predicate(node: std.json.DocNode, mut at: Locations, join: bool = false) -> (Option<Comparison>, bool) fails { NotFound } {
     let .Some(clause) = node.get("whereClause") else { return (.None, false) }
     let filter: Option<Comparison> = .None
     let excluded = false
@@ -138,9 +147,28 @@ priv fn predicate(node: std.json.DocNode, mut at: Locations, read: bool = false)
         if text(expr, "boolop")? != "AND_EXPR" { fail NotFound {} }
         let args = child(expr, "args")?
         let terms = args.elems()
-        while terms.next(args) is .Some(term) { conjunct(term, mut at, read, mut filter, mut excluded)? }
-    } else { conjunct(clause, mut at, read, mut filter, mut excluded)? }
+        while terms.next(args) is .Some(term) { conjunct(term, mut at, join, mut filter, mut excluded)? }
+    } else { conjunct(clause, mut at, join, mut filter, mut excluded)? }
     (filter, excluded)
+}
+
+// Only plain, unqualified column-to-literal terms belong to multi-term SELECT
+// promotion. Legacy single-filter and 1=1/1=0 forms fall back to predicate().
+priv fn select_terms(node: std.json.DocNode, mut filters: SelectFilters) fails { NotFound } {
+    if node.get("BoolExpr") is .Some(expr) {
+        if text(expr, "boolop")? != "AND_EXPR" { fail NotFound {} }
+        let args = child(expr, "args")?
+        let terms = args.elems()
+        while terms.next(args) is .Some(term) { select_terms(term, mut filters)? }
+        return
+    }
+    let at = Locations { values: [] }
+    let filter: Option<Comparison> = .None
+    let excluded = false
+    conjunct(node, mut at, false, mut filter, mut excluded)?
+    let .Some(term) = move filter else { fail NotFound {} }
+    if term.qualifier != (Qualifier {}) || !at.casts.is_empty() { fail NotFound {} }
+    add_filter(mut filters, move term, .{ filter: at.filter, comparison: at.comparison, operand: at.operand })
 }
 
 priv fn ordinary(node: std.json.DocNode) fails { NotFound } {
@@ -293,13 +321,21 @@ priv fn select_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
         at.order_qualifier = field.qualifier
         order = .Some(field.name)
     }
-    let (filter, excluded) = if at.update_lock.is_none() { predicate(node, mut at, true)? }
-        else if (try predicate(node, mut at, true)) is .Ok(bound) { bound }
-        else {
-            at.condition = std.json.encode(child(node, "whereClause")?.to_value())
-            (Option<Comparison>.None, false)
+    let filters = SelectFilters {}
+    if node.get("whereClause") is .Some(clause) {
+        if (try select_terms(clause, mut filters)) is .Err(_) {
+            let legacy_at = at.clone()
+            if (try predicate(node, mut legacy_at, true)) is .Ok((legacy_pred, legacy_excl)) {
+                at = move legacy_at
+                return .Select { table, schema, targets, count, predicate: legacy_pred, conjuncts: [], excluded: legacy_excl, order, descending, page }
+            }
+            if at.update_lock.is_none() { fail NotFound {} }
+            at.condition = std.json.encode(clause.to_value())
+            filters = SelectFilters {}
         }
-    .Select { table, schema, targets, count, predicate: filter, excluded, order, descending, page }
+    }
+    let (predicate, conjuncts) = finish_filters(move filters, mut at)
+    .Select { table, schema, targets, count, predicate, conjuncts, order, descending, page }
 }
 
 priv fn insert_rows(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
