@@ -1,23 +1,48 @@
 """Run registered probes in fresh interpreters and report successful exits."""
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
-def main(group):
-    seen = set()
+def run_case(line):
+    command = line.split("\t")[1]
+    return subprocess.run([sys.executable, "-I", "-B", *command.split()],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+def main(*groups):
+    if not groups or len(set(groups)) != len(groups):
+        raise ValueError("expected distinct Python case groups")
+    selected = {group: [] for group in groups}
     for line in Path("formal/vectors/python_cases.tsv").read_text().splitlines():
         lane, command = line.split("\t")
-        if lane != group:
+        if lane not in selected:
             continue
-        if command in seen or not command.strip():
+        if line in selected[lane] or not command.strip():
             raise ValueError(f"duplicate or empty Python case: {line}")
-        seen.add(command)
-        print(f"Python running: {line}", flush=True)
-        subprocess.run([sys.executable, "-I", "-B", *command.split()], check=True)
-        print(f"Python passed: {line}", flush=True)
-    if not seen:
-        raise ValueError(f"no Python cases in {group}")
+        selected[lane].append(line)
+    for group, cases in selected.items():
+        if not cases:
+            raise ValueError(f"no Python cases in {group}")
+
+    # Each probe owns its database and evidence files. Keep the combined log
+    # in registry order within each group so child diagnostics never interleave.
+    lines = [line for cases in selected.values() for line in cases]
+    failed = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for line, result in zip(lines, pool.map(run_case, lines), strict=True):
+            print(f"Python running: {line}", flush=True)
+            sys.stdout.buffer.write(result.stdout)
+            if result.stdout and not result.stdout.endswith(b"\n"):
+                sys.stdout.buffer.write(b"\n")
+            if result.returncode:
+                failed.append((line, result.returncode))
+                print(f"Python failed: {line} (exit {result.returncode})", flush=True)
+            else:
+                print(f"Python passed: {line}", flush=True)
+    if failed:
+        raise SystemExit(f"Failed Python cases: {failed}")
 
 
 if __name__ == "__main__":

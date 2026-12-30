@@ -121,3 +121,36 @@ if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups unkno
     exit 1
 fi
 grep -Fq "invalid incremental verification groups: 'unknown'" log || { cat log; exit 1; }
+
+# Exercise the installed harness in this disposable checkout. The two probes
+# can finish only if they overlap, even when selected from separate groups.
+cat >probe.py <<'PY'
+from pathlib import Path
+import sys
+import time
+
+name, peer = sys.argv[1:]
+Path(name).touch()
+deadline = time.monotonic() + 5
+while not Path(peer).exists():
+    if time.monotonic() >= deadline:
+        sys.exit("missing concurrent sibling")
+    time.sleep(0.01)
+if Path("inject").exists() and name == "first":
+    sys.exit("injected probe failure")
+PY
+printf 'a\tprobe.py first second\nb\tprobe.py second first\n' >formal/vectors/python_cases.tsv
+python3 -I -m harness.cases a b >log
+grep -Fxq $'Python passed: a\tprobe.py first second' log
+grep -Fxq $'Python passed: b\tprobe.py second first' log
+touch inject
+if python3 -I -m harness.cases a b >log 2>&1; then
+    echo "accepted a failed parallel probe" >&2
+    exit 1
+fi
+grep -Fxq 'injected probe failure' log
+grep -Fxq $'Python passed: b\tprobe.py second first' log
+if grep -Fq $'Python passed: a\t' log; then
+    echo "published a pass for the failed probe" >&2
+    exit 1
+fi
