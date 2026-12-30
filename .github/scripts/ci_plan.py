@@ -146,7 +146,9 @@ def main(argv=None):
         with open(args.github_output, "a", encoding="utf-8") as fh:
             fh.write(f"full={'true' if result['full'] else 'false'}\n")
             fh.write(f"mode={result['mode']}\n")
-            fh.write(f"groups={json.dumps(result['groups'])}\n")
+            # The engine is enqueued immediately. Collection still needs every stage.
+            matrix = [group for group in result["groups"] if group != "engine-blood"]
+            fh.write(f"matrix={json.dumps(matrix)}\n")
             job_stages = {group: stages([group]) for group in result["groups"]}
             fh.write(f"stages={json.dumps(job_stages)}\n")
             fh.write(f"groups_csv={','.join(result['groups'])}\n")
