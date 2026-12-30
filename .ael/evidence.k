@@ -127,5 +127,10 @@ ael.Component("pr_review") {
 }
 
 impl.Bind(ref.component("pr_review")) {
-    owns = [impl.glob(".github/scripts/review.py"), impl.glob(".github/scripts/test_review.py")]
+    owns = [
+        impl.glob(".github/scripts/review.py"),
+        impl.glob(".github/scripts/test_review.py"),
+        impl.glob(".github/scripts/triage.py"),
+        impl.glob(".github/scripts/test_triage.py")
+    ]
 }
