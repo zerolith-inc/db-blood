@@ -306,6 +306,9 @@ def report(answer, *, advisory=False):
     return result, "\n".join("    " + line for line in summary.splitlines())
 
 
+import urllib.error
+
+
 def prior(runs, name, prefix):
     for run in runs:
         if ((run.get("app") or {}).get("slug") == "github-actions" and run["name"] == name
@@ -396,9 +399,12 @@ def changed_paths(base_rev, head_rev):
     return [p for p in git("diff", "--no-renames", "--name-only", "-z", base_rev, head_rev).split("\0") if p]
 
 
-def code_diff(base_rev, head_rev, unified=3):
-    return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", f"-U{unified}",
-               base_rev, head_rev, "--", ".", ":(exclude).ael/ael.pins")
+def bounded_code_diff(base_rev, head_rev, limit=MAX_INPUT_BYTES, unified=3):
+    return bounded_git_output(
+        ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", f"-U{unified}",
+         base_rev, head_rev, "--", ".", ":(exclude).ael/ael.pins"],
+        limit,
+    )
 
 
 def pin_entries_at(rev):
@@ -406,14 +412,17 @@ def pin_entries_at(rev):
     if p.returncode != 0:
         return set()
     doc = json.loads(p.stdout)
+    if not isinstance(doc, dict) or not isinstance(doc.get("entities", {}), dict):
+        raise ValueError("Invalid ael.pins structure")
     items = set()
     for ent, body in doc.get("entities", {}).items():
         if not isinstance(body, dict):
-            continue
+            raise ValueError("Invalid ael.pins entity")
         for sec, entries in body.items():
-            if isinstance(entries, dict):
-                for key in entries:
-                    items.add((ent, sec, key))
+            if not isinstance(entries, dict):
+                raise ValueError("Invalid ael.pins section")
+            for key in entries:
+                items.add((ent, sec, key))
     return items
 
 
@@ -534,7 +543,7 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
                     ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", before, head],
                     MAX_INPUT_BYTES,
                 )
-                return True, False, ("x" * (MAX_INPUT_BYTES + 1) if overflow else delta_out)
+                return True, False, (None if overflow else delta_out)
             return False, False, None
 
         if dispute or inputs.get("integration"):
@@ -547,46 +556,63 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
         if before_tree != old_head_tree:
             return False, False, None
 
+        old_pins = pin_binding_delta(old_base, before)
+        new_pins = pin_binding_delta(base, head)
+        pins_same = old_pins == new_pins
+
+        old_code, old_over = bounded_code_diff(old_base, before)
+        new_code, new_over = bounded_code_diff(base, head)
+        if old_over or new_over:
+            return True, False, None
+        code_same = old_code == new_code
+
         old_files = changed_paths(old_base, before)
         base_files = changed_paths(old_base, base)
-        old_contracts = context(old_base, before, old_files)
-        old_code = code_diff(old_base, before)
-        new_code = code_diff(base, head)
-
         dir_to_pkg, edges = blood_dependency_graph((old_base, base, head))
+        rev_edges = {}
+        for src, dsts in edges.items():
+            for dst in dsts:
+                rev_edges.setdefault(dst, set()).add(src)
+
         pr_non_pin = [f for f in set(old_files) | set(cur_files) if f and f != ".ael/ael.pins"]
         base_non_pin = [f for f in base_files if f and f != ".ael/ael.pins"]
         pr_units = {path_unit(f, dir_to_pkg) for f in pr_non_pin}
-        base_units = {path_unit(f, dir_to_pkg) for f in base_non_pin}
-        pr_reach = reachable_units(pr_units, edges)
-        base_reach = reachable_units(base_units, edges)
+        base_file_units = [(f, path_unit(f, dir_to_pkg)) for f in base_non_pin]
+        base_units = {u for _, u in base_file_units}
+        related_units = reachable_units(pr_units, edges) | reachable_units(pr_units, rev_edges)
 
         orthogonal = (
-            old_code == new_code
-            and pin_binding_delta(old_base, before) == pin_binding_delta(base, head)
-            and old_contracts == inputs.get("contracts")
+            code_same
+            and pins_same
             and "GLOBAL" not in (pr_units | base_units)
-            and pr_reach.isdisjoint(base_units)
-            and base_reach.isdisjoint(pr_units)
+            and related_units.isdisjoint(base_units)
+            and context(old_base, before, old_files) == inputs.get("contracts")
         )
         if orthogonal:
             return True, True, None
 
-        if old_code == new_code:
+        if code_same:
             patch_section = "PR code diff against base is unchanged across the base advance."
         else:
             patch_diff, overflow = patch_delta_text(old_code, new_code, MAX_INPUT_BYTES)
             if overflow:
-                return True, False, "x" * (MAX_INPUT_BYTES + 1)
+                return True, False, None
             patch_section = f"Changes to PR diff since previous review:\n{patch_diff}"
 
-        related_base_files = []
+        if not pins_same:
+            added_delta = sorted(new_pins[0] - old_pins[0]) + sorted(old_pins[1] - new_pins[1])
+            removed_delta = sorted(old_pins[0] - new_pins[0]) + sorted(new_pins[1] - old_pins[1])
+            pin_lines = [f"+ {e}:{s}:{k}" for e, s, k in added_delta] + [f"- {e}:{s}:{k}" for e, s, k in removed_delta]
+            pin_text = "\n".join(pin_lines)
+            if len(patch_section.encode("utf-8")) + len(pin_text.encode("utf-8")) + 128 > MAX_INPUT_BYTES:
+                return True, False, None
+            patch_section += f"\n\nChanges to PR .ael/ael.pins bindings since previous review:\n{pin_text}"
+
         contract_paths = set((inputs.get("contracts") or {}).keys())
-        for f in base_non_pin:
-            u = path_unit(f, dir_to_pkg)
-            if ("GLOBAL" in pr_units or u == "GLOBAL" or f in contract_paths
-                    or u in pr_reach or not reachable_units({u}, edges).isdisjoint(pr_units)):
-                related_base_files.append(f)
+        related_base_files = [
+            f for f, u in base_file_units
+            if "GLOBAL" in pr_units or u == "GLOBAL" or f in contract_paths or u in related_units
+        ]
 
         if related_base_files:
             budget = max(1, MAX_INPUT_BYTES - len(patch_section.encode("utf-8")))
@@ -596,13 +622,13 @@ def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_file
                 budget,
             )
             if overflow:
-                return True, False, "x" * (MAX_INPUT_BYTES + 1)
+                return True, False, None
             base_section = f"Base branch changes in related scopes ({old_base[:8]}..{base[:8]}):\n{scoped_base_diff}"
         else:
             base_section = f"No base branch changes in related scopes ({old_base[:8]}..{base[:8]})."
 
         return True, False, patch_section + "\n\n" + base_section
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, ValueError):
         return False, False, None
 
 
@@ -627,16 +653,17 @@ def evaluate(role, inputs, old, same, dispute, delta, *, guide=None):
             return old["conclusion"], previous, "Reused identical review"
         else:
             inputs = dict(inputs, previous=previous)
-            incremental = dict(inputs, incremental=delta)
-            compacted_inc, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
-            if fits_limit(inc_payload, MAX_INPUT_BYTES):
-                kind = "Incremental review"
-                instructions += ("\nRecheck previous findings, the incremental patch and its "
-                                 "effects only.")
-                instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
-                                 "without new evidence.")
-                conclusion, summary = assess(instructions, compacted_inc, inc_payload)
-                return conclusion, summary, kind
+            if delta is not None:
+                incremental = dict(inputs, incremental=delta)
+                compacted_inc, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
+                if fits_limit(inc_payload, MAX_INPUT_BYTES):
+                    kind = "Incremental review"
+                    instructions += ("\nRecheck previous findings, the incremental patch and its "
+                                     "effects only.")
+                    instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
+                                     "without new evidence.")
+                    conclusion, summary = assess(instructions, compacted_inc, inc_payload)
+                    return conclusion, summary, kind
             instructions += "\nReview the entire current patch and recheck previous findings."
             instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
                              "without new evidence.")
@@ -683,7 +710,12 @@ def main():
     before = head if dispute else env.get("BEFORE", "")
     runs = []
     if re.fullmatch("[0-9a-f]{40}", before) and before != "0" * 40:
-        runs = request(f"{API}/commits/{before}/check-runs?per_page=100")["check_runs"]
+        try:
+            runs = request(f"{API}/commits/{before}/check-runs?per_page=100")["check_runs"]
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code not in (404, 422):
+                raise
     import threading
     plan_lock = threading.Lock()
     plan_cache = {}
