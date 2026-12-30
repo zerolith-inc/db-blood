@@ -54,3 +54,7 @@ Cells show median TPS [min–max] / median p95 / median p99 (µs). The last colu
 | simple 32 | 13,156 [4,604–19,283] / 6,526 / 13,869 | 13,468 [9,727–21,381] / 7,047 / 15,499 | 25,252 [10,618–51,379] / 4,199 / 9,591 | 3.3 % |
 
 At eight Prepared clients, median CPU percentages by TID from Linux per-thread schedstat were [28.13, 0, 0, 0, 0, 0, 0] on base and [23.98, 0, 0, 1.29, 1.45, 1.49, 1.33] on the candidate. All single-client Prepared runs stayed on the reactor. The eight-client median paired throughput change was negative. Recheck under controlled load before attributing any timing change to dispatch.
+
+## Admission work per binding
+
+A separate diagnostic at `9645b302` queued Execute(0) for 16 clients on the same 128-column table with no primary key. Warm the branch schedule, bind `SELECT id FROM t WHERE id=$1` on all clients, and call the parallel dispatcher before executing one fallback per turn. Instrument only the call to primary_column inside worker_point with one counted buffer clone, sampling std.perf.buffer_copies across each dispatch. The original dispatcher made 135 probes (16 + 15 + … + 2). The lone final Execute does not contend. Storing the structural decision at Bind reduced retry probes to zero. Each binding pays at most one schema pass for this check. The dispatcher still checks readiness, transaction state, credentials, target and cut at Execute. A native test revokes a grant or crosses its credential deadline after a successful Bind.
