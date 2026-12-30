@@ -15,12 +15,6 @@ priv fn add_select_terms(scan: RowFilter, mut terms: Vec<BoundTerm>) {
     }
 }
 
-priv fn select_terms(scan: RowFilter) -> Vec<BoundTerm> {
-    let terms: Vec<BoundTerm> = []
-    add_select_terms(scan, mut terms)
-    terms
-}
-
 priv fn equality_term(terms: [BoundTerm], slot: u64) -> Option<u64> {
     for i in 0..terms.len() {
         if terms[i].slot == slot && terms[i].op == "=" { return .Some(i) }
@@ -28,10 +22,23 @@ priv fn equality_term(terms: [BoundTerm], slot: u64) -> Option<u64> {
     .None
 }
 
-priv fn full_equality(slots: [u64], terms: [BoundTerm]) -> bool {
+// Single-column IN lists scale linearly with the query text, whereas independent
+// IN lists across multiple composite-key columns form a Cartesian product. Cap
+// multi-list point enumeration so large products fall back to bounded range scans.
+priv fn point_lookup_ready(slots: [u64], terms: [BoundTerm]) -> bool {
     if slots.is_empty() { return false }
-    for slot in slots { if equality_term(terms, slot).is_none() { return false } }
-    true
+    let product = 1u64
+    let multi = 0u64
+    for slot in slots {
+        let .Some(i) = equality_term(terms, slot) else { return false }
+        let count = terms[i].values.len()
+        if count == 0 { return true }
+        if count > 1 {
+            multi += 1
+            if product > 64 / count { product = 65 } else { product *= count }
+        }
+    }
+    multi <= 1 || product <= 64
 }
 
 priv fn unique_slots(idx: catalog.Index) -> Vec<u64> {
@@ -62,7 +69,7 @@ priv fn select_path(mut e: transactions.Engine, tx: u64, table: catalog.Table, t
     sort: SortKey, mut cache: SchemaCache) -> Path fails { transactions.Error, branches.Error, catalog.Error } {
     if !table.view.is_empty() || (terms.is_empty() && !(sort is .Column(_))) { return .Heap }
     let primary = catalog.primary_columns(table)?
-    if full_equality(primary, terms) { return .Heap }
+    if point_lookup_ready(primary, terms) { return .Heap }
     let selected = Path.Heap
     let best = primary_prefix_rank(primary, terms, sort)
     let can_improve = if best >= 4 {
@@ -75,7 +82,7 @@ priv fn select_path(mut e: transactions.Engine, tx: u64, table: catalog.Table, t
     for idx in read_indexes(mut e, tx, table, mut cache)? {
         if idx.lower || !idx.predicate.is_empty() { continue }
         let equality = equality_term(terms, idx.column).is_some()
-        if equality && full_equality(unique_slots(idx), terms) { return .Index(idx.name.clone()) }
+        if equality && point_lookup_ready(unique_slots(idx), terms) { return .Index(idx.name.clone()) }
         let ordered = !idx.hash && idx.pattern.is_empty()
         let matches_order = ordered && sort is .Column(pos) && pos == idx.column
         let rank = if equality { if matches_order { 5u64 } else { 3u64 } }
@@ -192,6 +199,32 @@ priv fn primary_input(table: catalog.Table, slots: [u64], terms: [BoundTerm], so
         if sort is .Column(slot) && slot == slots[leading_len] { ordered = true }
         return .{ kind: .Mapping, ordered, spans: [move span] }
     }
+    if slots.len() > 1 && equality_term(terms, slots[0]) is .Some(i) &&
+        terms[i].values.len() > 0 && terms[i].values.len() <= 64 {
+        let kinds: Vec<keys.Kind> = []
+        let columns: Vec<keys.Column> = []
+        let empty: Vec<keys.Value> = []
+        for slot in slots {
+            let kind = table.columns[slot].kind
+            kinds.push(kind)
+            columns.push(.{ kind })
+            empty.push(.Null)
+        }
+        let base = catalog.composite(table.name, kinds, empty)?
+        let .Ok(suffix) = try keys.encode(columns, empty) else { fail catalog.Error.Corrupt }
+        base.truncate(base.len() - suffix.len())
+        let spans: Vec<keys.Group> = []
+        let seen: Set<Vec<u8>> = Set.new()
+        for cell in terms[i].values {
+            let .Ok(part) = try keys.encode([columns[0]], [cell.clone()]) else { fail catalog.Error.Corrupt }
+            let prefix = base.clone()
+            prefix.push_bytes(part)
+            let group = keys.prefix_group(move prefix)
+            if seen.insert(group.lower.clone()) { spans.push(move group) }
+        }
+        if ordered { spans.sort_by { a, b => a.lower.cmp(b.lower) } }
+        return .{ kind: .Mapping, ordered, spans: move spans }
+    }
     if ordered { return .{ kind: .Mapping, ordered, spans: [catalog.primary_group(table.name)?] } }
     .{ spans: [catalog.heap_group(table.name)?] }
 }
@@ -203,7 +236,7 @@ priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     if path is .Heap {
         let slots = catalog.primary_columns(table)?
         if slots.is_empty() { return .{ spans: [catalog.heap_group(table.name)?] } }
-        if full_equality(slots, terms) {
+        if point_lookup_ready(slots, terms) {
             return .{ points: select_points(mut e, tx, table, table.name, slots, terms)? }
         }
         return primary_input(table, slots, terms, sort)?
@@ -214,7 +247,7 @@ priv fn select_input(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     let idx = catalog.read_index(table, key, bytes)?
     if idx.lower || !idx.predicate.is_empty() { fail Diagnostic { code: "0A000" } }
     let slots = unique_slots(idx)
-    if full_equality(slots, terms) {
+    if point_lookup_ready(slots, terms) {
         return .{ points: select_points(mut e, tx, table, name, slots, terms)? }
     }
     let kind = table.columns[idx.column].kind

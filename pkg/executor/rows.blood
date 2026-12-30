@@ -103,20 +103,54 @@ priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Comparison>
     column_filter(pos, table.columns[pos], filter, at, mut params)?
 }
 
+priv fn literal_oid(item: parser.Literal) -> u64 {
+    match item {
+        .Null | .String(_) => 705,
+        .Boolean(_) => 16,
+        .Integer(n) => if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() { 23 } else { 20 },
+        .WideInteger(_) | .Decimal(_) => 1700,
+        _ => 0,
+    }
+}
+
 priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison, at: parser.Locations, mut params: Parameters)
     -> RowFilter fails { Diagnostic } {
     if filter.op is .IsNull || filter.op is .IsNotNull { return .NullTest(pos, filter.op is .IsNull) }
     if filter.op is .In {
+        let lhs_oid = field_oid(field)
+        let common: Option<u64> = .Some(lhs_oid)
+        let constants = 0u64
+        for i in 0..filter.alternatives.len()+1 {
+            let item = if i == 0 { filter.value } else { filter.alternatives[i-1].0 }
+            if !(item is .Parameter(_)) {
+                constants += 1
+                if common is .Some(oid) { common = catalog_common(oid, literal_oid(item)) }
+            }
+        }
+        let grouped = constants > 1 && common.is_some()
+        let common_oid = if grouped { catalog_output_type(common ?? lhs_oid) } else { lhs_oid }
         let values: Vec<keys.Value> = []
         let oid = 0u64
         let widened = false
-        for i in 0..filter.alternatives.len()+1 {
-            let (item, location) = if i == 0 { (filter.value.clone(), at.operand) } else { filter.alternatives[i-1].clone() }
-            let bound = single_filter(pos, field, item, .Equal, location, at, mut params)?
-            if bound is .Column(_, form, cell, _) {
-                oid = form
-                if !(cell is .Null) { values.push(cell.clone()) }
-            } else { widened = true }
+        for group in 0..(if grouped { 2u64 } else { 1u64 }) {
+            for i in 0..filter.alternatives.len()+1 {
+                let (item, location) = if i == 0 { (filter.value.clone(), at.operand) } else { filter.alternatives[i-1].clone() }
+                if grouped && (item is .Parameter(_)) != (group == 1) { continue }
+                if grouped && group == 0 && catalog_integer(lhs_oid) && common_oid != lhs_oid && item is .String(raw) {
+                    let text = raw.clone()
+                    if common_oid == 1700 { item = .Decimal(move text) }
+                    else {
+                        let parsed = integer_value(text, common_oid, location, false)? ?? ""
+                        let n = std.num.parse_i64(parsed) ?? fail Diagnostic { code: "XX000" }
+                        item = .Integer(n)
+                    }
+                }
+                let bound = single_filter(pos, field, item, .Equal, location, at, mut params)?
+                if bound is .Column(_, form, cell, _) {
+                    oid = form
+                    if !(cell is .Null) { values.push(cell.clone()) }
+                } else { widened = true }
+            }
         }
         // Conversion order matters for diagnostics. Index only the resulting
         // non-NULL comparison keys, after all operands have been bound.
@@ -144,7 +178,10 @@ priv fn increment_decimal_magnitude(mut n: Decimal) {
 priv fn decimal_integer_filter(pos: u64, kind: keys.Kind, smallint: bool, raw: str, op: parser.Operator,
     at: parser.Locations, location: i32) -> RowFilter fails { Diagnostic } {
     let n = decimal_input(raw, location)?
-    if n.special != 0 { fail Diagnostic { code: "22P02", position: location } }
+    if n.special != 0 {
+        if n.special == 2 { return if op is .NotEqual { .NullTest(pos, false) } else { .Never } }
+        return outside_range(pos, kind, n.special < 0, op)
+    }
     let _ = decimal_output(n)?
     let fractional = n.value.scale > 0 && (for i in 0..std.num.min(n.value.digits.len(), n.value.scale.to_u64()) {
         if n.value.digits[i] != 0 { break true }
@@ -531,14 +568,14 @@ priv fn count_rows(mut fetch: Fetch, size: u64, path: Path, label: str) -> Outpu
 priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess, stmt: parser.Statement,
     plan: Plan, binding: Binding, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch) -> Output
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let .Select { targets, predicate, conjuncts, order, descending, page, count, .. } = stmt
+    let .Select { targets, predicate, conjuncts, excluded, order, descending, page, count, .. } = stmt
         else { fail Diagnostic { code: "XX000" } }
     let (projection, filter) = analyze_select(table, targets, predicate, conjuncts, order, at, mut params)?
     let oid = if origins || filter.oid.is_some() { object_id(mut e, tx, table.name)? } else { 0u32 }
     if filter.overflow { fail Diagnostic { code: "22003" } }
     if filter.tuple_attribute { fail Diagnostic { code: "0A000" } }
     let sort = filter.sort
-    let scan = if binding is .NoRows || (filter.oid is .Some(id) && id != oid) { RowFilter.Never } else { move filter.scan }
+    let scan = if excluded || binding is .NoRows || (filter.oid is .Some(id) && id != oid) { RowFilter.Never } else { move filter.scan }
     let sources = move projection.sources
     let fields = row_fields(table, if origins { oid } else { 0u32 }, sources, targets)
     // SQL LIMIT bounds the entire result, independently of each Execute
@@ -547,7 +584,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
     if slice.limit == 0 || (count && slice.offset > 0) {
         return take_rows(mut fetch, if count { count_fields(at.count_name) } else { fields })?
     }
-    let terms = select_terms(scan)
+    let terms = if scan is .Never { [] } else { move filter.plan_terms }
     let forced_heap = plan.forced && plan.path is .Heap
     let selected = if !plan.forced && binding is .Deferred && !(scan is .Never) {
         select_path(mut e, tx, table, terms, if slice.limit == std.u64.MAX { .Constant } else { sort }, mut params.decoded)?

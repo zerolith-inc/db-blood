@@ -1228,15 +1228,61 @@ priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Va
     catalog_bound_query(mut e, s, query, sources, describe, mut params, mut fetch, changes, forced_heap, false)?.0
 }
 
+priv fn reusable_call_name(name: str) -> bool {
+    match name {
+        "char_length" | "character_length" | "length" | "octet_length" | "lower" | "upper" | "reverse" |
+        "btrim" | "ltrim" | "rtrim" | "replace" | "repeat" | "left" | "right" | "substr" | "substring" |
+        "position" | "strpos" | "starts_with" | "split_part" | "md5" | "abs" | "sign" | "mod" | "div" |
+        "gcd" | "lcm" | "floor" | "round" | "trunc" | "booleq" | "boolne" | "float4" | "float8" => true,
+        _ => false,
+    }
+}
+
 // Check syntax as well as the bound plan: some session functions and
 // temporal casts have already become literals by the end of analysis.
 priv fn reusable_expr(expr: std.json.Value, parameters: bool) -> bool fails { NotFound } {
     if expr.get_view("A_Const").is_some() { return true }
     if expr.get_view("ParamRef").is_some() { return parameters }
     if expr.get_view("A_Expr") is .Some(op) {
-        if attribute(op, "kind")? != "AEXPR_OP" { return false }
+        let kind = attribute(op, "kind")?
+        if kind != "AEXPR_OP" && kind != "AEXPR_NULLIF" && kind != "AEXPR_DISTINCT" && kind != "AEXPR_NOT_DISTINCT" { return false }
         if op.get_view("lexpr") is .Some(left) && !reusable_expr(left, parameters)? { return false }
         return reusable_expr(op.get_view("rexpr") ?? fail NotFound {}, parameters)?
+    }
+    for key in ["CoalesceExpr", "MinMaxExpr", "BoolExpr"] {
+        if expr.get_view(key) is .Some(node) {
+            let args = node.get_view("args") ?? fail NotFound {}
+            for i in 0..args.len() {
+                if !reusable_expr(args.at_view(i) ?? fail NotFound {}, parameters)? { return false }
+            }
+            return true
+        }
+    }
+    for key in ["NullTest", "BooleanTest"] {
+        if expr.get_view(key) is .Some(node) {
+            return reusable_expr(node.get_view("arg") ?? fail NotFound {}, parameters)?
+        }
+    }
+    if expr.get_view("CaseExpr") is .Some(node) {
+        if node.get_view("arg") is .Some(arg) && !reusable_expr(arg, parameters)? { return false }
+        let choices = node.get_view("args") ?? fail NotFound {}
+        for i in 0..choices.len() {
+            let branch = (choices.at_view(i) ?? fail NotFound {}).get_view("CaseWhen") ?? fail NotFound {}
+            if !reusable_expr(branch.get_view("expr") ?? fail NotFound {}, parameters)? { return false }
+            if !reusable_expr(branch.get_view("result") ?? fail NotFound {}, parameters)? { return false }
+        }
+        if node.get_view("defresult") is .Some(def) && !reusable_expr(def, parameters)? { return false }
+        return true
+    }
+    if expr.get_view("FuncCall") is .Some(call) {
+        if (try parser.value_fields(call, ["funcname", "args", "funcformat", "location"])) is .Err(_) { return false }
+        let .Ok(name) = try catalog_name(call.get_view("funcname") ?? fail NotFound {}) else { return false }
+        if !reusable_call_name(name) { return false }
+        let .Some(args) = call.get_view("args") else { return false }
+        for i in 0..args.len() {
+            if !reusable_expr(args.at_view(i) ?? fail NotFound {}, parameters)? { return false }
+        }
+        return true
     }
     let .Some(cast) = expr.get_view("TypeCast") else { return false }
     let ty = cast.get_view("typeName") ?? fail NotFound {}
@@ -1272,7 +1318,9 @@ priv fn projection_inputs(mut expr: Scalar) -> bool {
     }
     match expr.op {
         .Parameter(n) => expr.op = .Input(n - 1),
-        .Literal | .Math(_) | .Compare(_) | .Convert | .Concat | .Bitwise(_) => {},
+        .Literal | .Subject | .Math(_) | .Compare(_) | .Distinct(_) | .Convert | .Concat | .Bitwise(_) |
+        .Choose(_) | .NullIf | .IsNull(_) | .BooleanTest(_) | .Not | .And | .Or | .Case(_) => {},
+        .Call(name) if reusable_call_name(name) => {},
         _ => return false,
     }
     for arg in mut expr.args { if !projection_inputs(mut arg) { return false } }

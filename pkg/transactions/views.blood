@@ -100,10 +100,15 @@ pub fn Engine.scan(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>
 
 pub fn Engine.scan_bounded(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     limit: u64, reverse: bool) -> Vec<types.Change> fails { Error, branches.Error } {
+    scan_bounded_counted(mut e, id, lower, upper, limit, reverse)?.0
+}
+
+priv fn scan_bounded_counted(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool) -> (Vec<types.Change>, u64) fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
     if e.active[i].temp.selected {
         let _ = e.db.cut(e.active[i].reader)?
-        if limit == 0 { return [] }
+        if limit == 0 { return ([], 0) }
         return temporary_bounded(e.active[i].temp, lower, upper, limit, reverse)
     }
     if e.active[i].level is .Serializable {
@@ -114,10 +119,46 @@ pub fn Engine.scan_bounded(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option
         e.trace = .Some(move spans)
     }
     let tx = e.active[i]
-    if limit == 0 { let _ = e.db.cut(tx.reader)?; return [] }
-    let edits = bounded_edits(tx.edits, tx.visible_edits, lower, upper, limit, reverse)
-    if reverse { edits.reverse() }
-    e.db.scan_with_bounded(tx.reader, lower, upper, edits, limit, reverse)?
+    let _ = e.db.cut(tx.reader)?
+    if limit == 0 { return ([], 0) }
+    let cur_lo = lower.clone()
+    let cur_hi = upper.clone()
+    let out: Vec<types.Change> = []
+    let cloned = 0u64
+    let page_cap = std.num.min(std.num.max(limit, 8u64), 64u64)
+    while out.len() < limit {
+        if cur_hi is .Some(end) && std.bytes.cmp(cur_lo, end) != .Less { break }
+        let need = limit - out.len()
+        let edits = private_edit_page(tx.edits, tx.visible_edits, cur_lo, cur_hi, page_cap, reverse)
+        cloned += edits.len()
+        if edits.len() < page_cap {
+            if reverse { edits.reverse() }
+            let part = if edits.is_empty() {
+                e.db.scan_bounded(tx.reader, cur_lo, cur_hi, need, reverse)?
+            } else {
+                e.db.scan_with_bounded(tx.reader, cur_lo, cur_hi, edits, need, reverse)?
+            }
+            for row in move part { out.push(move row) }
+            break
+        }
+        if !reverse {
+            let last_key = edits[edits.len() - 1].key.clone()
+            let sub_hi = successor(last_key)
+            let part = e.db.scan_with_bounded(tx.reader, cur_lo, sub_hi, edits, need, false)?
+            for row in move part { out.push(move row) }
+            let .Some(next_lo) = move sub_hi else { break }
+            cur_lo = move next_lo
+        } else {
+            let floor_key = edits[edits.len() - 1].key.clone()
+            edits.reverse()
+            let part = e.db.scan_with_bounded(tx.reader, floor_key, cur_hi, edits, need, true)?
+            for row in move part { out.push(move row) }
+            if floor_key == cur_lo { break }
+            cur_hi = .Some(move floor_key)
+        }
+        page_cap = std.num.min(page_cap * 2, 256u64)
+    }
+    (move out, cloned)
 }
 
 // Observe actual KV intervals independently of the executor's plan label.
@@ -220,29 +261,25 @@ priv fn visit_private<V>(tree: std.BTreeMap<Vec<u8>, V>, lower: Vec<u8>, upper: 
     }
 }
 
-// The highest priority layer can stop after its kth live key. Keep every
-// intervening tombstone because each can suppress a lower-priority entry.
-priv fn bounded_edits(log: EditLog, before: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
-    limit: u64, reverse: bool) -> Vec<types.Change> {
+// Pull at most max_edits visible private entries (live or tombstone) in scan order
+// so bounded merges never materialize O(N) higher tombstones ahead of lower base keys.
+priv fn private_edit_page(log: EditLog, before: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    max_edits: u64, reverse: bool) -> Vec<types.Change> {
     let rows: Vec<types.Change> = []
-    if before == 0 { return rows }
-    let live = 0u64
-    visit_private(log.places, lower, upper, limit, reverse) { _, positions =>
+    if before == 0 || max_edits == 0 { return rows }
+    visit_private(log.places, lower, upper, max_edits, reverse) { _, positions =>
         if visible_position(positions, before) is .Some(pos) {
-            if log.entries[pos].value.is_some() { live += 1 }
             rows.push(log.entries[pos].clone())
         }
-        live == limit
+        rows.len() == max_edits
     }
     move rows
 }
 
-priv fn temporary_bounded(view: PrivateView, lower: Vec<u8>, upper: Option<Vec<u8>>,
-    limit: u64, reverse: bool) -> Vec<types.Change> {
-    let edits = bounded_edits(view.edits, view.visible, lower, upper, limit, reverse)
-    let rows: Vec<types.Change> = []
+priv fn merge_temporary_subrange(base: std.BTreeMap<Vec<u8>, Vec<u8>>, edits: [types.Change],
+    lower: Vec<u8>, upper: Option<Vec<u8>>, limit: u64, reverse: bool, mut rows: Vec<types.Change>) {
     let i = 0u64
-    visit_private(view.base.rows, lower, upper, limit, reverse) { key, value =>
+    visit_private(base, lower, upper, limit, reverse) { key, value =>
         let shadowed = false
         while i < edits.len() {
             let order = std.bytes.cmp(edits[i].key, key)
@@ -259,5 +296,36 @@ priv fn temporary_bounded(view: PrivateView, lower: Vec<u8>, upper: Option<Vec<u
         if edits[i].value.is_some() { rows.push(edits[i].clone()) }
         i += 1
     }
-    move rows
+}
+
+priv fn temporary_bounded(view: PrivateView, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool) -> (Vec<types.Change>, u64) {
+    let cur_lo = lower.clone()
+    let cur_hi = upper.clone()
+    let rows: Vec<types.Change> = []
+    let cloned = 0u64
+    let page_cap = std.num.min(std.num.max(limit, 8u64), 64u64)
+    while rows.len() < limit {
+        if cur_hi is .Some(end) && std.bytes.cmp(cur_lo, end) != .Less { break }
+        let edits = private_edit_page(view.edits, view.visible, cur_lo, cur_hi, page_cap, reverse)
+        cloned += edits.len()
+        if edits.len() < page_cap {
+            merge_temporary_subrange(view.base.rows, edits, cur_lo, cur_hi, limit, reverse, mut rows)
+            break
+        }
+        if !reverse {
+            let last_key = edits[edits.len() - 1].key.clone()
+            let sub_hi = successor(last_key)
+            merge_temporary_subrange(view.base.rows, edits, cur_lo, sub_hi, limit, false, mut rows)
+            let .Some(next_lo) = move sub_hi else { break }
+            cur_lo = move next_lo
+        } else {
+            let floor_key = edits[edits.len() - 1].key.clone()
+            merge_temporary_subrange(view.base.rows, edits, floor_key, cur_hi, limit, true, mut rows)
+            if floor_key == cur_lo { break }
+            cur_hi = .Some(move floor_key)
+        }
+        page_cap = std.num.min(page_cap * 2, 256u64)
+    }
+    (move rows, cloned)
 }
