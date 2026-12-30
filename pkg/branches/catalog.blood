@@ -101,7 +101,7 @@ priv fn validate(c: Catalog, version: u64, time: u64, edit: Edit) fails { Error 
         .Drop(id) => {
             if c.live[live_root(c, id)?].protected { fail .Invalid }
         },
-        .Release(id) => { let _ = find_root(c.pins, id)? },
+        .Release(id) => { let _ = pin_root(c, id)? },
         .Fork { name, source } | .Pin { name, source } => {
             require_cut(c, source)?
             check_raw(c, c.nodes[node_index(c, source)].branch, source, name, time, edit is .Fork { .. })?
@@ -112,7 +112,7 @@ priv fn validate(c: Catalog, version: u64, time: u64, edit: Edit) fails { Error 
 // Both command paths retire every due name before allocating a branch.
 // Recovery must see those retirements at earlier journal positions.
 priv fn check_allocation(c: Catalog, now: u64) fails { Error } {
-    for root in c.live { if expired(root, now) { fail .Invalid } }
+    if c.index.expirations.first_key_value_cloned() is .Some(((at, _), _)) && at <= now { fail .Invalid }
 }
 
 // A raw create records a cut without its selector. A live branch can
@@ -147,7 +147,7 @@ priv fn require_cut(c: Catalog, source: u64) fails { Error } {
     let i = node_index(c, source)
     if i == c.nodes.len() || c.nodes[i].id != source { fail .Invalid }
     // Unmanaged KV commands can only create shared, top-level names.
-    if scope_of(c.receipts, c.nodes[i].branch)? != 0 { fail .Invalid }
+    if indexed_scope(c, c.nodes[i].branch)? != 0 { fail .Invalid }
 }
 
 priv fn publish(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
@@ -156,13 +156,16 @@ priv fn publish(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Err
 }
 
 priv fn publish_validated(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
+    if edit is .Managed(item) && item.outcome is .Changed(_) && item.action is .Lifetime { id, .. } {
+        forget_deadline(mut c, id)?
+    }
     if edit is .Materialized { receipt, changes } {
         apply_work(mut c, receipt, changes)?
     } else if edit is .Managed(item) {
         if effect(item)? is .Some(mutation) { apply_effect(mut c, version, mutation)? }
-        c.receipts.push(item.clone())
-        if item.outcome is .Pinned(_) { project(mut c.pins, c.receipts, item)? }
-        else { project(mut c.live, c.receipts, item)? }
+        record_receipt(mut c, item)
+        if item.outcome is .Pinned(_) { project(mut c.pins, c.receipts, item, c.index.scope_by_branch.get_cloned(item.version))? }
+        else { project(mut c.live, c.receipts, item, c.index.scope_by_branch.get_cloned(item.version))? }
     } else {
         match edit {
             .Fork { source, .. } | .Pin { source, .. } =>
@@ -172,12 +175,19 @@ priv fn publish_validated(mut c: Catalog, version: u64, time: u64, edit: Edit) f
         }
         apply_effect(mut c, version, edit)?
     }
+    if edit is .Managed(item) && item.outcome is .Changed(.Some(at)) && item.action is .Lifetime { id, .. } {
+        c.index.expirations.insert((at, id), true)
+    }
+    if c.live.len() > c.index.live.len() && c.live[c.live.len() - 1].expires_at is .Some(at) {
+        c.index.expirations.insert((at, version), true)
+    }
     let last = c.nodes.len() - 1
     if c.nodes[last].id == version { index_node(mut c.index, c.nodes[last], last) }
     if c.live.len() > c.index.live.len() { c.index.live.insert(version, c.live.len() - 1) }
     if c.live.len() < c.index.live.len() { c.index.live = root_slots(c.live) }
     if c.pins.len() > c.index.pins.len() { c.index.pins.insert(version, c.pins.len() - 1) }
     if c.pins.len() < c.index.pins.len() { c.index.pins = root_slots(c.pins) }
+    track_activity(mut c, version)
     c.times.push(time)
     c.version = version
 }
@@ -206,7 +216,15 @@ priv fn apply_effect(mut c: Catalog, version: u64, edit: Edit) fails { Error } {
             c.live.push(.{ id: version, name: name.clone(), cut: version })
         },
         .Pin { name, source } => c.pins.push(.{ id: version, name: name.clone(), cut: source }),
-        .Drop(id) => c.live.retain { root => root.id != id },
+        .Drop(id) => {
+            forget_deadline(mut c, id)?
+            c.live.retain { root => root.id != id }
+        },
         .Release(id) => c.pins.retain { root => root.id != id },
     }
+}
+
+priv fn forget_deadline(mut c: Catalog, id: u64) fails { Error } {
+    let i = live_root(c, id)?
+    if c.live[i].expires_at is .Some(at) { let _ = c.index.expirations.remove((at, id)) }
 }

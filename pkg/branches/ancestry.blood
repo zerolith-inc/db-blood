@@ -27,7 +27,7 @@ priv fn raw_edit(c: Catalog, id: u64) -> Option<DirectoryEdit> {
 // The view a branch started from. Main and masked roots have none.
 priv fn birth(c: Catalog, id: u64) -> Option<Position> {
     if id == 0 { return .None }
-    let .Some(i) = receipt_index(c.receipts, id) else {
+    let .Some(i) = receipt_slot(c, id) else {
         let row = raw_edit(c, id)?
         let .Fork { source, .. } = row.edit else { return .None }
         return .Some(.{ branch: row.branch, cut: source })
@@ -36,7 +36,7 @@ priv fn birth(c: Catalog, id: u64) -> Option<Position> {
     let branch = match c.receipts[i].action {
         .Fork { branch, .. } | .Template { branch, .. } => branch,
         .Restore { pin, .. } => {
-            if receipt_index(c.receipts, pin) is .Some(j) {
+            if receipt_slot(c, pin) is .Some(j) {
                 let .Pin { branch, .. } = c.receipts[j].action else { return .None }
                 branch
             } else { raw_edit(c, pin)?.branch }
@@ -50,7 +50,11 @@ priv fn birth(c: Catalog, id: u64) -> Option<Position> {
 // everything that a set of views contains.
 priv fn known(c: Catalog, joins: Vec<Merge>, views: Vec<Position>) -> Map<u64, u64> {
     let seen: Map<u64, u64> = Map.new()
-    let work = views.clone()
+    extend_known(c, joins, mut seen, views.clone())
+    seen
+}
+
+priv fn extend_known(c: Catalog, joins: Vec<Merge>, mut seen: Map<u64, u64>, move work: Vec<Position>) {
     while (try work.pop()) is .Ok(at) {
         let prior = seen.get_cloned(at.branch)
         if prior is .Some(cut) && cut >= at.cut { continue }
@@ -63,7 +67,6 @@ priv fn known(c: Catalog, joins: Vec<Merge>, views: Vec<Position>) -> Map<u64, u
             i += 1
         }
     }
-    seen
 }
 
 // Latest common views, oldest first. Branches that approve each other's work
@@ -81,7 +84,7 @@ priv fn latest_common(c: Catalog, joins: Vec<Merge>, a: Map<u64, u64>, b: Map<u6
     for at in shared {
         if covered.get_cloned(at.branch) is .Some(cut) && cut >= at.cut { continue }
         result.push(at)
-        covered = known(c, joins, result)
+        extend_known(c, joins, mut covered, [at])
     }
     result.reverse()
     result
@@ -90,34 +93,85 @@ priv fn latest_common(c: Catalog, joins: Vec<Merge>, a: Map<u64, u64>, b: Map<u6
 @derive(Copy)
 priv struct SharedCut { at: Position, foreign: bool }
 
-// Add the common views of every pair until none is missing. Later reviews
-// can then combine several common views without needing collected history.
-// Foreign cuts belong to neither branch of a pair that needs them.
+// A cut can be a latest common view only at an endpoint, a fork source,
+// or an approval source. Sweep those positions newest first. Each selected
+// view sends its label to the newest cut it knows on every branch. Older
+// cuts inherit the labels, retaining only the oldest per originating branch.
+priv struct Label { at: Position, facts: Map<u64, u64> }
+
+priv fn covers_label(labels: Vec<Label>, i: u64, j: u64) -> bool {
+    let at = labels[j].at
+    if labels[i].facts.get_cloned(at.branch) is .Some(cut) { return cut >= at.cut }
+    false
+}
+
+// The oldest strict descendant A has no intermediate selected descendant.
+// If B does not contain A, their latest common views include this cut:
+// a newer shared view would be a selected descendant older than A. Otherwise
+// A itself covers the intersection of every pair reaching the cut.
+priv fn shared_here(labels: Vec<Label>, active: Map<u64, u64>, branch: u64) -> Option<bool> {
+    if active.len() < 2 { return .None }
+    let origins = active.keys()
+    let a = labels.len()
+    for origin in origins {
+        let i = active.get_cloned(origin)?
+        if a == labels.len() || labels[i].at.cut < labels[a].at.cut { a = i }
+    }
+    let b = labels.len()
+    for origin in origins {
+        let i = active.get_cloned(origin)?
+        if !covers_label(labels, i, a) && (b == labels.len() || labels[i].at.cut < labels[b].at.cut) { b = i }
+    }
+    if b == labels.len() { return .None }
+    // B, the oldest label outside A, is minimal too. At least one of
+    // the two is foreign. Test that one against all other foreign labels.
+    let witness = if labels[a].at.branch != branch { a } else { b }
+    for origin in origins {
+        if origin != branch && !covers_label(labels, active.get_cloned(origin)?, witness) { return .Some(true) }
+    }
+    .Some(false)
+}
+
 priv fn close_common(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> Vec<SharedCut> {
     let result: Vec<SharedCut> = []
-    let facts: Vec<Map<u64, u64>> = []
+    let slots: Map<u64, u64> = Map.new()
+    let pending: std.BTreeMap<u64, u64> = std.BTreeMap.new()
     for at in roots {
-        if (for item in result { if item.at == at { break true } } else { false }) { continue }
+        if slots.contains(at.cut) { continue }
+        slots.insert(at.cut, result.len())
         result.push(.{ at, foreign: false })
-        facts.push(known(c, joins, [at]))
+        pending.insert(at.cut, at.branch)
     }
-    let i = 1u64
-    while i < result.len() {
-        for j in 0..i {
-            let left = result[i].at
-            let right = result[j].at
-            // One view containing the other adds nothing to keep.
-            if (facts[j].get_cloned(left.branch) ?? 0) >= left.cut || (facts[i].get_cloned(right.branch) ?? 0) >= right.cut { continue }
-            for at in latest_common(c, joins, facts[i], facts[j]) {
-                let foreign = at.branch != left.branch && at.branch != right.branch
-                let found = for k in 0..result.len() { if result[k].at == at { break k } } else { result.len() }
-                if found == result.len() {
-                    result.push(.{ at, foreign })
-                    facts.push(known(c, joins, [at]))
-                } else if foreign { result[found].foreign = true }
+    let incoming: Map<u64, Vec<u64>> = Map.new()
+    let lines: Map<u64, Map<u64, u64>> = Map.new()
+    let labels: Vec<Label> = []
+    while pending.pop_last() is .Some((cut, branch)) {
+        let active = lines.remove(branch) ?? Map.new()
+        if incoming.remove(cut) is .Some(arrivals) {
+            for i in arrivals {
+                let origin = labels[i].at.branch
+                if active.get_cloned(origin) is .Some(old) && labels[old].at.cut <= labels[i].at.cut { continue }
+                active.insert(origin, i)
             }
         }
-        i += 1
+        let shared = shared_here(labels, active, branch)
+        if shared.is_some() || slots.contains(cut) {
+            let at = Position { branch, cut }
+            if slots.get_cloned(cut) is .Some(i) { result[i].foreign = shared ?? false }
+            else { result.push(.{ at, foreign: shared ?? false }) }
+            let facts = known(c, joins, [at])
+            for ancestor in facts.keys() {
+                if ancestor == branch { continue }
+                let .Some(older) = facts.get_cloned(ancestor) else { continue }
+                pending.insert(older, ancestor)
+                let arrivals = incoming.remove(older) ?? []
+                arrivals.push(labels.len())
+                incoming.insert(older, move arrivals)
+            }
+            active.insert(branch, labels.len())
+            labels.push(.{ at, facts: move facts })
+        }
+        lines.insert(branch, move active)
     }
     result
 }
@@ -128,12 +182,16 @@ priv fn review_history(c: Catalog, floor: u64) -> Vec<SharedCut> {
     let joins = merges(c)
     if joins.is_empty() { return [] }
     let roots: Vec<Position> = []
+    let starts: Map<u64, u64> = Map.new()
     for root in c.live {
         roots.push(.{ branch: root.id, cut: root.cut })
         let at = root.cut
         while at > floor && at != root.id { at = c.nodes[node_index(c, at)].prior }
         roots.push(.{ branch: root.id, cut: at })
-        for m in joins { if m.target == root.id && m.version > at { roots.push(m.source) } }
+        starts.insert(root.id, at)
+    }
+    for m in joins {
+        if starts.get_cloned(m.target) is .Some(at) && m.version > at { roots.push(m.source) }
     }
     for pin in c.pins { roots.push(.{ branch: c.nodes[node_index(c, pin.cut)].branch, cut: pin.cut }) }
     close_common(c, joins, roots)

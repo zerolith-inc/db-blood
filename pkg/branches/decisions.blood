@@ -21,7 +21,7 @@ priv fn publishes(w: WorkDecision) -> bool {
 priv fn lineage(c: Catalog, branch: u64) -> u64 {
     let id = branch
     while id != 0 {
-        let .Some(i) = receipt_index(c.receipts, id) else { return 0 }
+        let .Some(i) = receipt_slot(c, id) else { return 0 }
         let parent = match c.receipts[i].action {
             .Work(w) if w.kind == "mask" => return id,
             .Restore { pin, .. } => pin,
@@ -85,15 +85,15 @@ priv fn decide_work(c: Catalog, w: WorkDecision, now: u64, parent: Option<u64>) 
         // The marker is meaningless without the exact rules that produced it.
         let digest: [u8; 32] = [0; 32]
         if w.policy_revision.len() != 64 || (try std.enc.hex_decode(w.policy_revision, mut digest)) != .Ok(32) { fail .Invalid }
-        let root = c.live[find_root(c.live, w.source)?]
+        let root = c.live[live_root(c, w.source)?]
         if expired(root, now) || destination(c, parent, now) != .Some(root.scope) { fail .Invalid }
         free_name(c.live, std.bytes.of_str(w.name), parent)?
         if w.deadline != 0 && now >= w.deadline { fail .Invalid }
         return .Created { source: 0, expires_at: if w.deadline == 0 { .None } else { .Some(w.deadline) } }
     }
     if w.kind == "preview" || w.kind == "approve" {
-        let from = c.live[find_root(c.live, w.source)?]
-        let into = c.live[find_root(c.live, w.target)?]
+        let from = c.live[live_root(c, w.source)?]
+        let into = c.live[live_root(c, w.target)?]
         if from.id == into.id || from.scope != into.scope || expired(from, now) || expired(into, now) ||
             lineage(c, from.id) != 0 || lineage(c, into.id) != 0 || from.cut != w.source_version ||
             into.cut != w.target_version || now >= w.deadline { fail .Invalid }
@@ -102,18 +102,18 @@ priv fn decide_work(c: Catalog, w: WorkDecision, now: u64, parent: Option<u64>) 
                 w.deadline > (into.expires_at ?? std.u64.MAX) { fail .Invalid }
         } else {
             if !open_review(c, w.review, now) { fail .Invalid }
-            let .Some(i) = receipt_index(c.receipts, w.review) else { fail .Invalid }
+            let .Some(i) = receipt_slot(c, w.review) else { fail .Invalid }
             let .Work(preview) = c.receipts[i].action else { fail .Invalid }
             if preview.target != w.target || preview.source != w.source || preview.source_version != from.cut ||
                 preview.target_version != into.cut || preview.deadline != w.deadline { fail .Invalid }
         }
     }
-    if publishes(w) && expired(c.live[find_root(c.live, w.target)?], now) { fail .Invalid }
+    if publishes(w) && expired(c.live[live_root(c, w.target)?], now) { fail .Invalid }
     .Recorded
 }
 
 priv fn open_review(c: Catalog, id: u64, now: u64) -> bool {
-    let .Some(i) = receipt_index(c.receipts, id) else { return false }
+    let .Some(i) = receipt_slot(c, id) else { return false }
     let .Work(w) = c.receipts[i].action else { return false }
     w.kind == "preview" && w.status == 201 && now < w.deadline && terminal_state(c, i).is_none()
 }
@@ -121,6 +121,11 @@ priv fn open_review(c: Catalog, id: u64, now: u64) -> bool {
 // The first terminal decision consumes a review. Its report stays frozen.
 priv fn terminal_state(c: Catalog, preview: u64) -> Option<str> {
     let id = c.receipts[preview].version
+    if c.index.by_version.len() == c.receipts.len() {
+        let j = c.index.review_terminals.get_cloned(id)?
+        let .Work(item) = c.receipts[j].action else { return .None }
+        return .Some(if item.kind == "close" { "closed" } else { "approved" })
+    }
     for j in preview+1..c.receipts.len() {
         if c.receipts[j].action is .Work(item) && item.review == id && item.status == 200 {
             if item.kind == "close" { return .Some("closed") }
@@ -131,7 +136,7 @@ priv fn terminal_state(c: Catalog, preview: u64) -> Option<str> {
 }
 
 pub fn Database.review_state(db: Database, id: u64) -> str {
-    let .Some(i) = receipt_index(db.catalog.receipts, id) else { return "open" }
+    let .Some(i) = receipt_slot(db.catalog, id) else { return "open" }
     terminal_state(db.catalog, i) ?? "open"
 }
 
@@ -145,21 +150,16 @@ pub fn Database.review_open(db: Database, id: u64, now: u64) -> bool {
 }
 
 pub fn Database.decision(db: Database, id: u64) -> Option<WorkDecision> {
-    let i = receipt_index(db.catalog.receipts, id)?
+    let i = receipt_slot(db.catalog, id)?
     let .Work(w) = db.catalog.receipts[i].action else { return .None }
     .Some(w.clone())
 }
 
 pub fn Database.latest_decision(db: Database, kind: str, name: str) -> Option<(u64, WorkDecision)> {
-    let i = db.catalog.receipts.len()
-    while i > 0 {
-        i -= 1
-        let r = db.catalog.receipts[i]
-        if r.action is .Work(w) && w.kind == kind && w.name == name && w.status < 400 {
-            return .Some((r.version, w.clone()))
-        }
-    }
-    .None
+    let i = db.catalog.index.latest_policies.get_cloned((kind.clone(), name.clone()))?
+    let r = db.catalog.receipts[i]
+    let .Work(w) = r.action else { return .None }
+    .Some((r.version, w.clone()))
 }
 
 priv fn apply_work(mut c: Catalog, receipt: Receipt, changes: Vec<types.Change>) fails { Error } {
@@ -169,15 +169,15 @@ priv fn apply_work(mut c: Catalog, receipt: Receipt, changes: Vec<types.Change>)
         c.nodes.push(.{ id, branch: id, prior: 0, changes: changes.clone() })
         c.live.push(.{ id, name: std.bytes.of_str(w.name), cut: id })
     } else {
-        let i = find_root(c.live, w.target)?
+        let i = live_root(c, w.target)?
         c.nodes.push(.{ id, branch: w.target, prior: c.live[i].cut, changes: changes.clone() })
         c.live[i].cut = id
         if w.rows != 0 || w.write_bytes != 0 {
             apply_charge(mut c, .{ principal: receipt.actor.principal.clone(), rows: w.rows, write_bytes: w.write_bytes })
         }
     }
-    c.receipts.push(receipt.clone())
-    project(mut c.live, c.receipts, receipt)?
+    record_receipt(mut c, receipt)
+    project(mut c.live, c.receipts, receipt, c.index.scope_by_branch.get_cloned(receipt.version))?
 }
 
 pub fn Database.record_work(mut db: Database, now: u64, actor: Actor, id: str, w: WorkDecision,

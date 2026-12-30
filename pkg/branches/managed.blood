@@ -21,10 +21,8 @@ pub fn check_segment(name: str) fails { Error } {
 }
 
 priv fn lookup(c: Catalog, principal: str, request_id: str) -> Option<Receipt> {
-    for item in c.receipts {
-        if item.actor.principal == principal && item.request_id == request_id { return .Some(item.clone()) }
-    }
-    .None
+    let i = c.index.request_index.get_cloned((principal.clone(), request_id.clone()))?
+    .Some(c.receipts[i].clone())
 }
 
 // NUL is outside the caller namespace. A retirement is a managed drop
@@ -68,7 +66,7 @@ priv fn check_request(actor: Actor, request_id: str, action: Action, now: u64, p
 // Resolve a nested destination by immutable parent before testing occupancy.
 priv fn destination(c: Catalog, parent_id: Option<u64>, now: u64) -> Option<u64> {
     let .Some(parent) = parent_id else { return .Some(0) }
-    let .Ok(i) = try find_root(c.live, parent) else { return .None }
+    let .Ok(i) = try live_root(c, parent) else { return .None }
     if expired(c.live[i], now) { return .None }
     .Some(c.live[i].scope)
 }
@@ -100,30 +98,30 @@ priv fn decide(c: Catalog, action: Action, now: u64, parent_id: Option<u64>,
         .Work(w) => decide_work(c, w, now, parent_id)?,
         .Issue(req) => issue_decision(c, req, now)?,
         .RevokeCredential(id) => {
-            if credential(c.receipts, id).is_none() || withdrawn(c.receipts, id) { return .Missing }
+            if credential(c, id).is_none() || withdrawn(c, id) { return .Missing }
             .Withdrawn
         },
         .Grant(g) => if live_target(c, g.target, now) { .Granted } else { .Missing },
         .RevokeGrant(id) => {
-            if issued(c.receipts, id).is_none() || revoked(c.receipts, id) { return .Missing }
+            if issued(c, id).is_none() || revoked(c, id) { return .Missing }
             .Revoked
         },
         .Export { branch, version, digest } => {
-            if (try find_root(c.live, branch)) is .Err(_) { return .Missing }
+            if (try live_root(c, branch)) is .Err(_) { return .Missing }
             let .Ok(source) = try resolve(c, branch, .Version(version), now, selection) else { return .Expired }
             let bytes: [u8; 32] = [0; 32]
             if digest.len() != 64 || (try std.enc.hex_decode(digest, mut bytes)) != .Ok(32) { fail .Invalid }
             .Exported(source)
         },
         .Template { branch, version, name } => {
-            let .Ok(i) = try find_root(c.live, branch) else { return .Missing }
+            let .Ok(i) = try live_root(c, branch) else { return .Missing }
             if c.live[i].scope != 0 || lineage(c, branch) != 0 { return .Missing }
             let .Ok(source) = try resolve(c, branch, .Version(version), now, selection) else { return .Expired }
             if (try free_name(c.live, std.bytes.of_str(name))) is .Err(_) { return .Occupied }
             .Created { source, expires_at: .None }
         },
         .Fork { branch, at, name, .. } | .Pin { branch, at, name } => {
-            let .Ok(i) = try find_root(c.live, branch) else { return .Missing }
+            let .Ok(i) = try live_root(c, branch) else { return .Missing }
             let scope = c.live[i].scope
             if action is .Fork { .. } && destination(c, parent_id, now) != .Some(scope) { return .Missing }
             let .Ok(source) = try resolve(c, branch, at, now, selection) else { return .Expired }
@@ -136,7 +134,7 @@ priv fn decide(c: Catalog, action: Action, now: u64, parent_id: Option<u64>,
             .Pinned(source)
         },
         .Restore { pin, name, ttl } => {
-            let .Ok(i) = try find_root(c.pins, pin) else { return .Missing }
+            let .Ok(i) = try pin_root(c, pin) else { return .Missing }
             let scope = c.pins[i].scope
             if parent_id.is_none() && scope != 0 {
                 // The last branch may have retired while its pin remained.
@@ -149,11 +147,11 @@ priv fn decide(c: Catalog, action: Action, now: u64, parent_id: Option<u64>,
             .Created { source: c.pins[i].cut, expires_at: deadline(now, ttl)? }
         },
         .Protection { id, .. } | .Lifetime { id, .. } | .Drop(id) => {
-            let .Ok(i) = try find_root(c.live, id) else { return .Missing }
+            let .Ok(i) = try live_root(c, id) else { return .Missing }
             lifecycle(action, c.live[i].protected, c.live[i].expires_at, now)?
         },
         .Release(id) => {
-            if (try find_root(c.pins, id)) is .Err(_) { return .Missing }
+            if (try pin_root(c, id)) is .Err(_) { return .Missing }
             .Released
         },
     }
@@ -172,7 +170,7 @@ priv fn recorded_decision(c: Catalog, time: u64, item: Receipt,
     }
     if item.actor.principal == EXPIRY_ACTOR {
         let .Drop(id) = item.action else { fail .Invalid }
-        if item.outcome != .Retired || !expired(c.live[find_root(c.live, id)?], time) { fail .Invalid }
+        if item.outcome != .Retired || !expired(c.live[live_root(c, id)?], time) { fail .Invalid }
     }
     decide(c, item.action, time, item.parent_id, selection)?
 }
@@ -229,17 +227,17 @@ priv fn scope_of(receipts: Vec<Receipt>, target: u64) -> u64 fails { Error } {
 
 // Rebuild exactly the same metadata during publication and checkpoint
 // recovery. No current name lookup can redirect a historical change.
-priv fn project(mut roots: Vec<Root>, receipts: Vec<Receipt>, item: Receipt) fails { Error } {
+priv fn project(mut roots: Vec<Root>, receipts: Vec<Receipt>, item: Receipt, scope: Option<u64> = .None) fails { Error } {
     match item.outcome {
         .Created { expires_at, .. } => {
             let .Ok(i) = try find_root(roots, item.version) else { return }
             roots[i].expires_at = expires_at
             roots[i].parent_id = item.parent_id
             roots[i].protected = item.action is .Template { .. }
-            roots[i].scope = scope_of(receipts, item.version)?
+            roots[i].scope = scope ?? scope_of(receipts, item.version)?
         },
         .Pinned(_) => {
-            if (try find_root(roots, item.version)) is .Ok(i) { roots[i].scope = scope_of(receipts, item.version)? }
+            if (try find_root(roots, item.version)) is .Ok(i) { roots[i].scope = scope ?? scope_of(receipts, item.version)? }
         },
         .Changed(until) => {
             let .Lifetime { id, .. } = item.action else { fail .Invalid }
@@ -308,16 +306,53 @@ pub fn Database.expire(mut db: Database, now: u64) -> u64
 // Select deadlines through the cutoff, but publish at the current time.
 priv fn retire_due(mut db: Database, now: u64, through: u64) -> u64
     needs { std.sys.Fs, commit.Events } fails { Error, commit.Error, std.sys.IoError } {
-    let due: Vec<u64> = []
-    for root in db.catalog.live {
-        if expired(root, through) { due.push(root.id) }
+    if !db.overdue(through) { return 0 }
+    let ids: Vec<u64> = []
+    db.catalog.index.expirations.for_each_range(.Unbounded, .Included((through, std.u64.MAX))) { key, _ =>
+        let (_, id) = key
+        ids.push(id)
     }
-    for id in due {
+    // The original retirement order is branch creation order, independent
+    // of the order in which deadlines were assigned or crossed.
+    ids.sort_by { a, b => a.cmp(b) }
+    if ids.len() > std.u64.MAX - db.catalog.version { fail Error.Invalid }
+    let items: Vec<Receipt> = []
+    let frames: Vec<Vec<u8>> = []
+    for id in ids {
         let item = Receipt { actor: .{ principal: EXPIRY_ACTOR }, request_id: "$id",
-            version: db.catalog.version + 1, action: .Drop(id), outcome: .Retired }
-        append_edit(mut db, now, .Managed(item))?
+            version: db.catalog.version + items.len() + 1, action: .Drop(id), outcome: .Retired }
+        // Each target and request key is distinct, and a retirement
+        // changes no other target's deadline or protection.
+        check_decision(db.catalog, item.version, now, item)?
+        let data = encode_edit(item.version, now, .Managed(item.clone()))?
+        if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
+        frames.push(move data)
+        items.push(move item)
     }
-    due.len()
+    if items.len() < 2 || !admit_append_batch(db.journal, frames, deadline_wal(db.deadlines)) {
+        // A tight disk may still admit a prefix. Preserve the original
+        // per-entry capacity check and the first definite refusal.
+        for item in items { append_edit(mut db, now, .Managed(item.clone()))? }
+        return items.len()
+    }
+    db.ready = false
+    db.journal.append_batch(frames)?
+    let retired: Set<u64> = Set.new()
+    for item in items {
+        let .Drop(id) = item.action else { fail Error.Corrupt }
+        forget_deadline(mut db.catalog, id)?
+        let _ = retired.insert(id)
+        record_receipt(mut db.catalog, item)
+        track_activity(mut db.catalog, item.version)
+        db.catalog.times.push(now)
+        db.catalog.version = item.version
+    }
+    db.catalog.live.retain { root => !retired.contains(root.id) }
+    db.catalog.index.live = root_slots(db.catalog.live)
+    db.deadlines = Deadlines { receipt: db.deadlines.receipt, ..branch_deadlines(db.catalog, now) }
+    observe_time(mut db, now)
+    db.ready = true
+    items.len()
 }
 
 // Claim the immutable roles of successful decisions and their selected
