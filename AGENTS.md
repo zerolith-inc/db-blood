@@ -5,7 +5,7 @@
 - Preserve PostgreSQL 18 application behavior by default. Resolve ambiguity on the pinned server, keep a minimal regression and obtain maintainer agreement on material compatibility tradeoffs before changing the contract.
 - Use the Nix environment and verification commands in the [development guide](docs/development.md). Keep the repository runnable without a managed service.
 - The initial storage direction is shared immutable sorted runs with branch-local deltas. Keep the visibility contract independent of physical layout.
-- Read [`.agents/skills/blood/SKILL.md`](.agents/skills/blood/SKILL.md) before writing or reviewing `.blood` code (keep it synced with [`nix/blood.nix`](nix/blood.nix) via `nix develop -c tools/blood-skill check`). Follow [`.agents/skills/db-design/SKILL.md`](.agents/skills/db-design/SKILL.md) and the [architecture map](docs/architecture.md) to keep rule ownership single-sourced, bound cumulative complexity across batched protocols and avoid implicit Blood struct/AST copies on hot paths.
+- Read [`.agents/skills/blood/SKILL.md`](.agents/skills/blood/SKILL.md) before writing or reviewing `.blood` code (keep it synced with [`nix/blood.nix`](nix/blood.nix) via `nix develop -c tools/blood-skill check`). Follow [`.agents/skills/db-design/SKILL.md`](.agents/skills/db-design/SKILL.md) and the [architecture map](docs/architecture.md) to keep rule ownership single-sourced, bound cumulative complexity across batched protocols and avoid implicit Blood struct/AST copies on hot paths. Use [`.agents/skills/db-performance/SKILL.md`](.agents/skills/db-performance/SKILL.md) (`tools/perf-profile`, `tools/perf-check`, `formal/perf_fuzz.py`) when measuring or optimizing execution paths.
 
 ## Verification before implementation
 
@@ -16,5 +16,5 @@
 
 ## Independent PR review
 
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for local evidence and fork PRs. Reproduce findings before editing. Never treat model output as a test result.
-- Maintainers must check both `review/defect` and `review/scope` on the current PR head before merging. Follow [the review procedure](docs/review.md) for fork contributions, missing checks, counterevidence and milestone integration.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for local evidence and fork PRs. Reproduce findings before editing using [db-review](.agents/skills/db-review/SKILL.md), and validate reviewer or guide changes against historical patches with `tools/eval-review`. Never treat model output as a test result.
+- Maintainers must check `review/defect` and `review/scope` (and inspect advisory `review/design` notes) on the current PR head before merging. Follow [the review procedure](docs/review.md) for fork contributions, missing checks, counterevidence and milestone integration.

@@ -58,9 +58,47 @@ pub fn Engine.get(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>> fails
     .Some(value)
 }
 
+@derive(Copy, Eq)
+pub struct TracedWork {
+    pub point_gets: u64 = 0,
+    pub unbounded_scans: u64 = 0,
+    pub bounded_scans: u64 = 0,
+    pub scan_rows: u64 = 0,
+    pub scan_inspected: u64 = 0,
+}
+
+priv fn record_point_work(mut e: Engine) {
+    if e.active_work is .Some(prev) {
+        let w = prev
+        w.point_gets += 1
+        e.active_work = .Some(w)
+    }
+}
+
+priv fn record_unbounded_work(mut e: Engine, rows: u64, inspected: u64) {
+    if e.active_work is .Some(prev) {
+        let w = prev
+        w.unbounded_scans += 1
+        w.scan_rows += rows
+        w.scan_inspected += inspected
+        e.active_work = .Some(w)
+    }
+}
+
+priv fn record_bounded_work(mut e: Engine, rows: u64, inspected: u64) {
+    if e.active_work is .Some(prev) {
+        let w = prev
+        w.bounded_scans += 1
+        w.scan_rows += rows
+        w.scan_inspected += inspected
+        e.active_work = .Some(w)
+    }
+}
+
 // Include the branch that wrote this value, also for private DDL.
 pub fn Engine.origin(mut e: Engine, id: u64, key: Vec<u8>) -> Option<(u64,Vec<u8>)> fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
+    record_point_work(mut e)
     if e.worker is .Some(v) { return worker_origin(v, key, mut e.checks)? }
     if e.active[i].temp.selected {
         let _ = e.db.cut(e.active[i].reader)?
@@ -86,7 +124,9 @@ pub fn Engine.scan(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>
     if e.worker is .Some(v) { return worker_scan(v, lower, upper, std.u64.MAX, false, mut e.checks)? }
     if e.active[i].temp.selected {
         let _ = e.db.cut(e.active[i].reader)?
-        return temporary_scan(e.active[i].temp, lower, upper)
+        let (rows, ins) = temporary_scan_counted(e.active[i].temp, lower, upper)
+        record_unbounded_work(mut e, rows.len(), ins)
+        return rows
     }
     if e.active[i].level is .Serializable {
         serial_read(mut e, i, .{ lower: lower.clone(), upper: upper.clone() })?
@@ -97,7 +137,9 @@ pub fn Engine.scan(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>
     }
     let tx = e.active[i]
     let edits = edits_in_range(tx.edits, lower, upper, tx.visible_edits)
-    e.db.scan_with(tx.reader, lower, upper, edits)?
+    let (rows, ins) = e.db.scan_with_counted(tx.reader, lower, upper, edits)?
+    record_unbounded_work(mut e, rows.len(), ins)
+    rows
 }
 
 pub fn Engine.scan_bounded(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
@@ -111,8 +153,13 @@ priv fn scan_bounded_counted(mut e: Engine, id: u64, lower: Vec<u8>, upper: Opti
     if e.worker is .Some(v) { return (worker_scan(v, lower, upper, limit, reverse, mut e.checks)?, 0) }
     if e.active[i].temp.selected {
         let _ = e.db.cut(e.active[i].reader)?
-        if limit == 0 { return ([], 0) }
-        return temporary_bounded(e.active[i].temp, lower, upper, limit, reverse)
+        if limit == 0 {
+            record_bounded_work(mut e, 0, 0)
+            return ([], 0)
+        }
+        let (rows, ins) = temporary_bounded(e.active[i].temp, lower, upper, limit, reverse)
+        record_bounded_work(mut e, rows.len(), rows.len() + ins)
+        return (move rows, ins)
     }
     if e.active[i].level is .Serializable {
         serial_read(mut e, i, .{ lower: lower.clone(), upper: upper.clone() })?
@@ -123,11 +170,15 @@ priv fn scan_bounded_counted(mut e: Engine, id: u64, lower: Vec<u8>, upper: Opti
     }
     let tx = e.active[i]
     let _ = e.db.cut(tx.reader)?
-    if limit == 0 { return ([], 0) }
+    if limit == 0 {
+        record_bounded_work(mut e, 0, 0)
+        return ([], 0)
+    }
     let cur_lo = lower.clone()
     let cur_hi = upper.clone()
     let out: Vec<types.Change> = []
     let inspected = 0u64
+    let branch_inspected = 0u64
     let page_cap = std.num.min(std.num.max(limit, 8u64), 64u64)
     let cur = open_edit_cursor(tx.edits, tx.visible_edits, cur_lo, cur_hi, reverse, mut inspected)
     while out.len() < limit {
@@ -136,40 +187,53 @@ priv fn scan_bounded_counted(mut e: Engine, id: u64, lower: Vec<u8>, upper: Opti
         let edits = private_edit_cursor_page(mut cur, tx.edits, tx.visible_edits, cur_lo, cur_hi, page_cap, reverse, mut inspected)
         if edits.len() < page_cap {
             if reverse { edits.reverse() }
-            let part = if edits.is_empty() {
-                e.db.scan_bounded(tx.reader, cur_lo, cur_hi, need, reverse)?
+            let (part, b_ins) = if edits.is_empty() {
+                e.db.scan_bounded_counted(tx.reader, cur_lo, cur_hi, need, reverse)?
             } else {
-                e.db.scan_with_bounded(tx.reader, cur_lo, cur_hi, edits, need, reverse)?
+                e.db.scan_with_bounded_counted(tx.reader, cur_lo, cur_hi, edits, need, reverse)?
             }
+            branch_inspected += b_ins
             for row in move part { out.push(move row) }
             break
         }
         if !reverse {
             let last_key = edits[edits.len() - 1].key.clone()
             let sub_hi = successor(last_key)
-            let part = e.db.scan_with_bounded(tx.reader, cur_lo, sub_hi, edits, need, false)?
+            let (part, b_ins) = e.db.scan_with_bounded_counted(tx.reader, cur_lo, sub_hi, edits, need, false)?
+            branch_inspected += b_ins
             for row in move part { out.push(move row) }
             let .Some(next_lo) = move sub_hi else { break }
             cur_lo = move next_lo
         } else {
             let floor_key = edits[edits.len() - 1].key.clone()
             edits.reverse()
-            let part = e.db.scan_with_bounded(tx.reader, floor_key, cur_hi, edits, need, true)?
+            let (part, b_ins) = e.db.scan_with_bounded_counted(tx.reader, floor_key, cur_hi, edits, need, true)?
+            branch_inspected += b_ins
             for row in move part { out.push(move row) }
             if floor_key == cur_lo { break }
             cur_hi = .Some(move floor_key)
         }
         page_cap = std.num.min(page_cap * 2, 256u64)
     }
+    record_bounded_work(mut e, out.len(), inspected + branch_inspected)
     (move out, inspected)
 }
 
 // Observe actual KV intervals independently of the executor's plan label.
 // Normal execution retains no keys for tracing.
-pub fn Engine.trace_scans(mut e: Engine) { e.trace = .Some([]) }
+pub fn Engine.trace_scans(mut e: Engine) {
+    e.trace = .Some([])
+    e.active_work = .Some(.{})
+    e.last_work = .{}
+}
 
 pub fn Engine.take_scans(mut e: Engine) -> Vec<branches.ReadSpan> {
+    if std.mem.replace(mut e.active_work, .None) is .Some(w) { e.last_work = w }
     std.mem.replace(mut e.trace, .None) ?? []
+}
+
+pub fn Engine.traced_work(e: Engine) -> TracedWork {
+    e.active_work ?? e.last_work
 }
 
 // Read the caller's original pin. In particular, never resolve the selector

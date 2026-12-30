@@ -69,6 +69,7 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file("verification/rust/tools/fuzz", purpose = "Require all 10000 AddressSanitizer fuzz iterations."),
         impl.file("formal/check.sh", purpose = "Execute Lean, TLC, Alloy, branch properties, replay checks and the solver."),
         impl.file("formal/vectors/visibility.tsv", purpose = "Keep the exact twelve child-read cases."),
+        impl.file(".github/scripts/review_corpus.json", purpose = "Pin historical pre-fix and control commits and matching topics for reviewer regression checks."),
         impl.file(".github/workflows/verify.yml", purpose = "Run revision checks and preserve failure output in CI.")
     ]
     unverified = [impl.Gap { reason = "A local checkout cannot enforce protected-branch policy. Deliberate changes to the trusted CI entry point and semantic changes to models require independent review." }]
@@ -116,7 +117,9 @@ impl.Bind(ref.component("evidence")) {
         impl.glob("formal/local_activity.py"), impl.glob("formal/protected_admission.py"), impl.glob("formal/admission_send.c"),
         impl.glob("formal/agent_work_process.py"), impl.glob("formal/workspace_protection_process.py"),
         impl.glob("formal/local_process.py"), impl.glob("formal/local_workspace.py"), impl.glob("formal/tls_process.py"), impl.glob("formal/local_portable.py"), impl.glob("formal/portable_publish.c"), impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/branch_scope.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**"),
-        impl.glob(".github/scripts/pg_reuse.py"), impl.glob(".github/scripts/ci_plan.py"), impl.glob(".github/scripts/test_ci_plan.py")]
+        impl.glob(".github/scripts/pg_reuse.py"), impl.glob(".github/scripts/ci_plan.py"), impl.glob(".github/scripts/test_ci_plan.py"),
+        impl.glob("formal/perf_scaling.py"), impl.glob("formal/test_perf_scaling.py"),
+        impl.glob("formal/perf_fuzz.py"), impl.glob("formal/test_perf_fuzz.py")]
 }
 
 ael.Component("pr_review") {
@@ -131,6 +134,9 @@ impl.Bind(ref.component("pr_review")) {
         impl.glob(".github/scripts/review.py"),
         impl.glob(".github/scripts/test_review.py"),
         impl.glob(".github/scripts/triage.py"),
-        impl.glob(".github/scripts/test_triage.py")
+        impl.glob(".github/scripts/test_triage.py"),
+        impl.glob(".github/scripts/eval_review.py"),
+        impl.glob(".github/scripts/test_eval_review.py"),
+        impl.glob(".github/scripts/review_corpus.json")
     ]
 }
