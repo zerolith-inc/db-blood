@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+python3 -I - "$(cd "$(dirname "$0")/.." && pwd)" "$@" <<'PY'
+"""Profile a disposable release server. Timings include loopback and client decoding."""
+import argparse
+import json
+import math
+import os
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
+
+import psycopg
+
+repo = Path(sys.argv[1])
+sys.path.insert(0, str(repo / "formal"))
+from perf_fuzz import portal_rows
+from harness import local
+from harness.sql import completion, local_dsn
+
+parser = argparse.ArgumentParser(prog="tools/perf-profile", description=__doc__)
+parser.add_argument("--bin", type=Path)
+parser.add_argument("--workload", default="prepared-select",
+                    choices=("prepared-select", "group-commit-update", "portal-batch", "sql-file"))
+parser.add_argument("--sql-file", type=Path, help="Repeatable SQL executed once per iteration")
+parser.add_argument("--iterations", type=int, default=1000)
+parser.add_argument("--strace", action="store_true")
+parser.add_argument("--output", type=Path, default=Path("target/evidence/perf-profile.json"))
+args = parser.parse_args(sys.argv[2:])
+if args.iterations < 1:
+    parser.error("--iterations must be positive")
+if (args.workload == "sql-file") != bool(args.sql_file):
+    parser.error("use --workload sql-file and --sql-file PATH together")
+sql = args.sql_file.read_text().strip() if args.sql_file else None
+if sql == "":
+    parser.error("empty SQL file")
+if args.bin is None:
+    args.bin = repo / "target/zerolith"
+    args.bin.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["blood", "build", "--release", "-o", "target/zerolith"], cwd=repo, check=True)
+
+
+@contextmanager
+def server(root, dsn, port, report):
+    cmd = local.command(args.bin.resolve(), root / "db", port)
+    summary = root / "strace"
+    pidfile = root / "pid"
+    report.update(strace="disabled", strace_summary=None)
+    if args.strace:
+        report["strace"] = "unavailable"
+        trace = ["strace", "-f", "-c", "-S", "time", "-o", summary]
+        # Test tracing a child under the current ptrace policy before launch.
+        try:
+            probe = subprocess.run([*trace, "true"], stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            probe = None
+        if probe and probe.returncode == 0:
+            report["strace"] = "enabled"
+            # exec preserves the PID. Signal and sample the server, then reap the tracer.
+            cmd = [*trace, "sh", "-c", 'echo "$$" > "$1"; shift; exec "$@"', "profile", pidfile, *cmd]
+    (root / "state").mkdir(mode=0o700)
+    env = local.server_env() | {"ZEROLITH_ADMIN_SOCKET": str(root / "admin.sock"),
+                                "ZEROLITH_STATE_DIR": str(root / "state")}
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, env=env, start_new_session=True) as proc:
+        try:
+            deadline = time.monotonic() + 15
+            while True:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"server exited during startup ({proc.returncode})")
+                try:
+                    conn = psycopg.connect(dsn, autocommit=True)
+                    break
+                except psycopg.OperationalError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            with closing(conn):
+                pid = int(pidfile.read_text()) if report["strace"] == "enabled" else proc.pid
+                yield conn, pid
+            os.kill(pid, signal.SIGTERM)
+            if proc.wait(timeout=10) != 0:
+                raise RuntimeError(f"server shutdown failed ({proc.returncode})")
+            if report["strace"] == "enabled":
+                report["strace_summary"] = summary.read_text()
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+
+
+def counters(pid, name, keys=None):
+    try:
+        lines = Path(f"/proc/{pid}/{name}").read_text().splitlines()
+    except OSError:
+        return None
+    # VmHWM and VmRSS use the original /proc unit (KiB).
+    return {key: int(value.split()[0]) for key, value in (line.split(":", 1) for line in lines)
+            if keys is None or key in keys}
+
+
+def workload(clients, count):
+    elapsed = []
+    width = len(clients)
+    for i in range(0, count, width):
+        # ABBA balances low/high keys, scan direction or concurrent send order.
+        reverse = (i // width) % 4 in (1, 2)
+        if args.workload == "group-commit-update":
+            group = list(enumerate(clients))[:count - i]
+            if reverse:
+                group.reverse()
+            pending = []
+            for k, conn in group:
+                pending.append((conn, time.perf_counter_ns()))
+                conn.pgconn.send_query(f"UPDATE items SET v = v + 1 WHERE k = {k}".encode())
+            for conn, start in pending:
+                completion(conn, [{"tag": "UPDATE 1"}], "IDLE")
+                elapsed.append((time.perf_counter_ns() - start) / 1e6)
+            continue
+
+        conn = clients[0]
+        start = time.perf_counter_ns()
+        if args.workload == "prepared-select":
+            k = 127 if reverse else 0
+            rows = conn.execute("SELECT v FROM items WHERE k = %s", (k,), prepare=True).fetchall()
+            if rows != [(3 * k,)]:
+                raise AssertionError(("prepared select", k, rows))
+        elif args.workload == "portal-batch":
+            order = "DESC" if reverse else "ASC"
+            rows = portal_rows(conn, "SELECT k FROM items ORDER BY k " + order, 128, 8)
+            if rows != [(k,) for k in (reversed(range(128)) if reverse else range(128))]:
+                raise AssertionError(("portal order", rows))
+        else:
+            cursor = conn.execute(sql, prepare=False)
+            while True:
+                if cursor.description:
+                    cursor.fetchall()
+                if not cursor.nextset():
+                    break
+        elapsed.append((time.perf_counter_ns() - start) / 1e6)
+    return elapsed
+
+
+def run(root):
+    report = dict(workload=args.workload, iterations=args.iterations)
+    port = local.free_port()
+    dsn = local_dsn(local.HOST, port)
+    with server(root, dsn, port, report) as (conn, pid), ExitStack() as stack:
+        if sql is None:
+            conn.execute("CREATE TABLE items(k int PRIMARY KEY, v int)")
+            conn.execute("INSERT INTO items VALUES " + ",".join(f"({k},{3*k})" for k in range(128)))
+        clients = [conn]
+        if args.workload == "group-commit-update":
+            for _ in range(7):
+                clients.append(stack.enter_context(closing(psycopg.connect(dsn, autocommit=True))))
+        report.update(clients=len(clients), warmup=4 * len(clients))
+        workload(clients, report["warmup"])
+        start = time.perf_counter_ns()
+        elapsed = workload(clients, args.iterations)
+        total_ms = (time.perf_counter_ns() - start) / 1e6
+        report.update(total_ms=total_ms, p50_ms=statistics.median(elapsed),
+                      p95_ms=sorted(elapsed)[math.ceil(0.95 * len(elapsed)) - 1],
+                      qps=1000 * len(elapsed) / total_ms,
+                      server_status=counters(pid, "status", {"VmHWM", "VmRSS", "voluntary_ctxt_switches",
+                                                             "nonvoluntary_ctxt_switches"}),
+                      server_io=counters(pid, "io"))
+    return report
+
+
+with tempfile.TemporaryDirectory() as tmp, local.configured(Path(tmp)):
+    result = run(Path(tmp))
+args.output.parent.mkdir(parents=True, exist_ok=True)
+args.output.write_text(json.dumps(result, indent=2) + "\n")
+print(f"{args.workload}: {args.iterations} iterations in {result['total_ms']:.3f} ms -> {args.output}")
+PY
