@@ -1,19 +1,20 @@
 """Start a restored SQL store with its original database ID after source loss."""
-from pathlib import Path
 import runpy
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+from harness import local
 
 formal = Path(__file__).resolve().parents[1]
-local = runpy.run_path(str(formal / "local_process.py"))
 archive = runpy.run_path(str(formal / "archive_restore.py"))
 
 
 def check(server, branch, sql, root):
-    local["configure"](root)
+    local.configure(root)
     source = root / "source"
     source.mkdir()
     subprocess.run([sql, source, "prepare", "-"], timeout=20, check=True)
@@ -30,7 +31,7 @@ def check(server, branch, sql, root):
     shutil.rmtree(root / "objects")
     expected = [(1, "parent", None), (2, "keep", None)]
     for attempt in range(2):
-        with local["running"](server, data, local["free_port"]()) as (_, conn):
+        with local.running(server, data, local.free_port()) as (_, conn):
             rows = conn.execute("SELECT * FROM items ORDER BY id").fetchall()
             archive["compare"]("original and new rows", rows, expected)
             identity = (data / "identity.v2").read_bytes()

@@ -5,44 +5,7 @@ from pathlib import Path
 
 from psycopg import pq
 
-
-def response(result):
-    if result.status == pq.ExecStatus.EMPTY_QUERY:
-        return {"empty": True}
-    if result.status == pq.ExecStatus.FATAL_ERROR:
-        fields = pq.DiagnosticField
-        error = {"error": result.error_field(fields.SQLSTATE).decode()}
-        for field in (fields.STATEMENT_POSITION, fields.SCHEMA_NAME, fields.TABLE_NAME,
-                      fields.COLUMN_NAME, fields.DATATYPE_NAME, fields.CONSTRAINT_NAME):
-            value = result.error_field(field)
-            if value is not None:
-                error[field.name.lower()] = value.decode()
-        return error
-    if result.status not in (pq.ExecStatus.COMMAND_OK, pq.ExecStatus.TUPLES_OK):
-        raise RuntimeError(result.error_message)
-    out = {"tag": result.command_status.decode()}
-    if result.status == pq.ExecStatus.TUPLES_OK:
-        out["fields"] = [
-            [result.fname(i).decode(), result.ftype(i), result.fmod(i)]
-            for i in range(result.nfields)
-        ]
-        out["rows"] = [
-            [None if (v := result.get_value(row, col)) is None else v.decode()
-             for col in range(result.nfields)]
-            for row in range(result.ntuples)
-        ]
-    return out
-
-
-def observe(conn, sql, *, origins=False):
-    conn.send_query(sql.encode())
-    results = []
-    while (result := conn.get_result()) is not None:
-        item = response(result)
-        if origins and "fields" in item:
-            item["origins"] = [[result.ftable(i), result.ftablecol(i)] for i in range(result.nfields)]
-        results.append(item)
-    return {"sql": sql, "results": results, "state": pq.TransactionStatus(conn.transaction_status).name}
+from harness.sql import observe
 
 
 def replay(path):

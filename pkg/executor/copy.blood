@@ -104,12 +104,12 @@ priv fn copy_file(mut e: transactions.Engine, s: Session, now: u64, table: catal
         positions.push(pos)
     }
     if input {
-        let bytes = if fetch.input is .Some(saved) { saved.clone() } else {
+        let bytes = if fetch.file_input is .Some(saved) { saved.clone() } else {
             let loaded = match try std.sys.Fs.read_regular_bounded(file,std.sys.MAX_FILE_LEN) {
                 .Ok(data) => data.into_vec(),
                 .Err(error) => fail copy_file_error(error),
             }
-            fetch.input = .Some(loaded.clone())
+            fetch.file_input = .Some(loaded.clone())
             loaded
         }
         let targets: Vec<(str,i32)> = []
@@ -209,66 +209,11 @@ priv fn copy_format(options: [(str, Option<str>)], from: bool) -> CopyFormat fai
     if given.get_view("quote") is .Some(text) { format.quote = single_byte(text)?; format.escape = format.quote }
     if csv && format.delimiter == format.quote { fail Diagnostic { code: "22023" } }
     if given.get_view("escape") is .Some(text) { format.escape = single_byte(text)? }
-    for byte in std.bytes.of_str(format.null) {
+    let marker: [u8] = format.null
+    for byte in marker {
         if byte == format.delimiter || (csv && byte == format.quote) { fail Diagnostic { code: "22023" } }
     }
     format
-}
-
-// Rows before the first malformed one, then its leading fields. PostgreSQL
-// converts those first, so an invalid value there takes precedence.
-priv struct CopyInput { rows: Vec<Vec<Option<str>>> = [], partial: Vec<Option<str>> = [], error: str = "" }
-
-@derive(Copy, Eq)
-priv enum LineEnd { Unknown, Newline, Return, Both }
-
-// One line and the position after it, or None at the end of the input. A
-// line end inside a quoted CSV value belongs to the value.
-priv fn copy_line(format: CopyFormat, data: [u8], mut at: u64, mut ending: LineEnd) -> Option<(u64, u64)> fails { Diagnostic } {
-    if at == data.len() { return .None }
-    let mismatch = Diagnostic { code: "22P04" }
-    let start = at
-    let csv = format.kind == .Csv
-    let quoted = false
-    let escaped = false
-    while at < data.len() {
-        let byte = data[at]
-        if csv {
-            if format.escape != format.quote && quoted && byte == format.escape { escaped = !escaped }
-            if byte == format.quote && !escaped { quoted = !quoted }
-            if format.escape == format.quote || byte != format.escape { escaped = false }
-            if quoted { at += 1; continue }
-        }
-        if byte == '\r' {
-            if ending == .Newline { fail mismatch }
-            let end = at
-            at += 1
-            let both = at < data.len() && data[at] == '\n'
-            if ending == .Both && !both { fail mismatch }
-            if both && ending != .Return { at += 1; ending = .Both } else { ending = .Return }
-            return .Some((start, end))
-        }
-        if byte == '\n' {
-            if ending == .Return || ending == .Both { fail mismatch }
-            ending = .Newline
-            at += 1
-            return .Some((start, at - 1))
-        }
-        if !csv && byte == '\\' && at + 1 < data.len() {
-            if data[at+1] == '.' {
-                // The end marker must be alone and keep the line style.
-                let rest = data[at+2..]
-                let alone = rest.is_empty() || (if ending == .Both { std.bytes.starts_with(rest, "\r\n") } else if ending == .Return { rest[0] == '\r' }
-                    else if ending == .Newline { rest[0] == '\n' } else { rest[0] == '\n' || rest[0] == '\r' })
-                if at != start || !alone { fail mismatch }
-                at = data.len()
-                return .None
-            }
-            at += 1
-        }
-        at += 1
-    }
-    .Some((start, at))
 }
 
 priv fn copy_value(bytes: Vec<u8>) -> Option<str> fails { Diagnostic } {
@@ -340,76 +285,10 @@ priv fn csv_fields(format: CopyFormat, line: [u8]) -> Vec<Option<str>> fails { D
     result
 }
 
-priv fn text_input(format: CopyFormat, data: [u8], names: Vec<str>, until: u64) -> CopyInput needs { std.sys.Clock } fails { Diagnostic } {
-    let input = CopyInput {}
-    let at = 0u64
-    let ending = LineEnd.Unknown
-    let header = format.header
-    loop {
-        check_time(until)?
-        let line = match try copy_line(format, data, mut at, mut ending) {
-            .Ok(.Some(range)) => range,
-            .Ok(.None) => return input,
-            .Err(error) => { input.error = error.code.clone(); return input },
-        }
-        let (start, end) = line
-        if header == .Skip { header = .None; continue }
-        let fields = match try { if format.kind == .Csv { csv_fields(format, data[start..end])? } else { text_fields(format, data[start..end])? } } {
-            .Ok(fields) => fields,
-            .Err(error) => { input.error = error.code.clone(); return input },
-        }
-        if header == .Match {
-            header = .None
-            if fields.len() != names.len() { fail Diagnostic { code: "22P04" } }
-            for i in 0..names.len() { if fields[i] != .Some(names[i].clone()) { fail Diagnostic { code: "22P04" } } }
-            continue
-        }
-        if fields.len() != names.len() {
-            input.error = "22P04"
-            if fields.len() < names.len() { input.partial = fields }
-            return input
-        }
-        input.rows.push(move fields)
-    }
-}
-
 priv fn copy_signature() -> Vec<u8> {
     let out = std.bytes.of_str("PGCOPY\n")
     out.push_bytes([255, 13, 10, 0])
     out
-}
-
-// Without a trailer the input can end after any complete row. PostgreSQL
-// also ignores a single byte of the next field count.
-priv fn binary_rows(data: [u8], types: [u64], zone: str, until: u64) -> CopyInput needs { std.sys.Clock } fails { Diagnostic } {
-    let bad = Diagnostic { code: "22P04" }
-    let r = std.bytes.Reader.new(data)
-    if !std.bytes.eq(r.take(11) ?? fail bad, copy_signature()) { fail bad }
-    // The upper half marks incompatible extensions.
-    if (r.u32_be() ?? fail bad) >> 16 != 0 { fail bad }
-    let extension = (r.u32_be() ?? fail bad).to_i32()
-    if extension < 0 || r.take(extension.to_u64()).is_none() { fail bad }
-    let input = CopyInput {}
-    while r.remaining() >= 2 {
-        check_time(until)?
-        let count = (r.u16_be() ?? fail bad).to_i16()
-        if count == -1 {
-            if !r.is_empty() { fail bad }
-            break
-        }
-        if count < 0 || count.to_u64() != types.len { fail bad }
-        let row: Vec<Option<str>> = []
-        for oid in types {
-            let length = (r.u32_be() ?? fail bad).to_i32()
-            if length == -1 { row.push(.None); continue }
-            if length < 0 { fail bad }
-            let bytes = r.take(length.to_u64()) ?? fail bad
-            let value = decode_input(oid.to_u32(), .{ format: 1, bytes: .Some(bytes.to_vec()) }, zone)?
-            row.push(.Some(output_text(oid, scalar_row([value])[0] ?? fail Diagnostic { code: "XX000" })?))
-        }
-        input.rows.push(move row)
-    }
-    input
 }
 
 priv fn copy_columns(table: catalog.Table, names: [str]) -> Vec<u64> fails { Diagnostic } {
@@ -439,48 +318,54 @@ priv fn copy_table(mut e: transactions.Engine, s: Session, now: u64, table: cata
     let positions = copy_columns(table, columns)?
     let access = row_access(mut e, s, table, if from { "insert" } else { "select" }, false, schema.is_empty(), at.relation)?
     if !from {
+        if format.kind == .Binary { fetch.formats = [1] }
         fetch.sources = positions.clone()
         fetch.data = records(mut e, tx, table, .All, .Heap, .Constant, access)?
         return copy_output(format, take_rows(mut fetch, row_fields(table, 0, positions))?)?
     }
     // INSERT can report which policy refused a row. COPY cannot.
     if access.enabled { fail Diagnostic { code: "0A000" } }
-    let .Some(data) = std.mem.replace(mut fetch.input, .None) else { return .CopyIn { binary: format.kind == .Binary, width: positions.len() } }
-    let names: Vec<str> = []
-    let types: Vec<u64> = []
-    for pos in positions { names.push(table.columns[pos].name.clone()); types.push(field_oid(table.columns[pos])) }
-    let input = if format.kind == .Binary { binary_rows(data, types, params.time_zone, e.deadline())? } else { text_input(format, data, names, e.deadline())? }
-    let targets: Vec<(str, i32)> = []
-    for name in names { targets.push((name.clone(), 0)) }
-    let rows: Vec<Vec<parser.Literal>> = []
-    let places = parser.Locations { overriding: "OVERRIDING_SYSTEM_VALUE", values: [] }
-    if !input.error.is_empty() {
-        input.rows.push(input.partial.clone())
-        for row in input.rows {
-            for i in 0..row.len() {
-                let field = table.columns[positions[i]]
-                if row[i] is .Some(text) { let _ = if custom_field(field) { assign_cell(field, 705, .Some(text.clone()), params.time_zone, 0, params.date_style, params.interval_style)? } else { bounded(field.kind, convert(field.kind, .String(text.clone()), 0)?)? } }
+    let .Some(stream) = std.mem.replace(mut fetch.input, .None) else {
+        let names: Vec<str> = []
+        let types: Vec<u64> = []
+        for pos in positions { names.push(table.columns[pos].name.clone()); types.push(field_oid(table.columns[pos])) }
+        let binary = format.kind == .Binary
+        fetch.input = .Some(.{ format, names, types, zone: params.time_zone.clone() })
+        return .CopyIn { binary, width: positions.len() }
+    }
+    feed_copy(mut stream, [], true, e.deadline())
+    if stream.error is .Some(error) {
+        if format.kind != .Binary {
+            stream.rows.push(std.mem.replace(mut stream.row, []))
+            for row in stream.rows {
+                check_time(e.deadline())?
+                for i in 0..row.len() {
+                    let field = table.columns[positions[i]]
+                    if row[i] is .String(text) { let _ = if custom_field(field) { assign_cell(field, 705, .Some(text.clone()), params.time_zone, 0, params.date_style, params.interval_style)? } else { bounded(field.kind, convert(field.kind, row[i], 0)?)? } }
+                }
             }
         }
-        fail Diagnostic { code: input.error }
+        fail error.clone()
     }
-    for row in input.rows {
-        let values: Vec<parser.Literal> = []
-        for cell in row { values.push(if cell is .Some(text) { .String(text.clone()) } else { .Null }) }
-        places.values.push(Vec.filled(values.len(), 0i32))
-        rows.push(move values)
+    let targets: Vec<(str, i32)> = []
+    for name in stream.names { targets.push((name.clone(), 0)) }
+    let places = parser.Locations { overriding: "OVERRIDING_SYSTEM_VALUE", values: [] }
+    check_time(e.deadline())?
+    // A lock wait retries with the same parsed literals.
+    let result = try {
+        let indexes = cached_table_indexes(mut e, tx, table, mut params.decoded)?
+        insert_rows(mut e, tx, now, table, access, indexes, targets, stream.rows, .None, [], places, false, mut params, mut fetch, mut started, mut refs)?
+    } catch {
+        transactions.Error.Waiting => { fetch.input = .Some(move stream); fail transactions.Error.Waiting },
+        _ => ?,
     }
-    // A wait for another transaction runs the statement again.
-    fetch.input = .Some(move data)
-    let indexes = cached_table_indexes(mut e, tx, table, mut params.decoded)?
-    let result = insert_rows(mut e, tx, now, table, access, indexes, targets, rows, .None, [], places, false, mut params, mut fetch, mut started, mut refs)?
     let .Command(tag) = result else { fail catalog.Error.Corrupt }
-    fetch.input = .None
     .Command("COPY ${tag["INSERT 0 ".len()..]}")
 }
 
 priv fn text_escape(mut out: Vec<u8>, text: str, delimiter: u8) {
-    for byte in std.bytes.of_str(text) {
+    let bytes: [u8] = text
+    for byte in bytes {
         let letter: u8 = match byte { 8 => 'b', 12 => 'f', 10 => 'n', 13 => 'r', 9 => 't', 11 => 'v', '\\' => '\\', _ => 0 }
         if letter != 0 { out.push('\\'); out.push(letter) }
         else if byte == delimiter { out.push('\\'); out.push(byte) }
@@ -491,10 +376,11 @@ priv fn text_escape(mut out: Vec<u8>, text: str, delimiter: u8) {
 // Quote only what a reader could mistake for something else.
 priv fn csv_escape(mut out: Vec<u8>, text: str, format: CopyFormat, alone: bool) {
     let quote = text == format.null || (alone && text == "\\.")
-    for byte in std.bytes.of_str(text) { if byte == format.delimiter || byte == format.quote || byte == '\n' || byte == '\r' { quote = true } }
+    let bytes: [u8] = text
+    for byte in bytes { if byte == format.delimiter || byte == format.quote || byte == '\n' || byte == '\r' { quote = true } }
     if !quote { out.push_str(text); return }
     out.push(format.quote)
-    for byte in std.bytes.of_str(text) {
+    for byte in bytes {
         if byte == format.quote || byte == format.escape { out.push(format.escape) }
         out.push(byte)
     }
@@ -502,45 +388,45 @@ priv fn csv_escape(mut out: Vec<u8>, text: str, format: CopyFormat, alone: bool)
 }
 
 priv fn copy_output(format: CopyFormat, move result: Output) -> Output fails { Diagnostic, catalog.Error } {
-    let .Rows { fields, rows, .. } = move result else { fail catalog.Error.Corrupt }
-    let binary = format.kind == .Binary
     let data: Vec<Vec<u8>> = []
-    if binary {
+    if format.kind == .Binary {
+        let .TypedRows { fields, rows, .. } = move result else { fail catalog.Error.Corrupt }
         let head = copy_signature()
         head.push_u64_be(0)
         data.push(move head)
-    } else if format.header != .None {
+        for row in rows {
+            let out = std.bytes.Bytes.new()
+            try { row.write(mut out, fields, [1])? } catch { std.Malformed { .. } => fail catalog.Error.Corrupt, _ => ? }
+            data.push(out.into_vec())
+        }
+        data.push([255, 255])
+        return .CopyOut { tag: "COPY ${rows.len()}", binary: true, width: fields.len(), data: move data }
+    }
+    let .Rows { fields, rows, .. } = move result else { fail catalog.Error.Corrupt }
+    if format.header != .None {
         let names: Vec<Option<str>> = []
         for field in fields { names.push(.Some(field.name.clone())) }
-        data.push(copy_text_row(format, names))
+        data.push(copy_text_row(format, names, [])?)
     }
     for row in rows {
-        if !binary {
-            let cells: Vec<Option<str>> = []
-            for i in 0..row.len() { cells.push(if row[i] is .Some(text) { .Some(output_text(fields[i].oid, text)?) } else { .None }) }
-            data.push(copy_text_row(format, cells))
-            continue
-        }
-        let out: Vec<u8> = []
-        out.push_u16_be(row.len().to_u16())
-        for i in 0..row.len() {
-            let .Some(text) = row[i] else { out.push_u32_be(0xffff_ffff); continue }
-            let cell = output_binary(fields[i].oid, text)?
-            out.push_u32_be(cell.len().to_u32())
-            out.push_bytes(cell)
-        }
-        data.push(move out)
+        data.push(copy_text_row(format, row, fields)?)
     }
-    if binary { data.push([255, 255]) }
-    .CopyOut { tag: "COPY ${rows.len()}", binary, width: fields.len(), data: move data }
+    .CopyOut { tag: "COPY ${rows.len()}", binary: false, width: fields.len(), data: move data }
 }
 
-priv fn copy_text_row(format: CopyFormat, cells: [Option<str>]) -> Vec<u8> {
+priv fn copy_escape(mut out: Vec<u8>, text: str, format: CopyFormat, alone: bool) {
+    if format.kind == .Csv { csv_escape(mut out, text, format, alone) }
+    else { text_escape(mut out, text, format.delimiter) }
+}
+
+priv fn copy_text_row(format: CopyFormat, cells: [Option<str>], fields: [Field]) -> Vec<u8> fails { Diagnostic } {
     let out: Vec<u8> = []
     for i in 0..cells.len {
         if i > 0 { out.push(format.delimiter) }
         let .Some(text) = cells[i] else { out.push_str(format.null); continue }
-        if format.kind == .Csv { csv_escape(mut out, text, format, cells.len == 1) } else { text_escape(mut out, text, format.delimiter) }
+        if !fields.is_empty() && catalog.element_type(fields[i].oid) != 0 {
+            copy_escape(mut out, array_output(text)?, format, cells.len == 1)
+        } else { copy_escape(mut out, text, format, cells.len == 1) }
     }
     out.push('\n')
     out
@@ -551,15 +437,24 @@ priv const COPY_LIMIT: u64 = commit.MAX_ENTRY_SIZE
 
 pub fn Session.copying(s: Session) -> bool { s.pending is .Some(batch) && batch.receiving }
 
-// False once the stream can no longer be stored in a single transaction.
-pub fn Session.copy_data(mut s: Session, bytes: [u8]) -> bool {
-    let .Some(batch) = std.mem.replace(mut s.pending, .None) else { return false }
-    let data = std.mem.replace(mut batch.input, .None) ?? []
-    let fits = bytes.len() <= COPY_LIMIT - std.num.min(COPY_LIMIT, data.len())
-    if fits { data.push_bytes(bytes) }
-    batch.input = .Some(move data)
+// Return an immediate cancellation SQLSTATE once size or time is exhausted.
+pub fn Session.copy_data(mut s: Session, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
+    let .Some(batch) = std.mem.replace(mut s.pending, .None) else { return .Some("54000") }
+    let .Some(stream) = std.mem.replace(mut batch.fetch.input, .None) else {
+        s.pending = .Some(move batch)
+        return .Some("54000")
+    }
+    if bytes.len() > COPY_LIMIT - stream.total {
+        batch.fetch.input = .Some(move stream)
+        s.pending = .Some(move batch)
+        return .Some("54000")
+    }
+    stream.total += bytes.len()
+    feed_copy(mut stream, bytes, false, s.until)
+    let stop = if stream.error is .Some(err) && err.code == "53400" { .Some("53400") } else { .None }
+    batch.fetch.input = .Some(move stream)
     s.pending = .Some(move batch)
-    fits
+    stop
 }
 
 // CopyDone runs the statement. Only then can it wait for a lock.
@@ -568,7 +463,6 @@ pub fn Session.copy_done(mut s: Session, mut e: transactions.Engine) -> Reply
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
     batch.receiving = false
-    if batch.input.is_none() { batch.input = .Some([]) }
     s.pending = .Some(move batch)
     s.resume_live(mut e)?
 }

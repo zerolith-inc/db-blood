@@ -17,14 +17,25 @@ pub struct Publication {
     runs: Vec<ObjectRef>,
 }
 
-priv fn fetch(object: ObjectRef, extent: Option<u64>) -> Vec<u8>
-    needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
-    let data = runtime.Objects.get(object.key)?
-    let end = extent.unwrap_or(data.len())
-    if end > data.len() || std.crypto.sha256(data[0..end]) != object.digest {
+priv fn fetch(object: ObjectRef) -> Vec<u8>
+    needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
+    let data = objectstore.Objects.get(object.key)?
+    if std.crypto.sha256(data) != object.digest { fail commit.Error.Corrupt }
+    data
+}
+
+// The selected WAL may have a suffix. Immutable runs must match the
+// manifest length exactly, even if the requested prefix hashes correctly.
+priv fn fetch_range(object: ObjectRef, length: u64, exact: bool) -> objectstore.Range
+    needs { objectstore.Objects } fails { std.sys.IoError, commit.Error } {
+    let result = try { objectstore.Objects.read_range(object.key, 0, length)? } catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail commit.Error.Corrupt,
+        _ => ?
+    }
+    if (exact && result.extent != length) || std.crypto.sha256(result.data) != object.digest {
         fail commit.Error.Corrupt
     }
-    data
+    result
 }
 
 priv fn bare_digest(name: str) -> bool {
@@ -42,25 +53,30 @@ priv fn check_key(key: str) fails { commit.Error } {
         bare_digest(name) { fail commit.Error.Corrupt }
 }
 
+priv fn check_object(key: str) needs { objectstore.Objects } fails { commit.Error } {
+    if !objectstore.Objects.local() && !key.starts_with("database-v2/") { fail commit.Error.Corrupt }
+    check_key(key)?
+}
+
 // Restore into an existing, private, empty directory. Only db.v2 is published.
 // A rejected source leaves the target empty for retry. After an interruption
 // during staging, use a fresh destination and never complete a partial copy.
 pub fn restore(target: str, database: types.DatabaseId, point: Publication) -> u64
-    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    needs { std.sys.Fs, objectstore.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     restore_profile(target, database, point, .Local)?
 }
 
 pub fn restore_single(target: str, database: types.DatabaseId, token: [u8; 32]) -> u64
-    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    needs { std.sys.Fs, objectstore.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
-    if runtime.Objects.local() { fail commit.Error.Invalid }
+    if objectstore.Objects.local() { fail commit.Error.Invalid }
     let point = requested_point(database, token)?
     restore_profile(target, database, point, .SingleS3, .Some(token))?
 }
 
 priv fn requested_point(database: types.DatabaseId, token: [u8; 32]) -> Publication
-    needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    needs { std.sys.Fs, objectstore.Objects } fails { std.sys.IoError, commit.Error } {
     let .Some(current) = selected("database-v2/${std.enc.hex_str(database.bytes)}", database)?
         else { fail commit.Error.Unavailable }
     if current.token != token { fail commit.Error.Invalid }
@@ -69,7 +85,7 @@ priv fn requested_point(database: types.DatabaseId, token: [u8; 32]) -> Publicat
 
 priv fn restore_profile(target: str, database: types.DatabaseId, point: Publication, profile: Profile,
     expected: Option<[u8; 32]> = .None) -> u64
-    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    needs { std.sys.Fs, objectstore.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let lock = locked_dir(target)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -103,21 +119,29 @@ priv enum ReplayTarget { Upload(str), Restore(str, Option<[u8; 32]>), Status }
 // entire WAL object. Status and restore validate the selected prefix and
 // position identically. Only restore installs the selected image.
 priv fn replay_publication(database: types.DatabaseId, point: Publication, target: ReplayTarget)
-    -> u64 needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error, branches.Error } {
+    -> u64 needs { std.sys.Fs, objectstore.Objects } fails { std.sys.IoError, commit.Error, branches.Error } {
     if !(target is .Upload(_)) {
-        check_key(point.manifest.key)?
-        check_key(point.head.key)?
-        check_key(point.wal.key)?
-        for run in point.runs { check_key(run.key)? }
+        check_object(point.manifest.key)?
+        check_object(point.head.key)?
+        check_object(point.wal.key)?
+        for run in point.runs { check_object(run.key)? }
     }
-    let manifest = fetch(point.manifest, .None)?
-    let head = fetch(point.head, .None)?
-    let frames = fetch(point.wal, .Some(point.end))?
-    if target is .Upload(_) && frames.len() != point.end { fail commit.Error.Corrupt }
-    let image = commit.restore_runs(manifest, head, frames, database, point.generation, point.end, point.runs.len()) { i =>
-        fetch(point.runs[i], .None)?
+    let manifest = fetch(point.manifest)?
+    let head = fetch(point.head)?
+    let wal = fetch_range(point.wal, point.end, target is .Upload(_))?
+    let image = commit.restore_log(manifest, head, wal.data, database, point.generation, point.end, point.runs.len())?
+    image.check_surplus(wal.extent) { offset, length =>
+        let part = objectstore.Objects.read_range(point.wal.key, offset, length)?
+        if part.version != wal.version || part.extent != wal.extent { fail commit.Error.Corrupt }
+        move part.data
     }?
-    let position = branches.restore_position(image.blocks, image.tail)?
+    let names: Vec<str> = []
+    let replay = branches.replay_runs(point.runs.len(), image.tail) { i =>
+        let run = fetch_range(point.runs[i], image.run_length(i)?, true)?
+        names.push(image.validate_run(i, run.data)?)
+        move run.data
+    }?
+    let position = replay.position
     if !(target is .Upload(_)) && position != point.position { fail commit.Error.Corrupt }
     let stage = match target {
         .Status => return position,
@@ -133,9 +157,11 @@ priv fn replay_publication(database: types.DatabaseId, point: Publication, targe
     std.sys.Fs.create_dir_mode(log, 0o700)?
     std.sys.Fs.write_durable("$stage/current.v3", manifest, .Stable)?
     std.sys.Fs.write_durable("$log/head.v2", head, .Stable)?
-    std.sys.Fs.write_durable("$log/wal.v2", frames[..point.end], .Stable)?
-    for i in 0..image.names.len() {
-        std.sys.Fs.write_durable("$stage/${image.names[i]}", image.blocks[i], .Stable)?
+    std.sys.Fs.write_durable("$log/wal.v2", wal.data, .Stable)?
+    for i in 0..names.len() {
+        let data = replay.block(i)?
+        if std.crypto.sha256(data) != point.runs[i].digest { fail commit.Error.Corrupt }
+        std.sys.Fs.write_durable("$stage/${names[i]}", data, .Stable)?
     }
     position
 }

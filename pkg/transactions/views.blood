@@ -8,7 +8,7 @@ priv fn successor(key: Vec<u8>) -> Option<Vec<u8>> {
     .Some(next)
 }
 
-priv fn changed(e: Engine, tx: Transaction) -> bool fails { branches.Error } {
+priv fn changed(e: Engine, mut tx: Transaction) -> bool fails { branches.Error } {
     let excluded = tx.own_allocations.clone()
     for peer in e.serial {
         if peer.branch == tx.branch && !peer.writes.is_empty() { excluded.insert(peer.version) }
@@ -16,61 +16,18 @@ priv fn changed(e: Engine, tx: Transaction) -> bool fails { branches.Error } {
     for key in tx.points.items_view() {
         if e.db.changed_admitted(tx.access, tx.reader, key, successor(key), excluded)? { return true }
     }
+    branches.coalesce_spans(mut tx.reads)
     for span in tx.reads {
         if e.db.changed_admitted(tx.access, tx.reader, span.lower, span.upper, excluded)? { return true }
     }
     false
 }
 
-// The latest write is a single lookup. Only a historical statement
-// or portal cut may need to follow earlier writes of the same key.
-// Tombstones are entries too and terminate the search.
-priv struct EditIndex {
-    latest: Map<Vec<u8>, u64> = Map.new(),
-    previous: Vec<Option<u64>> = [],
-}
-
-priv fn find_edit(places: EditIndex, key: Vec<u8>, before: u64) -> Option<u64> {
-    let at = places.latest.lookup(key)
-    while at is .Some(i) {
-        if i < before { return .Some(i) }
-        at = places.previous[i]
-    }
-    .None
-}
-
-priv fn append_edit(mut places: EditIndex, mut edits: Vec<types.Change>, change: types.Change) {
-    places.previous.push(places.latest.lookup(change.key))
-    places.latest.insert(change.key.clone(), edits.len())
-    edits.push(change.clone())
-}
-
-priv fn rewind_edits(mut places: EditIndex, mut edits: Vec<types.Change>, size: u64) {
-    let i = edits.len()
-    while i > size {
-        i -= 1
-        if places.previous[i] is .Some(pos) { places.latest.insert(edits[i].key.clone(), pos) }
-        else { let _ = places.latest.remove(edits[i].key) }
-    }
-    places.previous.truncate(size)
-    edits.truncate(size)
-}
-
-priv fn last_edit(tx: Transaction, key: Vec<u8>, before: u64) -> Option<u64> {
-    find_edit(tx.places, key, before)
-}
-
-priv fn truncate_edits(mut tx: Transaction, size: u64) {
-    rewind_edits(mut tx.places, mut tx.edits, size)
-    let keep = tx.created_serials.len()
-    while keep > 0 && tx.created_serials[keep - 1].1 >= size { keep -= 1 }
-    tx.created_serials.truncate(keep)
-}
 // A private definition and its derived metadata must share the same fate.
 // Session-private relations never publish metadata to the branch.
 pub fn Engine.private_definition(e: Engine, id: u64, key: Vec<u8>) -> bool fails { Error } {
     let tx = e.active[require_state(e, id, true)?]
-    tx.temp.selected || last_edit(tx, key, tx.visible_edits).is_some()
+    tx.temp.selected || last_edit(tx.edits, key, tx.visible_edits).is_some()
 }
 
 // Live relation lookup precedes lock acquisition and must also see names
@@ -81,10 +38,10 @@ pub fn Engine.relation_exists(mut e: Engine, id: u64, key: Vec<u8>) -> bool need
     if tx.failed { fail .Failed }
     if tx.temp.selected { return e.temporary_exists(id, key)? }
     if tx.access.reader().is_some() { return e.db.read_live(tx.access, key)?.is_some() }
-    if last_edit(tx, key, tx.edits.len()) is .Some(pos) {
+    if last_edit(tx.edits, key, tx.edits.entries.len()) is .Some(pos) {
         // Pre-lock lookups can run before a statement reader exists.
         let _ = if tx.executing { e.db.cut(tx.reader)? } else { e.db.current(tx.access)? }
-        return tx.edits[pos].value.is_some()
+        return tx.edits.entries[pos].value.is_some()
     }
     // Only READ COMMITTED can look up a live name before opening a reader.
     // Fixed snapshots must use the same cut and read set as a point lookup.
@@ -110,10 +67,10 @@ pub fn Engine.origin(mut e: Engine, id: u64, key: Vec<u8>) -> Option<(u64,Vec<u8
         let .Some(value) = temporary_value(view, key, view.visible) else { return .None }
         return .Some((e.active[i].branch, value))
     }
-    if last_edit(e.active[i], key, e.active[i].visible_edits) is .Some(pos) {
+    if last_edit(e.active[i].edits, key, e.active[i].visible_edits) is .Some(pos) {
         // Private overlays use the same availability fence as base reads.
         let _ = e.db.cut(e.active[i].reader)?
-        let .Some(value) = e.active[i].edits[pos].value else { return .None }
+        let .Some(value) = e.active[i].edits.entries[pos].value else { return .None }
         return .Some((e.active[i].branch, value.clone()))
     }
     if e.active[i].level is .Serializable {
@@ -136,15 +93,16 @@ pub fn Engine.scan(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>
         spans.push(.{ lower: lower.clone(), upper: upper.clone() })
         e.trace = .Some(move spans)
     }
-    let edits = e.active[i].edits.view_of()
-    e.db.scan_with(e.active[i].reader, lower, upper, edits[..e.active[i].visible_edits])?
+    let tx = e.active[i]
+    let edits = edits_in_range(tx.edits, lower, upper, tx.visible_edits)
+    e.db.scan_with(tx.reader, lower, upper, edits)?
 }
 
 // Observe actual KV intervals independently of the executor's plan label.
 // Normal execution retains no keys for tracing.
 pub fn Engine.trace_scans(mut e: Engine) { e.trace = .Some([]) }
 
-pub fn Engine.take_scans(mut e: Engine) -> Vec<Span> {
+pub fn Engine.take_scans(mut e: Engine) -> Vec<branches.ReadSpan> {
     std.mem.replace(mut e.trace, .None) ?? []
 }
 

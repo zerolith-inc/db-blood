@@ -1,18 +1,12 @@
 """M6 Simple Query wire transcript on one disposable, empty local database."""
-from contextlib import ExitStack
 import os
-from pathlib import Path
-import runpy
 import socket
-from struct import pack, unpack, unpack_from
+from contextlib import ExitStack
+from struct import pack, unpack_from
 
 from psycopg import pq
 
-HERE = Path(__file__).resolve().parent
-wire = runpy.run_path(str(HERE / "portals.py"))
-message, string = wire["message"], wire["string"]
-description, column = wire["description"], wire["column"]
-row, complete = wire["row"], wire["complete"]
+from harness.wire import column, columns, complete, description, message, receive, row, string
 
 SELECT = "SELECT * FROM a ORDER BY k"
 QUERIES = {
@@ -31,33 +25,6 @@ QUERIES = {
     "rollback": "ROLLBACK",
     "after rollback": SELECT,
 }
-
-
-def receive(reader, *, fatal=False):
-    tag = reader.read(1)
-    if not tag:
-        raise AssertionError("unexpected end of PostgreSQL responses")
-    if fatal and tag != b"E":
-        raise AssertionError(("expected fatal response", tag))
-    length, = unpack("!I", reader.read(4))
-    if not 4 <= length <= 65536:
-        raise AssertionError(("unexpected frame size for this workload", tag, length))
-    body = reader.read(length - 4)
-    if len(body) != length - 4:
-        raise AssertionError(("truncated frame", tag, length, body))
-    if tag == b"N":
-        if not body.endswith(b"\0\0"):
-            raise AssertionError(("unterminated NoticeResponse", body))
-        # Only the PostgreSQL source file, line and routine are engine-specific.
-        body = [f for f in body[:-2].split(b"\0") if f[:1] not in (b"F", b"L", b"R")]
-    if tag == b"E":
-        # Keep the diagnostic fields checked by queries.py, independent of locale and field order.
-        if not body.endswith(b"\0\0"):
-            raise AssertionError(("unterminated ErrorResponse", body))
-        if fatal and b"VFATAL" not in body[:-2].split(b"\0"):
-            raise AssertionError(("expected fatal severity", body))
-        body = sorted(f for f in body[:-2].split(b"\0") if f[:1] in b"CPstcdn")
-    return tag, body
 
 
 def check_negotiation(host, port, ceiling):
@@ -130,11 +97,6 @@ def origin(frame):
     if tag != b"T" or not body.startswith(b"\0\x02k\0"):
         raise AssertionError(("expected two-column RowDescription", frame))
     return unpack_from("!I", body, 4)[0]
-
-
-def columns(oid, number=2):
-    return description(column("k", 20, 8, table=oid, number=1),
-                       column("v", 25, -1, table=oid, number=number))
 
 
 def verify(transcript):

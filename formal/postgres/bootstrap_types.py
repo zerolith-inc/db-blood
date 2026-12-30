@@ -1,11 +1,12 @@
 """Generate the static type, relation, attribute and constraint metadata from initdb."""
 import json
-from pathlib import Path
-import runpy
 import sys
 import tempfile
+from pathlib import Path
 
 import psycopg
+
+from harness.reference import endpoint
 
 HERE = Path(__file__).resolve().parent
 TARGET = HERE.parents[1] / "pkg/executor/bootstrap_types.blood"
@@ -38,10 +39,10 @@ def generate(conn):
                 cell = str(oid)
             row.append(cell)
         lines.append('        ' + literal('\t'.join(row)) + ',')
-    lines += ["    ]", "}", "", "priv fn bootstrap_procedures(mut data: CatalogData) {"]
+    lines += ["    ]", "}", "", "priv fn bootstrap_procedure(id: str) -> Option<str> {", "    match std.num.parse_u64(id) ?? return .None {"]
     for oid, name in sorted(procedures.items()):
-        lines.append(f'    data.procedures.insert("{oid}", {literal(name)})')
-    lines += ["}", "", "priv fn bootstrap_relations() -> Vec<str> {", "    ["]
+        lines.append(f'        {oid} => .Some({literal(name)}),')
+    lines += ["        _ => .None,", "    }", "}", "", "priv fn bootstrap_relations() -> Vec<str> {", "    ["]
     for row in conn.execute("""
         SELECT oid, relname, relnamespace, reltype, relkind, relam, relpages, reltuples,
                relhasindex, reltoastrelid, relhasrules, relhastriggers, relreplident
@@ -118,7 +119,7 @@ def generate(conn):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        with runpy.run_path(str(HERE / "compat.py"))["endpoint"](Path(tmp) / "pg") as dsn:
+        with endpoint(Path(tmp) / "pg") as dsn:
             with psycopg.connect(dsn) as conn:
                 source = generate(conn)
     if sys.argv[1:] == ["--generate"]:

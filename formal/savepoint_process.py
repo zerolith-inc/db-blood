@@ -1,30 +1,30 @@
 """Compare SQL savepoints and subtransaction portal lifetimes on PostgreSQL and Blood."""
-from contextlib import closing
 import os
-from pathlib import Path
-import runpy
 import select as multiplex
 import socket
 import sys
 import tempfile
 import time
+from contextlib import closing
+from pathlib import Path
 
 import psycopg
 from psycopg import pq
 
-extended = runpy.run_path(str(Path(__file__).with_name("extended_process.py")))
-local, frames, wire, check, FIELDS = (extended[k] for k in ("local", "frames", "wire", "check", "FIELDS"))
+from harness import extended, local, wire
+from harness.extended import FIELDS, check
+from harness.sql import local_dsn, query
 
 
 def savepoint_frames(exchange, run):
-    done, status = wire["complete"], local["startup"]["status"]
+    done, status = wire.complete, wire.status
     idle, active, failed = (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
-    sync = wire["message"](b"S")
-    ack = wire["PARSED"], wire["BOUND"], wire["NO_DATA"]
+    sync = wire.message(b"S")
+    ack = wire.PARSED, wire.BOUND, wire.NO_DATA
     outside, missing, blocked = ((b"E", [code]) for code in (b"C25P01", b"C3B001", b"C25P02"))
 
     def simple(sql, *expected):
-        exchange(wire["message"](b"Q", wire["string"](sql)), *expected)
+        exchange(wire.query(sql), *expected)
 
     for sql in ["SAVEPOINT s", "RELEASE s", "ROLLBACK TO s"]:
         simple(sql, outside, idle)
@@ -60,15 +60,15 @@ def savepoint_frames(exchange, run):
 
     # Parse and Bind alone cannot push a boundary. The unnamed execution
     # portal is promoted on RELEASE and discarded by ROLLBACK TO itself.
-    describe = wire["describe"](b"P", "")
+    describe = wire.describe(b"P", "")
     simple("BEGIN", done("BEGIN"), active)
-    exchange(wire["parse"]("", "SAVEPOINT pending") + wire["bind"]("", "") + describe + sync, *ack, active)
+    exchange(wire.parse("", "SAVEPOINT pending") + wire.bind("", "") + describe + sync, *ack, active)
     exchange(run("ROLLBACK TO pending") + sync, *ack, missing, failed)
     simple("ROLLBACK", done("ROLLBACK"), idle)
     simple("BEGIN; SAVEPOINT p", done("BEGIN"), done("SAVEPOINT"), active)
     for sql, tag in [("SAVEPOINT c", "SAVEPOINT"), ("RELEASE c", "RELEASE")]:
         exchange(run(sql) + sync, *ack, done(tag), active)
-        exchange(describe + sync, wire["NO_DATA"], active)
+        exchange(describe + sync, wire.NO_DATA, active)
     for _ in range(2):
         exchange(run("ROLLBACK TO p") + sync, *ack, done("ROLLBACK"), active)
         exchange(describe + sync, (b"E", [b"C34000"]), failed)
@@ -76,7 +76,6 @@ def savepoint_frames(exchange, run):
 
 
 def savepoint_sessions(dsn, observer, reference):
-    query = local["query"]
 
     def command(tag):
         return {"tag": tag}
@@ -109,23 +108,23 @@ def savepoint_sessions(dsn, observer, reference):
             with socket.socket(fileno=os.dup(waiter.pgconn.socket)) as sock, sock.makefile("rb", buffering=0) as reader:
                 sock.settimeout(5)
                 sql = "BEGIN; UPDATE sp SET v='waiter' WHERE k=2; ROLLBACK"
-                sock.sendall(wire["message"](b"Q", wire["string"](sql)))
-                prefix = [wire["complete"]("BEGIN")]
+                sock.sendall(wire.query(sql))
+                prefix = [wire.complete("BEGIN")]
                 if reference:
-                    local["reference_wait"](owner, time.monotonic() + 5)
+                    local.reference_wait(owner, time.monotonic() + 5)
                 else:
-                    check(sql, frames["receive"](reader), prefix.pop())
+                    check(sql, wire.receive(reader), prefix.pop())
                     check("RELEASE lock", multiplex.select([sock], [], [], 0.05)[0], [])
                 query(owner, 'ROLLBACK TO "S"', [command("ROLLBACK")], "INTRANS")
                 query(observer, "BEGIN; UPDATE sp SET v='fresh' WHERE k=2; ROLLBACK",
                       [command("BEGIN"), command("UPDATE 1"), command("ROLLBACK")])
                 if reference:
-                    local["reference_wait"](owner, time.monotonic() + 5)
+                    local.reference_wait(owner, time.monotonic() + 5)
                 else:
                     check("top transaction wait", multiplex.select([sock], [], [], 0.05)[0], [])
                 query(owner, "COMMIT", [command("COMMIT")])
-                for frame in [*prefix, wire["complete"]("UPDATE 1"), wire["complete"]("ROLLBACK"), (b"Z", b"I")]:
-                    check(sql, frames["receive"](reader), frame)
+                for frame in [*prefix, wire.complete("UPDATE 1"), wire.complete("ROLLBACK"), (b"Z", b"I")]:
+                    check(sql, wire.receive(reader), frame)
         query(observer, select, [kept])
         query(owner, "BEGIN; UPDATE sp SET v='lost' WHERE k=1; SAVEPOINT a; DELETE FROM sp WHERE k=2",
               [command("BEGIN"), command("UPDATE 1"), command("SAVEPOINT"), command("DELETE 1")], "INTRANS")
@@ -135,20 +134,19 @@ def savepoint_sessions(dsn, observer, reference):
 
 
 def failed_output(exchange, observer):
-    parse, bind, fetch, describe = (wire[k] for k in ("parse", "bind", "execute", "describe"))
-    done, column, row, send = (wire[k] for k in ("complete", "column", "row", "message"))
+    parse, bind, fetch, describe = wire.parse, wire.bind, wire.execute, wire.describe
+    done, column, row, send = wire.complete, wire.column, wire.row, wire.message
     sync, idle, active, failed = send(b"S"), (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
     select = "SELECT * FROM cycles ORDER BY k"
     alter = "ALTER TABLE cycles ADD x text"
     initial = [["1", None], ["2", None]]
-    oid = extended["readback"](observer, initial)
+    oid = extended.readback(observer, initial)
 
-    def query(sql):
-        return send(b"Q", wire["string"](sql))
+    query = wire.query
 
     def start(sql, formats):
         exchange(query("BEGIN"), done("BEGIN"), active)
-        exchange(parse("", sql) + bind("p", "", outputs=formats) + sync, wire["PARSED"], wire["BOUND"], active)
+        exchange(parse("", sql) + bind("p", "", outputs=formats) + sync, wire.PARSED, wire.BOUND, active)
         exchange(query("SAVEPOINT s"), done("SAVEPOINT"), active)
 
     # Draining a scan retains its relation even after savepoint recovery.
@@ -169,33 +167,32 @@ def failed_output(exchange, observer):
         start(sql, [2])
         exchange(fetch("p") + sync, (b"E", [b"C22023"]), failed)
         exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
-        exchange(describe(b"P", "p") + sync, wire["description"](*columns), active)
+        exchange(describe(b"P", "p") + sync, wire.description(*columns), active)
         exchange(query(alter), done("ALTER TABLE"), active)
         exchange(fetch("p") + sync, (b"E", [b"C55000"]), failed)
         exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
-        exchange(wire["close"](b"P", "p") + sync, wire["CLOSED"], active)
+        exchange(wire.close(b"P", "p") + sync, wire.CLOSED, active)
         exchange(query("COMMIT"), done("COMMIT"), idle)
-        extended["readback"](observer, initial)
+        extended.readback(observer, initial)
 
 
 def named_scopes(exchange, observer):
-    parse, bind, fetch, describe = (wire[k] for k in ("parse", "bind", "execute", "describe"))
-    parsed, bound, suspended = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED"))
-    row, done, send = wire["row"], wire["complete"], wire["message"]
+    parse, bind, fetch, describe = wire.parse, wire.bind, wire.execute, wire.describe
+    parsed, bound, suspended = wire.PARSED, wire.BOUND, wire.SUSPENDED
+    row, done, send = wire.row, wire.complete, wire.message
     sync, idle, active, failed = send(b"S"), (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
     blocked, missing, unusable = ((b"E", [code]) for code in (b"C25P02", b"C34000", b"C55000"))
     duplicate = (b"E", [b"C23505", b"ncycles_pkey", b"spublic", b"tcycles"])
     select = "SELECT * FROM cycles ORDER BY k"
     first, second = row(b"1", None), row(b"2", None)
 
-    def query(sql):
-        return send(b"Q", wire["string"](sql))
+    query = wire.query
 
     def plan(name, sql):
         return parse("", sql) + bind(name, "")
 
     def visible(keys):
-        extended["execute"](observer, select, dict(tag=f"SELECT {len(keys)}", fields=FIELDS,
+        extended.execute(observer, select, dict(tag=f"SELECT {len(keys)}", fields=FIELDS,
                                                    rows=[[str(k), None] for k in keys]))
 
     exchange(query("BEGIN"), done("BEGIN"), active)
@@ -235,14 +232,12 @@ def named_scopes(exchange, observer):
 
 
 def cancelled_portals(exchange, waiter, sock, holder, reference):
-    parse, bind, fetch = (wire[k] for k in ("parse", "bind", "execute"))
-    row, done, send = wire["row"], wire["complete"], wire["message"]
-    parsed, bound = wire["PARSED"], wire["BOUND"]
+    parse, bind, fetch = wire.parse, wire.bind, wire.execute
+    row, done, send = wire.row, wire.complete, wire.message
+    parsed, bound = wire.PARSED, wire.BOUND
     sync, idle, active, failed = send(b"S"), (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
-    query = local["query"]
 
-    def simple(sql):
-        return send(b"Q", wire["string"](sql))
+    simple = wire.query
 
     def plan(name, sql):
         return parse("", sql) + bind(name, "")
@@ -265,7 +260,7 @@ def cancelled_portals(exchange, waiter, sock, holder, reference):
                    "parse": parse("locked", "SELECT * FROM busy"), "bind": bind("locked", "read_busy")}
         exchange(request[stage] + sync)
         if reference:
-            local["reference_wait"](holder, time.monotonic() + 5)
+            local.reference_wait(holder, time.monotonic() + 5)
         else:
             check(stage, multiplex.select([sock], [], [], 0.1)[0], [])
         if stage != "release":
@@ -273,7 +268,7 @@ def cancelled_portals(exchange, waiter, sock, holder, reference):
             exchange(b"", (b"E", [b"C57014"]), failed)
         query(holder, "ROLLBACK", [{"tag": "ROLLBACK"}])
         if stage == "release":
-            exchange(b"", row(b"3", None), wire["SUSPENDED"], active)
+            exchange(b"", row(b"3", None), wire.SUSPENDED, active)
         exchange(fetch("recover") + sync, done("ROLLBACK"), active)
         exchange(fetch("") + sync, row(b"1", None), done("SELECT 1"), active)
         if stage == "release":
@@ -290,18 +285,18 @@ def scenario(dsn, reference):
         observer = other.pgconn
         if reference:
             check("PostgreSQL", observer.server_version, 180007)
-        extended["execute"](observer, "CREATE TABLE cycles(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
-        extended["execute"](observer, "INSERT INTO cycles VALUES(1),(2)", {"tag": "INSERT 0 2"})
+        extended.execute(observer, "CREATE TABLE cycles(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+        extended.execute(observer, "INSERT INTO cycles VALUES(1),(2)", {"tag": "INSERT 0 2"})
         with socket.socket(fileno=os.dup(owner.pgconn.socket)) as sock, sock.makefile("rb") as reader:
             sock.settimeout(5)
 
             def exchange(request, *expected):
                 sock.sendall(request)
                 for frame in expected:
-                    check(request, frames["receive"](reader), frame)
+                    check(request, wire.receive(reader), frame)
 
             def run(sql):
-                return wire["parse"]("", sql) + wire["bind"]("", "") + wire["describe"](b"P", "") + wire["execute"]("")
+                return wire.parse("", sql) + wire.bind("", "") + wire.describe(b"P", "") + wire.execute("")
 
             savepoint_frames(exchange, run)
             failed_output(exchange, observer)
@@ -312,15 +307,15 @@ def scenario(dsn, reference):
 
 
 if __name__ == "__main__":
-    dsn = local["client"]["local_dsn"]
+    dsn = local_dsn
     if len(sys.argv) == 1:
         scenario(dsn(os.environ["ZDB_REFERENCE_SOCKET"], 5432, dbname="savepoint_cycles"), True)
     else:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            local["configure"](root)
+            local.configure(root)
             data = root / "data"
             data.mkdir(mode=0o700)
-            port = local["free_port"]()
-            with local["running"](sys.argv[1], data, port):
-                scenario(dsn(local["HOST"], port), False)
+            port = local.free_port()
+            with local.running(sys.argv[1], data, port):
+                scenario(dsn(local.HOST, port), False)

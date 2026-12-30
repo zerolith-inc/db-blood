@@ -5,7 +5,7 @@ namespace transactions
 // allocations are already durable when the owning statement finishes.
 @derive(Copy, Eq)
 priv enum Allocation { Locator, Private(u64), Shared }
-priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64 }
+priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64 = 0 }
 
 priv fn index_range(mut tx: Transaction, pos: u64) {
     let r = tx.ranges[pos]
@@ -39,7 +39,7 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
     // A direct edit and a reservation cannot both determine the published
     // value. Other transactions may reserve concurrently, but an ordinary
     // writer must finish before we read the committed high-water mark.
-    if last_edit(e.active[i], key, e.active[i].edits.len()).is_some() { fail Error.Invalid }
+    if last_edit(e.active[i].edits, key, e.active[i].edits.entries.len()).is_some() { fail Error.Invalid }
     // A shared allocation follows the live counter even after a wait.
     // Share excludes direct writers without adding a snapshot dependency.
     if kind is .Locator && e.active[i].level is .Serializable {
@@ -78,9 +78,15 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
 
 priv fn publish_ranges(db: branches.Database, tx: Transaction, mut changes: Vec<types.Change>)
     fails { branches.Error } {
-    for r in tx.ranges {
-        if r.kind is .Shared { continue }
-        if find_edit(tx.places, r.key, tx.edits.len()) is .Some(idx) && tx.edits[idx].value.is_none() { continue }
+    // Publication sorts changes by key and keeps only the last value.
+    // Ends increase per counter, so the last private range is its maximum.
+    let seen: Set<Vec<u8>> = Set.new()
+    let j = tx.ranges.len()
+    while j != 0 {
+        j -= 1
+        let r = tx.ranges[j]
+        if r.kind is .Shared || !seen.insert(r.key.clone()) { continue }
+        if last_edit(tx.edits, r.key, tx.edits.entries.len()) is .Some(idx) && tx.edits.entries[idx].value.is_none() { continue }
         if r.end <= high_water(db, tx.access, r.key)? { continue }
         let value: Vec<u8> = []
         value.push_u64_be(r.end)
@@ -96,28 +102,28 @@ pub fn Engine.create_serial(mut e: Engine, id: u64, key: Vec<u8>) fails { Error 
         for (existing, _) in e.active[i].temp.serials {
             if existing == key { return }
         }
-        let pos = e.active[i].temp.edits.len()
+        let pos = e.active[i].temp.edits.entries.len()
         e.active[i].temp.serials.push((key.clone(), pos))
         return
     }
     for (existing, _) in e.active[i].created_serials {
         if existing == key { return }
     }
-    let pos = e.active[i].edits.len()
+    let pos = e.active[i].edits.entries.len()
     e.active[i].created_serials.push((key.clone(), pos))
 }
 
 // The immutable relation identity is written only by CREATE. A private
 // ALTER of an existing table must still advance its public sequence.
-pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key: Vec<u8>, slot: u64, limit: u64)
+pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key: Vec<u8>, slot: u64, limit: u64 = 2147483647u64)
     -> Option<i64> needs { std.sys.Fs, commit.Events }
     fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     let i = require_state(e, id, true)?
     if e.active[i].temp.selected {
         let view = e.active[i].temp
-        let created_temp = find_edit(view.places, owner, view.visible).is_some() ||
+        let created_temp = last_edit(view.edits, owner, view.visible).is_some() ||
             (for (existing, _) in view.serials { if existing == key { break true } } else { false })
-        let n = if temporary_value(view, key, view.edits.len()) is .Some(bytes) {
+        let n = if temporary_value(view, key, view.edits.entries.len()) is .Some(bytes) {
             if bytes.len() != 8 { fail Error.Invalid }
             std.bytes.load_u64_be(bytes, 0)
         } else { 0u64 }
@@ -125,7 +131,7 @@ pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key:
         let value: Vec<u8> = []
         value.push_u64_be(n+1)
         if created_temp {
-            append_edit(mut e.active[i].temp.places, mut e.active[i].temp.edits, .{ key: key.clone(), value: .Some(value) })
+            push_edit(mut e.active[i].temp.edits, .{ key: key.clone(), value: .Some(value) })
         } else {
             // Like a permanent nextval, a committed local sequence survives rollback.
             e.active[i].temp.base.rows.insert(key.clone(), value)
@@ -133,14 +139,14 @@ pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key:
         }
         return .Some((n+1).to_i64())
     }
-    let created: Option<u64> = if last_edit(e.active[i], owner, e.active[i].visible_edits) is .Some(pos) {
+    let created: Option<u64> = if last_edit(e.active[i].edits, owner, e.active[i].visible_edits) is .Some(pos) {
         .Some(pos)
     } else {
         for (existing, pos) in e.active[i].created_serials {
             if existing == key { break Option.Some(pos) }
         } else { Option.None }
     }
-    let start = if created is .Some(creation) {
+    let start: Option<u64> = if created is .Some(creation) {
         reserve_bounded(mut e, i, key, 1, limit, .Private(creation), slot)?
     } else { e.reserve_shared(id, now, key, 1, limit, slot)? }
     let .Some(n) = start else { return .None }
@@ -266,8 +272,8 @@ pub fn Engine.sequence_state(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec
     let i = require_state(e,id,true)?
     if e.active[i].read_only { fail Error.ReadOnly }
     if acquire_row(mut e,i,key,.Share,.Wait)? is .Waiting { fail Error.Waiting }
-    if last_edit(e.active[i],key,e.active[i].edits.len()) is .Some(pos) {
-        return e.active[i].edits[pos].value.clone()
+    if last_edit(e.active[i].edits, key,e.active[i].edits.entries.len()) is .Some(pos) {
+        return e.active[i].edits.entries[pos].value.clone()
     }
     e.db.read_live(e.active[i].access,key)?
 }
@@ -278,7 +284,7 @@ pub fn Engine.advance_sequence(mut e: Engine, id: u64, now: u64, key: Vec<u8>, m
     let i = require_state(e,id,true)?
     if e.active[i].read_only || e.work_limited(id)? { fail Error.ReadOnly }
     let edit = types.Change { key: key.clone(), value: .Some(move bytes) }
-    if last_edit(e.active[i],key,e.active[i].edits.len()).is_some() {
+    if last_edit(e.active[i].edits, key,e.active[i].edits.entries.len()).is_some() {
         if e.lock(id,key,.Wait)? is .Waiting { fail Error.Waiting }
         e.stage(id,edit)?
     } else {

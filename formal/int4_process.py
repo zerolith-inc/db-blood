@@ -1,13 +1,15 @@
 """Compare ordinary integer columns on PostgreSQL 18.7 and a restarted Blood server."""
 import os
-from pathlib import Path
-import runpy
 import socket
-from struct import pack
 import sys
+from struct import pack
 
-probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
-check, command, values, pq = (probe[k] for k in ("check", "command", "values", "pq"))
+from psycopg import pq
+
+from harness import wire
+from harness.probe import run
+from harness.sql import check, command, values
+
 LO, HI = -(1 << 31), (1 << 31) - 1
 ROWS = [(LO, HI), (-2, -1), (0, None), (1, -1), (HI, LO)]
 
@@ -47,10 +49,8 @@ def readback(conn):
 
 def update_plans(conn, index_statistics=False, *, reopened=False):
     pg = conn.pgconn
-    frames = probe["local"]["frames"]
-    wire = frames["wire"]
-    bound, closed = wire["BOUND"], wire["CLOSED"]
-    overflow, miss = (b"E", [b"C22003"]), wire["complete"]("UPDATE 0")
+    bound, closed = wire.BOUND, wire.CLOSED
+    overflow, miss = (b"E", [b"C22003"]), wire.complete("UPDATE 0")
     bad, absent = str(HI+1).encode(), b"999"
     sql = b"UPDATE planned SET i=$1 WHERE b=$2"
 
@@ -58,16 +58,16 @@ def update_plans(conn, index_statistics=False, *, reopened=False):
         check(query, pq.ExecStatus.COMMAND_OK, pg.prepare(name.encode(), query, types).status)
 
     def cycle(name, args, *expected, formats=(), close=False, execute=True, ready=b"I"):
-        request = wire["bind"]("", name, args, formats)
+        request = wire.bind("", name, args, formats)
         if close:
-            request += wire["close"](b"S", name)
+            request += wire.close(b"S", name)
         if execute:
-            request += wire["execute"]("")
+            request += wire.execute("")
         with socket.socket(fileno=os.dup(pg.socket)) as sock, sock.makefile("rb") as reader:
             sock.settimeout(5)
-            sock.sendall(request + wire["message"](b"S"))
+            sock.sendall(request + wire.message(b"S"))
             for frame in (*expected, (b"Z", ready)):
-                check((name, args), frame, frames["receive"](reader))
+                check((name, args), frame, wire.receive(reader))
 
     def warm(name, args, count=5):
         for _ in range(count):
@@ -110,7 +110,7 @@ def update_plans(conn, index_statistics=False, *, reopened=False):
     warm("mixed", [b"1", absent], 3)
     cycle("mixed", [bad, absent], bound, miss)
 
-    hit = wire["complete"]("UPDATE 1")
+    hit = wire.complete("UPDATE 1")
     for predicate, initial, expected in [(b" WHERE b=999", miss, (bound, miss)),
                                          (b" WHERE i=$1", hit, (bound, miss)),
                                          (b" WHERE b=NULL", miss, (bound, miss)),
@@ -236,13 +236,11 @@ def exercise(conn, index_statistics=False):
     check("numeric Parse", pq.ExecStatus.COMMAND_OK,
           pg.prepare(b"numeric", sql.format(HI+1).encode()).status)
     # Bind alone must reject the numeric assignment, even with no matching row.
-    frames = probe["local"]["frames"]
-    wire = frames["wire"]
     with socket.socket(fileno=os.dup(pg.socket)) as sock, sock.makefile("rb") as reader:
         sock.settimeout(5)
-        sock.sendall(wire["bind"]("", "numeric") + wire["message"](b"S"))
-        check("numeric at Bind", (b"E", [b"C22003"]), frames["receive"](reader))
-        check("recovered", (b"Z", b"I"), frames["receive"](reader))
+        sock.sendall(wire.bind("", "numeric") + wire.message(b"S"))
+        check("numeric at Bind", (b"E", [b"C22003"]), wire.receive(reader))
+        check("recovered", (b"Z", b"I"), wire.receive(reader))
     command(conn, f"INSERT INTO books VALUES(8,1),(9,{LO-1})", "22003")
     command(conn, "INSERT INTO books VALUES(8,2147483648),(9,'oops')", "22P02")
     command(conn, "INSERT INTO books VALUES(NULL,1)", "23502")
@@ -269,4 +267,4 @@ if __name__ == "__main__":
     with_stats = sys.argv[1:2] == ["--index-statistics"]
     args = sys.argv[2:] if with_stats else sys.argv[1:]
     executable = args[0] if args else None
-    probe["run"](executable, lambda conn: exercise(conn, with_stats), recovered)
+    run(executable, lambda conn: exercise(conn, with_stats), recovered)

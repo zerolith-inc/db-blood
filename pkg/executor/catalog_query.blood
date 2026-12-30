@@ -1013,75 +1013,37 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
     paged
 }
 
-// Walk the complete tree, including ranges hidden inside joins, CTEs,
-// set operations, sublinks and casts. User ranges are opened separately.
-priv struct CatalogNeeds {
-    snapshot: bool = false, procedures: bool = false, prepared: bool = false,
-    attributes: bool = false, domains: bool = false,
-    implicit: Set<str> = Set.new(),
-}
-
-priv fn catalog_needs(node: std.json.Value, mut needs: CatalogNeeds) fails { NotFound } {
-    if node.is_array() {
-        for i in 0..node.len() { catalog_needs(node.at(i)?, mut needs)? }
-    } else if node is .Object { keys, .. } {
-        if (try node.get("RangeVar")) is .Ok(var) {
-            let schema = attribute(var, "schemaname") ?? ""
-            let name = attribute(var, "relname")?
-            if schema == "pg_catalog" || schema == "information_schema" ||
-                (schema.is_empty() && catalog.system_relation(name).is_some()) {
-                needs.snapshot = true
-                if schema.is_empty() { let _ = needs.implicit.insert(name.clone()) }
-                // pg_class.relnatts and information_schema.columns also
-                // consume the user relation attributes.
-                if name == "pg_attribute" || name == "pg_class" || name == "columns" { needs.attributes = true }
-                if name == "pg_prepared_statements" { needs.prepared = true }
-                // pg_type has regproc columns, including typinput.
-                if name == "pg_type" || name == "pg_proc" { needs.procedures = true }
-            }
-            return
-        }
-        if (try node.get("FuncCall")) is .Ok(call) {
-            let name = catalog_name(call.get("funcname")?)?
-            if name.starts_with("pg_") || name.starts_with("has_") || name.starts_with("to_reg") ||
-                name == "format_type" || name == "current_schema" || name == "current_schemas" {
-                needs.snapshot = true
-            }
-            if name == "pg_get_serial_sequence" { needs.attributes = true }
-        }
-        if (try node.get("SQLValueFunction")) is .Ok(value) && attribute(value,"op")? == "SVFOP_CURRENT_SCHEMA" {
-            needs.snapshot = true
-        }
-        if (try node.get("TypeCast")) is .Ok(cast) {
-            let names = cast.get("typeName")?.get("names")?
-            let name = catalog_name(names) ?? ""
-            if name == "regproc" { needs.procedures = true }
-            // Unqualified names can resolve to a domain on the search path.
-            if names.len() != 2 || name.is_empty() { needs.domains = true }
-            if name.starts_with("reg") { needs.snapshot = true }
-        }
-        for i in 0..keys.len() { catalog_needs(node.get(keys.get(i))?, mut needs)? }
-    }
-}
-
 priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, forced_heap: bool = false, bind_indexes: bool = false) -> CatalogData
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
     let tx = s.tx
     let database = s.database
-    let needs = CatalogNeeds {}
-    for p_oid in params.types {
-        if p_oid == 26 || catalog_oid_alias(p_oid.to_u64()) { needs.snapshot = true }
+    let need = CatalogNeeds {}
+    if (try catalog_dependencies(query, mut need)) is .Err(_) { fail Diagnostic { code: "0A000" } }
+    for oid in params.types {
+        match oid.to_u64() {
+            2205 => need.names = true,
+            2206 | 24 => need.types = true,
+            4089 => need.schemas = true,
+            id if id >= 16384 => need.domains = true,
+            _ => {},
+        }
     }
-    if (try catalog_needs(query, mut needs)) is .Err(_) {
-        needs.snapshot = true
-        needs.prepared = true
-        needs.attributes = true
-        needs.procedures = true
-        for name in implicit_catalogs() { let _ = needs.implicit.insert(name.clone()) }
+    let opened: Vec<(i32, OpenHeap, CatalogRows)> = []
+    for source in sources {
+        let (heap, descriptor) = open_heap(mut e, s, source, mut params.decoded)?
+        for col in descriptor.columns {
+            match col.field.oid {
+                2205 => need.names = true,
+                2206 | 24 => need.types = true,
+                4089 => need.schemas = true,
+                _ => {},
+            }
+        }
+        opened.push((source.position, move heap, move descriptor))
     }
-    let relations = needs.snapshot
+    let relations = needs_relations(need) || need.schemas
     let data = if describe || !relations { CatalogData {} }
-        else { catalog_snapshot(mut e, tx, database, search_path(s), needs.attributes)? }
+        else { catalog_snapshot(mut e, tx, database, search_path(s), need)? }
     data.describing = describe
     data.database = database.clone()
     data.runtime = s.runtime.clone()
@@ -1105,7 +1067,9 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     data.application_name = s.application_name() ?? ""
     // User table permissions and RLS are checked by open_heap. The
     // metadata evaluator needs a second copy only for catalog queries.
-    if describe && relations { data.authorization = catalog.authorization(e.get(tx, catalog.authorization_key())?)? }
+    if (describe && relations) || (!relations && need.auth) {
+        data.authorization = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
+    }
     data.unlisted = !data.authorization.roles.contains(data.user_name) && data.user_name == login_name(s)
     data.path = search_path(s)
     if setting(s, "search_path") is .Some(path) {
@@ -1123,13 +1087,32 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             }
         }
     }
-    // Bind parameters against descriptors before choosing any heap bounds.
-    let opened: Vec<OpenHeap> = []
-    for source in sources {
-        let (heap, descriptor) = open_heap(mut e, s, source, mut params.decoded)?
-        data.heaps.insert(source.position, move descriptor)
-        opened.push(move heap)
+    let heaps: Vec<OpenHeap> = []
+    for (position, heap, descriptor) in move opened {
+        data.heaps.insert(position, move descriptor)
+        heaps.push(move heap)
     }
+    for name in need.implicit.items_view() {
+        if e.temporary_visible(tx, catalog.table_key(name)?)? { data.shadowed.insert(name.clone()) }
+    }
+    if need.types || need.prepared { data.types = catalog_types() }
+    if need.prepared {
+        for name in s.prepared.keys() {
+            if name.is_empty() { continue }
+            let .Some(plan) = s.prepared.get_view(name) else { continue }
+            let list = ""
+            for oid in plan.batch.params.types {
+                let label = type_display(data.types, "$oid") ?? "$oid"
+                if !list.is_empty() { list = "$list," }
+                list = "$list$label"
+            }
+            data.prepared.push([.Some(name.clone()), .Some("{$list}")])
+        }
+    }
+    if need.domains || need.types || need.constraints { load_domains(mut data,mut e,tx)? }
+    if !describe && need.constraints { add_domain_constraints(mut data) }
+    if need.types { for ty in data.row_types { data.types.push(ty.clone()) } }
+    // Bind parameters against descriptors before choosing any heap bounds.
     try {
         if params.enabled { session_parameters(query, mut params, mut data)? }
         catalog_parameters(query, mut params, mut data)?
@@ -1139,8 +1122,8 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             let source = sources[i]
             if source.temporary { continue }
             let descriptor = data.heaps.get_view(source.position) ?? fail catalog.Error.Corrupt
-            let terms = query_terms(data, query, opened[i].table, source.position, descriptor.columns) ?? []
-            if !terms.is_empty() && selected_index(mut e, tx, opened[i].table, terms, mut params.decoded)? is .Some(idx) {
+            let terms = query_terms(data, query, heaps[i].table, source.position, descriptor.columns) ?? []
+            if !terms.is_empty() && selected_index(mut e, tx, heaps[i].table, terms, mut params.decoded)? is .Some(idx) {
                 if !data.bound_indexes.contains(idx) { data.bound_indexes.push(move idx) }
             }
         }
@@ -1157,7 +1140,7 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         for i in order {
             let source = sources[i]
             let descriptor = data.heaps.remove(source.position) ?? fail catalog.Error.Corrupt
-            let heap = heap_rows(mut e, s, source, opened[i], data, query, mut params.decoded, move descriptor, forced_heap)?
+            let heap = heap_rows(mut e, s, source, heaps[i], data, query, mut params.decoded, move descriptor, forced_heap)?
             if !eq_cols.is_empty() && heap.rows.len() >= 32 {
                 let loc_bits = (source.position.to_u64() & 0xffffffffu64) << 16
                 for col_idx in 0..heap.columns.len() {
@@ -1175,31 +1158,6 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             data.heaps.insert(source.position, move heap)
         }
     }
-    if !relations {
-        if needs.domains { load_domains(mut data,mut e,tx)? }
-        return data
-    }
-    for name in implicit_catalogs() {
-        if needs.implicit.contains(name) && e.temporary_visible(tx, catalog.table_key(name)?)? { data.shadowed.insert(name.clone()) }
-    }
-    data.types = catalog_types()
-    if needs.prepared {
-        for name in s.prepared.keys() {
-            if name.is_empty() { continue }
-            let .Some(plan) = s.prepared.get_view(name) else { continue }
-            let list = ""
-            for oid in plan.batch.params.types {
-                let label = type_display(data.types, "$oid") ?? "$oid"
-                if !list.is_empty() { list = "$list," }
-                list = "$list$label"
-            }
-            data.prepared.push([.Some(name.clone()), .Some("{$list}")])
-        }
-    }
-    load_domains(mut data,mut e,tx)?
-    if !describe { add_domain_constraints(mut data) }
-    for ty in data.row_types { data.types.push(ty.clone()) }
-    if needs.procedures { bootstrap_procedures(mut data) }
     data
 }
 
@@ -1244,19 +1202,19 @@ priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.j
     // Catalog cells already have their text output representation. Reuse
     // the ordinary portal batch cursor, result formats and suspension rules.
     for i in 0..fields.len() {
-        if (fields[i].oid == 2249 || fields[i].oid == 194 || fields[i].oid == 1034) && result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
-        if fields[i].oid == 24 && result_format(fetch.formats, i) == 0 {
+        if (fields[i].oid == 2249 || fields[i].oid == 194 || fields[i].oid == 1034) && pgcodec.result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
+        if fields[i].oid == 24 && pgcodec.result_format(fetch.formats, i) == 0 {
             for row in mut output.rows {
-                if row[i] is .Some(id) && data.procedures.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
+                if row[i] is .Some(id) && bootstrap_procedure(id) is .Some(name) { row[i] = .Some(name) }
             }
         }
-        if fields[i].oid == 2206 && result_format(fetch.formats, i) == 0 {
+        if fields[i].oid == 2206 && pgcodec.result_format(fetch.formats, i) == 0 {
             for row in mut output.rows {
                 if row[i] is .Some(id) { row[i] = .Some(type_display(data.types, id) ?? id.clone()) }
             }
         }
         if fields[i].oid == 2205 {
-            if result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
+            if pgcodec.result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
             for row in mut output.rows {
                 if row[i] is .Some(id) && data.names.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
             }

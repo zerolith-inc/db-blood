@@ -1,11 +1,9 @@
 """Compare inclusive SELECT lower bounds before and after indexing and recovery."""
-from pathlib import Path
-import runpy
-from struct import pack
 import sys
+from struct import pack
 
-probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
-check, command, values = probe["check"], probe["command"], probe["values"]
+from harness.probe import run
+from harness.sql import check, command, values
 
 LO, HI = -(1 << 63), (1 << 63) - 1
 NUMBERS = [LO, -1, 0, 0, 2, HI]
@@ -45,4 +43,4 @@ def exercise(conn):
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, readback)
+    run(sys.argv[1], exercise, readback)

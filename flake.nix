@@ -43,6 +43,11 @@
 
       mkCommon = system: pkgs:
         let
+          # Keep python3 -I entry points isolated from the checkout and PYTHONPATH.
+          harness = pkgs.python3Packages.toPythonModule (pkgs.runCommand "verification-harness" { } ''
+            mkdir -p "$out/${pkgs.python3.sitePackages}"
+            ln -s ${./formal/postgres/harness} "$out/${pkgs.python3.sitePackages}/harness"
+          '');
           blood = pkgs.callPackage ./nix/blood.nix { };
           ael = mkAel system pkgs;
           # nixpkgs omits the SONAME symlink and postgres_deparse.h. Use the
@@ -104,7 +109,7 @@
           };
         in
         {
-          inherit ael blood pgQuery pgPglz bloodCC zerolith releaseDeps;
+          inherit ael blood harness pgQuery pgPglz bloodCC zerolith releaseDeps;
         };
 
       mkContainer = pkgs: zerolith:
@@ -189,7 +194,7 @@
                 packages = with pkgs; [
                   common.ael common.blood common.bloodCC lean4 tlaplus alloy6 z3 postgresql_18
                   common.pgQuery common.pgPglz llhttp
-                  (python3.withPackages (p: [ p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django p.pytest ]))
+                  (python3.withPackages (p: [ common.harness p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django p.pytest ]))
                   (ruby.withPackages (p: [ p.activerecord p.pg ]))
                   nodejs prisma prisma-engines
                   jq
@@ -210,7 +215,7 @@
               models = pkgs.mkShell {
                 packages = with pkgs; [
                   lean4 tlaplus alloy6 z3
-                  (python3.withPackages (p: [ p.hypothesis ]))
+                  (python3.withPackages (p: [ common.harness p.hypothesis ]))
                   jq git cacert coreutils
                 ];
               };
@@ -219,7 +224,7 @@
                 packages = with pkgs; [
                   rustup cargo-mutants cargo-fuzz jq git shellcheck cacert
                   common.blood common.bloodCC common.pgQuery common.pgPglz llhttp curl openssl libxml2 postgresql_18
-                  (python3.withPackages (p: [ p.psycopg ]))
+                  (python3.withPackages (p: [ common.harness p.psycopg ]))
                   (pkgs.callPackage ./verification/rust/verus.nix { })
                 ];
                 BLOOD_CC = "${common.bloodCC}/bin/clang";
@@ -234,7 +239,7 @@
               packages = with pkgs; [
                 common.ael common.blood common.bloodCC postgresql_18
                 common.pgQuery common.pgPglz llhttp curl openssl libxml2 git jq
-                (python3.withPackages (p: [ p.psycopg ]))
+                (python3.withPackages (p: [ common.harness p.psycopg ]))
               ];
               BLOOD_CC = "${common.bloodCC}/bin/clang";
               NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";

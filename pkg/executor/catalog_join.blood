@@ -51,6 +51,34 @@ priv fn join_key(row: [Option<str>], columns: [CatalogColumn], pairs: [(u64, u64
     .Some(move key)
 }
 
+// Buckets hold row positions in input order. Without a usable equality,
+// all holds the filtered input. Otherwise it is the empty miss result.
+priv struct JoinCandidates {
+    pairs: Vec<(u64, u64)> = [],
+    buckets: Map<Vec<u8>, Vec<u64>> = Map.new(),
+    all: Vec<u64> = [],
+}
+
+priv fn write_candidates(predicate: Scalar, split: u64, width: u64) -> JoinCandidates {
+    let index = JoinCandidates {}
+    // Skipping pairs must not suppress an error in a residual expression.
+    if catalog_ready(predicate, width) { join_equalities(predicate, split, width, mut index.pairs) }
+    index
+}
+
+priv fn add_candidate(mut index: JoinCandidates, i: u64, row: [Option<str>], columns: [CatalogColumn], right: bool)
+    fails { Diagnostic } {
+    if index.pairs.is_empty() { index.all.push(i) }
+    else if join_key(row, columns, index.pairs, right)? is .Some(key) { index.buckets.push_entry(key, i) }
+}
+
+priv fn candidates_for(index: JoinCandidates, row: [Option<str>], columns: [CatalogColumn], right: bool)
+    -> [u64] from { index } fails { Diagnostic } {
+    if !index.pairs.is_empty() && join_key(row, columns, index.pairs, right)? is .Some(key) &&
+        index.buckets.get_view(key) is .Some(bucket) { return bucket[..] }
+    index.all[..]
+}
+
 // Rebase a total expression only if all of its inputs belong to this
 // range. An ON condition must never filter the preserved side of a LEFT JOIN.
 priv fn local_slots(mut expr: Scalar, start: u64) -> bool {
@@ -91,28 +119,27 @@ priv fn catalog_join_with(mut effects: ScalarEffects, data: CatalogData, left: C
     let split = left.columns.len()
     let width = result.columns.len()
     let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
-    let pairs = using_pairs.clone()
+    let index = JoinCandidates { pairs: using_pairs.clone() }
     let terms = if predicate.is_some() { predicate.clone() } else { where_terms.clone() }
     if terms is .Some(expr) {
-        join_equalities(expr, split, width, mut pairs)
+        join_equalities(expr, split, width, mut index.pairs)
         right_filter(expr, split, width, mut tests)
     }
     // Equality uses the same canonical cell representation as catalog_test.
     // Preserve duplicate matches and input order, and never index NULLs.
     let matched_right: Set<u64> = Set.new()
-    let index = JoinIndex { pairs: move pairs }
     for i in 0..right.rows.len() {
         let row = right.rows[i]
         if !tests.args.is_empty() && eval_target(mut effects, data, right.columns, row, tests)? != .Some("t") { continue }
-        add_join_row(mut index, row, right.columns, true, i)?
+        add_candidate(mut index, i, row, right.columns, true)?
     }
     if !index.all.is_empty() && left.rows.len() > 100000 / index.all.len() { fail Diagnostic { code: "54000" } }
     let remaining = 100000u64
     for a in left.rows {
         let matched = false
-        let matches = join_matches(index, a, left.columns, false)?
-        if matches.len() > remaining { fail Diagnostic { code: "54000" } }
-        remaining -= matches.len()
+        let matches = candidates_for(index, a, left.columns, false)?
+        if matches.len > remaining { fail Diagnostic { code: "54000" } }
+        remaining -= matches.len
         for i in matches {
             let row = a.clone()
             for x in right.rows[i] { row.push(x.clone()) }
@@ -302,28 +329,4 @@ priv fn lateral_reference(expr: Scalar) -> Option<i32> {
     if expr.op is .Input(_) && expr.level > 0 { return .Some(expr.position) }
     for arg in expr.args { if lateral_reference(arg) is .Some(pos) { return .Some(pos) } }
     .None
-}
-
-// Preserve duplicate positions in input order for SELECT, UPDATE FROM
-// and MERGE. The original predicate still checks every candidate pair.
-priv struct JoinIndex {
-    pairs: Vec<(u64,u64)> = [],
-    by_key: Map<Vec<u8>, Vec<u64>> = Map.new(),
-    all: Vec<u64> = [],
-}
-
-priv fn add_join_row(mut index: JoinIndex, row: [Option<str>], columns: [CatalogColumn], right: bool, pos: u64)
-    fails { Diagnostic } {
-    if index.pairs.is_empty() { index.all.push(pos); return }
-    let .Some(key) = join_key(row, columns, index.pairs, right)? else { return }
-    let matches = index.by_key.remove(key) ?? []
-    matches.push(pos)
-    index.by_key.insert(move key, move matches)
-}
-
-priv fn join_matches(index: JoinIndex, row: [Option<str>], columns: [CatalogColumn], right: bool)
-    -> Vec<u64> fails { Diagnostic } {
-    if index.pairs.is_empty() { return index.all.clone() }
-    let .Some(key) = join_key(row, columns, index.pairs, right)? else { return [] }
-    index.by_key.get_cloned(key) ?? []
 }
