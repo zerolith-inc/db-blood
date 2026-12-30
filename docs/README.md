@@ -35,9 +35,9 @@ on the child hides the inherited value there. The parent can still read it.
 
 ## Work on the engine
 
-Follow the [contribution guide](../CONTRIBUTING.md) and [preflight](preflight.md)
-before changing behavior. The [development guide](development.md) lists build
-commands and maps each contract to its evidence.
+Follow the [contribution guide](../CONTRIBUTING.md), [engine architecture map](architecture.md)
+and [preflight](preflight.md) before changing behavior. The [development guide](development.md)
+lists build commands and maps each contract to its evidence.
 
 - [Verification coverage](verification-map.md) and [how to choose a check](verification-tools.md)
 - [Branch reference model](branch-oracle.md), [native process checks](native-probe.md), [Apalache](apalache.md), [SQLancer](sqlancer.md) and [Elle](elle.md)
