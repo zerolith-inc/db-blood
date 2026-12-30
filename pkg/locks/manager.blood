@@ -722,10 +722,51 @@ priv fn ReadySlots.latest(mut ready: ReadySlots) -> Option<u64> {
     .Some(picked)
 }
 
-// Expand each reachable waiter once. Slots after the original queue
-// represent intervening waits on other resources. Drain them as soon as
-// they have no incoming edges, so only live queue dependencies constrain
-// the choice of the last table waiter.
+priv struct RestorePrefix {
+    hubs: Vec<Option<u64>> = [],
+    first_conflict: u64 = std.u64.MAX,
+}
+
+priv fn ensure_restore_slot(mut ids: Vec<u64>, mut slots: Map<u64, u64>, mut incoming: Vec<u64>, owner: u64) -> u64 {
+    let j = slots.lookup(owner) ?? ids.len()
+    if j == ids.len() {
+        slots.insert(owner, j)
+        ids.push(owner)
+        incoming.push(0)
+    }
+    j
+}
+
+priv fn push_restore_unique(mut edges: Vec<u64>, mut seen: Set<u64>, mut incoming: Vec<u64>, target_j: u64) {
+    if seen.insert(target_j) {
+        incoming[target_j] += 1
+        edges.push(target_j)
+    }
+}
+
+priv fn collect_hub_reach(needs: [Vec<u64>], starts: [u64], count: u64) -> Vec<u64> {
+    let work: Vec<u64> = Vec.with_capacity(starts.len())
+    let seen: Set<u64> = Set.new()
+    for s in starts {
+        if seen.insert(s) { work.push(s) }
+    }
+    let out: Vec<u64> = []
+    let cursor = 0u64
+    while cursor < work.len() {
+        let u = work[cursor]
+        cursor += 1
+        if u < count { out.push(u) }
+        for nxt in needs[u] {
+            if seen.insert(nxt) { work.push(nxt) }
+        }
+    }
+    move out
+}
+
+// Expand each reachable waiter once, factoring shared grant buckets and
+// non-omitted wait-line prefixes through virtual hub slots (>= count).
+// Slots after the original queue drain as soon as they have no incoming edges,
+// preserving exact tie-breaking in O(Q) edges instead of bi-clique scans.
 priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
     let key = line(m.queue[at].request)
     let ids = m.lines.get_cloned(key) ?? []
@@ -734,22 +775,156 @@ priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
     for j in 0..count { slots.insert(ids[j], j) }
     let needs: Vec<Vec<u64>> = Vec.with_capacity(count)
     let incoming = Vec.filled(count, 0u64)
-    let pending: Vec<Path> = []
+    let hub_needs: Map<u64, Vec<u64>> = Map.new()
+    let grant_hubs: Map<(u64, Vec<u8>, u64), Option<u64>> = Map.new()
+    let prefix_scans: Map<(u64, Vec<u8>, bool, u64), RestorePrefix> = Map.new()
+    let row_targets: Map<(u64, Vec<u8>, u64), Option<u64>> = Map.new()
     while needs.len() < ids.len() {
-        let owner = ids[needs.len()]
+        let cur_slot = needs.len()
+        if hub_needs.remove(cur_slot) is .Some(hedges) {
+            needs.push(move hedges)
+            continue
+        }
+        let owner = ids[cur_slot]
         let edges: Vec<u64> = []
-        pending.clear()
-        follow(m, slot_of(m, owner), .{ owner }, omitted, mut pending)
-        for edge in pending {
-            if !m.waiting.contains(edge.owner) { continue }
-            let j = slots.lookup(edge.owner) ?? ids.len()
-            if j == ids.len() {
-                slots.insert(edge.owner, j)
-                ids.push(edge.owner)
-                incoming.push(0)
+        let seen_edges: Set<u64> = Set.new()
+        let w_idx = slot_of(m, owner)
+        if w_idx >= m.queue.len() {
+            needs.push(move edges)
+            continue
+        }
+        let request = m.queue[w_idx].request
+        if row(request.mode) {
+            if m.queue[w_idx].xid is .Some(x) {
+                if m.waiting.contains(x.owner) {
+                    let tj = ensure_restore_slot(mut ids, mut slots, mut incoming, x.owner)
+                    push_restore_unique(mut edges, mut seen_edges, mut incoming, tj)
+                }
+                needs.push(move edges)
+                continue
             }
-            incoming[j] += 1
-            edges.push(j)
+        } else {
+            let om = m.owner_places.get_cloned(owner_resource(request)) ?? OwnerModes {}
+            let owned = om.unwritten | om.written
+            if m.places.get_view(resource(request)) is .Some(res) {
+                let (_, req_blocked) = masks(request.mode)
+                let active_conflicts = res.mask & req_blocked
+                for s in 0..12u64 {
+                    let bit = 1u64 << s
+                    if (active_conflicts & bit) == 0 { continue }
+                    if (owned & bit) == 0 {
+                        let gkey = (request.branch, request.key.clone(), s)
+                        let hub_opt: Option<u64> = if grant_hubs.lookup(gkey) is .Some(existing) {
+                            existing
+                        } else {
+                            let htargets: Vec<u64> = []
+                            let seen_h: Set<u64> = Set.new()
+                            for gslot in res.by_mode[s] {
+                                let holder = m.held[gslot].request.owner
+                                if m.waiting.contains(holder) && seen_h.insert(holder) {
+                                    htargets.push(ensure_restore_slot(mut ids, mut slots, mut incoming, holder))
+                                }
+                            }
+                            let created: Option<u64> = if htargets.is_empty() {
+                                .None
+                            } else if htargets.len() == 1 {
+                                .Some(htargets[0])
+                            } else {
+                                let h_idx = ids.len()
+                                ids.push(0)
+                                incoming.push(0)
+                                for tj in htargets { incoming[tj] += 1 }
+                                hub_needs.insert(h_idx, move htargets)
+                                .Some(h_idx)
+                            }
+                            grant_hubs.insert(move gkey, created)
+                            created
+                        }
+                        if hub_opt is .Some(h_idx) {
+                            push_restore_unique(mut edges, mut seen_edges, mut incoming, h_idx)
+                        }
+                    } else {
+                        for gslot in res.by_mode[s] {
+                            let holder = m.held[gslot].request.owner
+                            if holder != owner && m.waiting.contains(holder) {
+                                let tj = ensure_restore_slot(mut ids, mut slots, mut incoming, holder)
+                                push_restore_unique(mut edges, mut seen_edges, mut incoming, tj)
+                            }
+                        }
+                    }
+                }
+            }
+            let is_omitted = (for k in omitted {
+                if same_table(request, m.queue[k].request) { break true }
+            } else { false })
+            if is_omitted {
+                needs.push(move edges)
+                continue
+            }
+        }
+        let line_key = line(request)
+        let (_, req_blocked) = masks(request.mode)
+        let m_slot = mode_slot(request.mode)
+        let had_ahead_conflict = false
+        if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(l_ids) {
+            let end = if m.line_pos.lookup(owner) is .Some(pos) && pos < l_ids.len() && l_ids[pos] == owner {
+                pos
+            } else { l_ids.len() }
+            if end > 0 {
+                let pkey = (request.branch, request.key.clone(), row(request.mode), m_slot)
+                let pscan = prefix_scans.remove(pkey) ?? RestorePrefix {}
+                while pscan.hubs.len() < end {
+                    let idx = pscan.hubs.len()
+                    let id = l_ids[idx]
+                    let prev_hub: Option<u64> = if idx > 0 { pscan.hubs[idx - 1] } else { .None }
+                    let w_other = slot_of(m, id)
+                    if w_other < m.queue.len() && conflicts(request, m.queue[w_other].request) {
+                        if pscan.first_conflict == std.u64.MAX { pscan.first_conflict = idx }
+                        if m.waiting.contains(id) {
+                            let tj = ensure_restore_slot(mut ids, mut slots, mut incoming, id)
+                            let next_hub: Option<u64> = if prev_hub is .Some(ph) && ph != tj {
+                                let h_idx = ids.len()
+                                ids.push(0)
+                                incoming.push(0)
+                                incoming[tj] += 1
+                                incoming[ph] += 1
+                                hub_needs.insert(h_idx, [tj, ph])
+                                .Some(h_idx)
+                            } else { .Some(tj) }
+                            pscan.hubs.push(next_hub)
+                        } else {
+                            pscan.hubs.push(prev_hub)
+                        }
+                    } else {
+                        pscan.hubs.push(prev_hub)
+                    }
+                }
+                had_ahead_conflict = pscan.first_conflict < end
+                if pscan.hubs[end - 1] is .Some(ph) {
+                    push_restore_unique(mut edges, mut seen_edges, mut incoming, ph)
+                }
+                prefix_scans.insert(move pkey, move pscan)
+            }
+        }
+        if row(request.mode) && !had_ahead_conflict {
+            let om = m.owner_places.get_cloned(owner_resource(request)) ?? OwnerModes {}
+            let owned = om.unwritten | om.written
+            let target_owner: Option<u64> = if (owned & req_blocked) == 0 {
+                let rkey = (request.branch, request.key.clone(), m_slot)
+                if row_targets.lookup(rkey) is .Some(cached) {
+                    cached
+                } else {
+                    let found: Option<u64> = if target(m, request) is .Some(x) { .Some(x.owner) } else { .None }
+                    row_targets.insert(move rkey, found)
+                    found
+                }
+            } else if target(m, request) is .Some(x) {
+                .Some(x.owner)
+            } else { .None }
+            if target_owner is .Some(x_owner) && m.waiting.contains(x_owner) {
+                let tj = ensure_restore_slot(mut ids, mut slots, mut incoming, x_owner)
+                push_restore_unique(mut edges, mut seen_edges, mut incoming, tj)
+            }
         }
         needs.push(move edges)
     }
@@ -760,21 +935,32 @@ priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
     }
     // A deferred deadlock on another resource can leave a cyclic graph.
     // Its own detector selects the victim. Preserve the original queue
-    // tie-break by counting just the table waiters reachable from each id.
-    needs.clear()
+    // tie-break by counting just the table waiters reachable from each id,
+    // caching projected reachability across waiters sharing outgoing hub sets.
+    let projected_needs: Vec<Vec<u64>> = Vec.with_capacity(count)
+    let edge_set_cache: Map<Vec<u64>, Vec<u64>> = Map.new()
     incoming = Vec.filled(count, 0u64)
     for i in 0..count {
-        let (reachable, _) = walk(m, ids[i], omitted)
         let edges: Vec<u64> = []
-        for owner in reachable.items_view() {
-            if owner != ids[i] && slots.lookup(owner) is .Some(j) && j < count {
-                incoming[j] += 1
-                edges.push(j)
+        if !needs[i].is_empty() {
+            let ekey = needs[i].clone()
+            ekey.sort_by { a, b => a.cmp(b) }
+            if !edge_set_cache.contains(ekey) {
+                let rlist = collect_hub_reach(needs, ekey, count)
+                edge_set_cache.insert(ekey.clone(), move rlist)
+            }
+            if edge_set_cache.get_view(ekey) is .Some(rlist) {
+                for j in rlist {
+                    if j != i {
+                        incoming[j] += 1
+                        edges.push(j)
+                    }
+                }
             }
         }
-        needs.push(move edges)
+        projected_needs.push(move edges)
     }
-    if table_order(ids, count, needs, mut incoming, true) is .Some(order) {
+    if table_order(ids.view_of()[0..count].to_vec(), count, projected_needs, mut incoming, true) is .Some(order) {
         sync_line_positions(mut m, order, 0)
         m.lines.insert(move key, move order)
     }
