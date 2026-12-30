@@ -8,6 +8,24 @@ from pathlib import PurePosixPath
 REFERENCE_GROUPS = ("engine-blood", "engine-postgres", "models")
 STRESS_GROUPS = ("stress-guard", "stress-asan", "stress-tsan", "stress-ubsan")
 ALL_GROUPS = (*REFERENCE_GROUPS, *STRESS_GROUPS, "independent")
+PREFLIGHT_ONLY_PATHS = frozenset({
+    ".agents/skills/blood/SKILL.md",
+    ".github/scripts/review.py",
+    ".github/scripts/test_review.py",
+    ".github/scripts/triage.py",
+    ".github/scripts/test_triage.py",
+    ".github/scripts/eval_review.py",
+    ".github/scripts/test_eval_review.py",
+    ".github/scripts/review_corpus.json",
+    ".github/workflows/review.yml",
+    "tools/eval-review",
+    "tools/perf-check",
+    "tools/perf-profile",
+    "formal/perf_scaling.py",
+    "formal/test_perf_scaling.py",
+    "formal/perf_fuzz.py",
+    "formal/test_perf_fuzz.py",
+})
 
 
 def stages(groups):
@@ -29,7 +47,10 @@ def is_doc_only_path(path):
     p = PurePosixPath(path)
     if p.suffix != ".md":
         return False
-    return len(p.parts) == 1 or (len(p.parts) >= 2 and p.parts[0] == "docs")
+    if len(p.parts) == 1 or (len(p.parts) >= 2 and p.parts[0] == "docs"):
+        return True
+    return (len(p.parts) >= 3 and p.parts[:2] == (".agents", "skills")
+            and path != ".agents/skills/blood/SKILL.md")
 
 
 def is_blood_source(path):
@@ -54,8 +75,11 @@ def classify_path(path):
     if p.suffix == ".nix":
         return set(ALL_GROUPS), True, True
 
-    if is_doc_only_path(path):
+    if is_doc_only_path(path) or path == ".ael/ael.pins":
         return set(), False, False
+
+    if path in PREFLIGHT_ONLY_PATHS:
+        return {"engine-blood"}, False, False
 
     if is_blood_source(path):
         return {"engine-blood", "engine-postgres", *STRESS_GROUPS}, False, False
@@ -133,6 +157,7 @@ def outputs(result):
         "groups": groups,
         "stages": {group: stages([group]) for group in groups},
         "has_checks": result["has_checks"],
+        "has_matrix_checks": any(group != "engine-blood" for group in groups),
         "run_rust": result["run_rust"],
     }
 
