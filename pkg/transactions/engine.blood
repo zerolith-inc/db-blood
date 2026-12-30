@@ -491,6 +491,17 @@ priv fn is_queued_commit(e: Engine, id: u64) -> bool {
     false
 }
 
+priv fn flush_queued_prefix(mut e: Engine, at_now: u64, mut valid_ids: Vec<u64>, mut items: Vec<CommitItem>)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    if items.is_empty() { return }
+    let ids = std.mem.replace(mut valid_ids, [])
+    let batch = std.mem.replace(mut items, [])
+    let outcomes = e.commit_batch(at_now, batch)?
+    for m in 0..ids.len() {
+        e.settled_deferred.insert(ids[m], outcomes[m])
+    }
+}
+
 priv fn drain_deferred_commits(mut e: Engine, floor_now: u64 = 0)
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
     if e.flushing_batch || e.deferred_commits.is_empty() { return }
@@ -506,12 +517,14 @@ priv fn drain_deferred_commits(mut e: Engine, floor_now: u64 = 0)
             match try e.db.login(at_now, cred_id) {
                 .Ok(.Some(_)) => {},
                 .Ok(.None) => {
+                    flush_queued_prefix(mut e, at_now, mut valid_ids, mut items)?
                     let _ = run_commit_step(mut e, .FlushTx(q.id, q.now))?
                     let _ = abort_batch_tx(mut e, q.id)?
                     e.settled_deferred.insert(q.id, .Err(.CredentialExpired))
                     continue
                 },
                 .Err(berr) => {
+                    flush_queued_prefix(mut e, at_now, mut valid_ids, mut items)?
                     let cerr = abort_batch_tx(mut e, q.id)? ?? .Branch(berr)
                     e.settled_deferred.insert(q.id, .Err(cerr))
                     continue
@@ -521,11 +534,7 @@ priv fn drain_deferred_commits(mut e: Engine, floor_now: u64 = 0)
         valid_ids.push(q.id)
         items.push(.{ id: q.id, actor: q.actor.clone() })
     }
-    if items.is_empty() { return }
-    let outcomes = e.commit_batch(at_now, items)?
-    for m in 0..valid_ids.len() {
-        e.settled_deferred.insert(valid_ids[m], outcomes[m])
-    }
+    flush_queued_prefix(mut e, at_now, mut valid_ids, mut items)?
 }
 
 pub fn Engine.finish_queued_commits(mut e: Engine, now: u64, ids: [u64]) -> Vec<Result<Resolution, CommitError>>
@@ -668,19 +677,9 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
             }
         }
         if changes.is_empty() {
-            if counter_idx.is_none() && !coalesced_ranges {
-                if e.active[i].pending_shared.is_some() {
-                    e.active[i].pending_shared = .None
-                    if account is .Some(slot) && (counter_cost.rows != 0 || counter_cost.write_bytes != 0) {
-                        refund(mut e.accounts[slot].usage, counter_cost)
-                    }
-                }
-                outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
-                continue
-            }
             // A transaction with only shared counter advances or batch-coalesced
             // locator reservations must stay active until write_batch succeeds
-            // so Capacity fallback can recompute its standalone advance.
+            // so fallback can recompute its standalone advance.
             active_entries.push(.{
                 pos: entry.pos, id: entry.id, actor: entry.actor.clone(),
                 counter_idx, counter_cost, commit_idx: std.u64.MAX,
@@ -785,7 +784,7 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
                 }
             }
         },
-        .Err(.Capacity) => {
+        .Err(.Capacity | .Invalid | .Conflict) => {
             for m in 0..active_entries.len() {
                 let entry = active_entries[m]
                 outcomes[entry.pos] = try { run_single_commit(mut e, entry.id, at_now, entry.actor)? } catch {

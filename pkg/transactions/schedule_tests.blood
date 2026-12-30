@@ -395,24 +395,71 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             assert act_log[0].actor == actor_a
             assert act_log[1].actor == actor_b
 
-            // Direct commit_batch on a queued commit with an expired/withdrawn credential
-            // rejects with CredentialExpired while keeping its shared sequence advance durable.
+            // Direct commit_batch on [A (valid), B (expired credential), C (valid)] publishes
+            // A's counter+rows BEFORE B's surviving counter advance and C's counter+rows,
+            // so A's historical commit version never contains B's later allocation.
             e.set_counter_staging(true)
-            let tx_exp = e.begin_at(0, .ReadCommitted, false, 12)?
+            let tx_exp_a = e.begin_at(0, .ReadCommitted, false, 12)?
             e.batch_allocations { mut e =>
-                e.start_at(tx_exp, 12)?
-                assert e.reserve_shared(tx_exp, 12, [88], 1, 1000, 0)? == .Some(2)
-                put(mut e, tx_exp, 73, 33)?
-                e.end_statement(tx_exp)?
+                e.start_at(tx_exp_a, 12)?
+                assert e.reserve_shared(tx_exp_a, 12, [88], 1, 1000, 0)? == .Some(2)
+                put(mut e, tx_exp_a, 73, 33)?
+                e.end_statement(tx_exp_a)?
             }?
-            e.enqueue_commit(tx_exp, 12, .Some(actor_a), .Some(999999))?
+            e.enqueue_commit(tx_exp_a, 12, .Some(actor_a.clone()))?
+            let tx_exp_b = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_exp_b, 12)?
+                assert e.reserve_shared(tx_exp_b, 12, [88], 1, 1000, 0)? == .Some(3)
+                put(mut e, tx_exp_b, 74, 44)?
+                e.end_statement(tx_exp_b)?
+            }?
+            e.enqueue_commit(tx_exp_b, 12, .Some(actor_b.clone()), .Some(999999))?
+            let tx_exp_c = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_exp_c, 12)?
+                assert e.reserve_shared(tx_exp_c, 12, [88], 1, 1000, 0)? == .Some(4)
+                put(mut e, tx_exp_c, 75, 55)?
+                e.end_statement(tx_exp_c)?
+            }?
+            e.enqueue_commit(tx_exp_c, 12, .Some(actor_a.clone()))?
             e.set_counter_staging(false)
-            assert e.commit_batch(12, [.{ id: tx_exp }])? == [.Err(.CredentialExpired)]
+            let before_exp = e.version()?
+            let v_exp_a = before_exp + 2
+            let v_exp_c = before_exp + 5
+            assert e.commit_batch(12, [.{ id: tx_exp_a }, .{ id: tx_exp_b }, .{ id: tx_exp_c }])? ==
+                [.Ok(.Published(v_exp_a)), .Err(.CredentialExpired), .Ok(.Published(v_exp_c))]
+            let (v_exp_a_acc, _) = e.history(12, .Branch { id: 0, at: .Version(v_exp_a) })?
+            let h_exp_a = e.begin_history(v_exp_a_acc, 12)?
+            e.start_at(h_exp_a, 12)?
+            assert e.get(h_exp_a, [88])? == .Some([0, 0, 0, 0, 0, 0, 0, 3])
+            assert e.get(h_exp_a, [73])? == .Some([33])
+            assert e.get(h_exp_a, [74])?.is_none()
+            assert e.get(h_exp_a, [75])?.is_none()
+            e.abort(h_exp_a)?
+            e.finish_history(v_exp_a_acc)?
             let tx_post_exp = e.begin_at(0, .ReadCommitted, false, 12)?
             e.start_at(tx_post_exp, 12)?
-            assert e.get(tx_post_exp, [73])?.is_none()
-            assert e.reserve_shared(tx_post_exp, 12, [88], 1, 1000, 0)? == .Some(3)
+            assert e.get(tx_post_exp, [74])?.is_none()
+            assert e.get(tx_post_exp, [75])? == .Some([55])
+            assert e.reserve_shared(tx_post_exp, 12, [88], 1, 1000, 0)? == .Some(5)
             e.abort(tx_post_exp)?
+
+            // 7. A valid transaction grouped with an invalid neighbor in commit_batch commits
+            // cleanly via per-entry fallback while only the invalid neighbor fails Branch.Invalid.
+            let tx_neighbor_ok = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.start_at(tx_neighbor_ok, 12)?
+            put(mut e, tx_neighbor_ok, 76, 66)?
+            e.end_statement(tx_neighbor_ok)?
+            let tx_neighbor_bad = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.start_at(tx_neighbor_bad, 12)?
+            put(mut e, tx_neighbor_bad, 77, 99)?
+            e.end_statement(tx_neighbor_bad)?
+            let before_nb = e.version()?
+            assert e.commit_batch(12, [
+                .{ id: tx_neighbor_ok, actor: .Some(actor_a) },
+                .{ id: tx_neighbor_bad, actor: .Some(.{ principal: "" }) },
+            ])? == [.Ok(.Published(before_nb + 1)), .Err(.Branch(.Invalid))]
         }
         std.sim.Disk.crash(0)
         let e = open_store(.Recover)?
@@ -421,7 +468,7 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
         e.start_at(tx, 13)?
         assert e.get(tx, [77])? == .Some([0, 0, 0, 0, 0, 0, 0, 6])
         assert e.get(tx, [78])? == .Some([0, 0, 0, 0, 0, 0, 0, 2])
-        assert e.get(tx, [88])? == .Some([0, 0, 0, 0, 0, 0, 0, 4])
+        assert e.get(tx, [88])? == .Some([0, 0, 0, 0, 0, 0, 0, 6])
         assert e.get(tx, [1])? == .Some([101])
         assert e.get(tx, [2])? == .Some([102])
         assert e.get(tx, [3])?.is_none()
@@ -429,7 +476,10 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
         assert e.get(tx, [5])? == .Some([105])
         assert e.get(tx, [71])? == .Some([11])
         assert e.get(tx, [72])? == .Some([22])
-        assert e.get(tx, [73])?.is_none()
+        assert e.get(tx, [73])? == .Some([33])
+        assert e.get(tx, [74])?.is_none()
+        assert e.get(tx, [75])? == .Some([55])
+        assert e.get(tx, [76])? == .Some([66])
         e.abort(tx)?
     }
 }

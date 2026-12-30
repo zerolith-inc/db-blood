@@ -426,17 +426,26 @@ priv fn run_test_clients(
     let .Ok(cr_b_tags) = try command_tags(read_until_ready(mut b)?) else { fail std.sys.io(.Invalid, "cr b") }
     assert cr_b_tags == ["COMMIT", "SELECT 2"]
 
-    // 1d. An autocommit INSERT into a SERIAL table with an INITIALLY DEFERRED foreign key
-    // consumes its allocated SERIAL ID even when the commit-time FK check fails with 23503.
-    send_query_frame(a.fd, "CREATE TABLE fk_parents(id bigint PRIMARY KEY); CREATE TABLE fk_serial_children(id SERIAL PRIMARY KEY, parent_id bigint REFERENCES fk_parents(id) DEFERRABLE INITIALLY DEFERRED)")?
+    // 1d. With Client A's autocommit SERIAL insert queued ahead of Client B's autocommit
+    // SERIAL insert with an INITIALLY DEFERRED foreign key that fails (23503), A's rows
+    // commit before B's counter advance, while B's consumed SERIAL ID still survives rollback.
+    send_query_frame(a.fd, "CREATE TABLE fk_parents(id bigint PRIMARY KEY); INSERT INTO fk_parents VALUES (1); CREATE TABLE fk_serial_children(id SERIAL PRIMARY KEY, parent_id bigint REFERENCES fk_parents(id) DEFERRABLE INITIALLY DEFERRED)")?
     let .Ok(fk_ddl_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "fk ddl") }
-    assert fk_ddl_tags == ["CREATE TABLE", "CREATE TABLE"]
-    send_query_frame(a.fd, "INSERT INTO fk_serial_children(parent_id) VALUES (999)")?
-    let fk_fail_frames = read_until_ready(mut a)?
-    assert sqlstate_of(fk_fail_frames) == .Some("23503")
-    send_query_frame(a.fd, "INSERT INTO fk_parents VALUES (1); INSERT INTO fk_serial_children(parent_id) VALUES (1)")?
-    let .Ok(fk_ok_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "fk ok") }
-    assert fk_ok_tags == ["INSERT 0 1", "INSERT 0 1"]
+    assert fk_ddl_tags == ["CREATE TABLE", "INSERT 0 1", "CREATE TABLE"]
+    probe.with { s => s.gate_arm.store(true, .Release) }
+    send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
+    let _ = try entered_ch.recv()
+    send_query_frame(a.fd, "INSERT INTO fk_serial_children(parent_id) VALUES (1)")?
+    send_query_frame(b.fd, "INSERT INTO fk_serial_children(parent_id) VALUES (999)")?
+    let _ = release_ch.send(())
+    let _ = read_until_ready(mut ctl)?
+    let .Ok(fk_a_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "fk a") }
+    assert fk_a_tags == ["INSERT 0 1"]
+    let fk_b_frames = read_until_ready(mut b)?
+    assert sqlstate_of(fk_b_frames) == .Some("23503")
+    send_query_frame(a.fd, "INSERT INTO fk_serial_children(parent_id) VALUES (1)")?
+    let .Ok(fk_c_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "fk c") }
+    assert fk_c_tags == ["INSERT 0 1"]
 
     // 2. Two extended-protocol clients with completed writes and standalone Sync buffered
     // coalesce their commits under one WAL durability sync.
@@ -660,7 +669,28 @@ test "server batches concurrent SQL commits under one sync, withholds acks on fl
 
             let fk_recovered = s.query(mut recovered.engine, now, "SELECT id, parent_id FROM fk_serial_children ORDER BY id")?
             let .Rows { rows: fk_rows, .. } = fk_recovered.results[0] else { assert false; return }
-            assert fk_rows == [[.Some("2"), .Some("1")]]
+            assert fk_rows == [[.Some("1"), .Some("1")], [.Some("3"), .Some("1")]]
+
+            // Fork at the exact version where A's row (id = 1) first committed and prove B's
+            // later failed-FK allocation (id = 2) was NOT published ahead of A's commit.
+            let max_v = recovered.engine.version()?
+            let found_fk_cut = 0u64
+            for v in 1..=max_v {
+                let hs = executor.Session.historical(mut recovered.engine, now, .Branch { id: 0, at: .Version(v) })?
+                let hres = hs.query(mut recovered.engine, now, "SELECT id FROM fk_serial_children ORDER BY id")?
+                hs.disconnect(mut recovered.engine)?
+                if hres.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]] {
+                    found_fk_cut = v
+                    break
+                }
+            }
+            assert found_fk_cut != 0
+            let fork_branch = recovered.engine.manage(now, .Fork { branch: 0, at: .Version(found_fk_cut), name: [102, 107] })?
+            let fs = executor.Session.new(fork_branch)
+            let fork_ins = fs.query(mut recovered.engine, now, "INSERT INTO fk_serial_children(parent_id) VALUES (1) RETURNING id")?
+            let .Rows { rows: fork_rows, .. } = fork_ins.results[0] else { assert false; return }
+            assert fork_rows == [[.Some("2")]]
+            fs.disconnect(mut recovered.engine)?
             s.disconnect(mut recovered.engine)?
         }
     }
