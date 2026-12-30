@@ -134,6 +134,22 @@ test "deferred duplicate primary key fails at Sync and releases the implicit tra
         assert piped.state == .Idle && piped.application_name == .None
         assert s.query_live(mut e,"SELECT k FROM t ORDER BY k")?.results[0] is .Rows { rows: ok_rows, .. } &&
             ok_rows == [[.Some("10")],[.Some("20")]]
+        // Implicit extended INSERT with deferred group commit preserves notifications across Sync.
+        let sender = Session.new(0)
+        assert s.query_live(mut e, "LISTEN ext_sync_ch")?.results == [.Command("LISTEN")]
+        s.set_defer_commit(true)
+        assert s.parse_live(mut e, "INSERT INTO t VALUES(30)")?.results == [.Empty]
+        assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+        assert sender.query_live(mut e, "NOTIFY ext_sync_ch, 'kept_across_deferred_sync'")?.results == [.Command("NOTIFY")]
+        let pending_sync = s.sync_reply(mut e)?
+        assert s.has_deferred_commit() && pending_sync.notifications.is_empty()
+        let (sync_now, tx_id) = s.deferred_commit_item() ?? (0u64, 0u64)
+        assert tx_id != 0
+        let sync_outcomes = e.finish_queued_commits(sync_now, [tx_id])?
+        assert sync_outcomes.len() == 1 && sync_outcomes[0] is .Ok(res) &&
+            s.complete_deferred_commit(mut e, res)? is .Sync(done_sync) &&
+            done_sync.notifications == [.{ pid: sender.connection.to_u32(), channel: "ext_sync_ch", payload: "kept_across_deferred_sync" }]
     }
 }
 
@@ -152,6 +168,17 @@ test "deferred primary keys expose every matching row before constraint checks" 
         assert s.query(mut e,4,"BEGIN; INSERT INTO d VALUES(3,6)")?.state == .InTrans
         assert s.query(mut e,5,"SELECT v FROM d WHERE k=3 ORDER BY v")?.results[0] is .Rows { rows, .. } && rows == [[.Some("6")],[.Some("7")]]
         assert s.query(mut e,6,"ROLLBACK")?.state == .Idle
+        // ALTER TABLE ADD PRIMARY KEY DEFERRABLE, ADD COLUMN PRIMARY KEY DEFERRABLE, and FK on a deferrable PK child.
+        assert s.query(mut e,6,"CREATE TABLE alt_def(k int, v int); ALTER TABLE alt_def ADD PRIMARY KEY (k) DEFERRABLE INITIALLY DEFERRED; BEGIN; INSERT INTO alt_def VALUES(1, 10),(1, 20); DELETE FROM alt_def WHERE v = 10; COMMIT")?.results.len() == 6
+        assert s.query(mut e,6,"SELECT k, v FROM alt_def")?.results[0] is .Rows { rows: alt_ok, .. } && alt_ok == [[.Some("1"), .Some("20")]]
+        assert s.query(mut e,6,"BEGIN; INSERT INTO alt_def VALUES(1, 30); COMMIT")?.results[2] is .Failure(Diagnostic { code: "23505", .. })
+        assert s.query(mut e,6,"ROLLBACK")?.state == .Idle
+        assert s.query(mut e,6,"CREATE TABLE add_col_def(v int); ALTER TABLE add_col_def ADD COLUMN k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED; BEGIN; INSERT INTO add_col_def(v, k) VALUES(1, 5),(2, 5); DELETE FROM add_col_def WHERE v = 1; COMMIT")?.results.len() == 6
+        assert s.query(mut e,6,"CREATE TABLE fk_def_p(k int PRIMARY KEY); INSERT INTO fk_def_p VALUES(1),(2); CREATE TABLE fk_def_noact(k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED REFERENCES fk_def_p(k)); INSERT INTO fk_def_noact VALUES(1); CREATE TABLE fk_def_cas(k int REFERENCES fk_def_p(k) ON DELETE CASCADE, v int); ALTER TABLE fk_def_cas ADD PRIMARY KEY (k) DEFERRABLE INITIALLY DEFERRED; INSERT INTO fk_def_cas VALUES(2, 20)")?.results.len() == 7
+        assert s.query(mut e,6,"DELETE FROM fk_def_p WHERE k = 1")?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert s.query(mut e,6,"BEGIN; INSERT INTO fk_def_cas VALUES(2, 21); DELETE FROM fk_def_p WHERE k = 2; COMMIT")?.results ==
+            [.Command("BEGIN"), .Command("INSERT 0 1"), .Command("DELETE 1"), .Command("COMMIT")]
+        assert s.query(mut e,6,"SELECT * FROM fk_def_cas")?.results[0] is .Rows { rows: cas_empty, .. } && cas_empty.is_empty()
         assert s.query(mut e,6,"CREATE TABLE rep_inline(a int PRIMARY KEY); CREATE TABLE rep_comp(a int PRIMARY KEY, b int NOT NULL); CREATE TABLE rep_same(a int PRIMARY KEY); CREATE TABLE rep_renamed_new(a int PRIMARY KEY); CREATE TABLE rep_renamed_same(a int PRIMARY KEY); CREATE TABLE rep_reused(a int PRIMARY KEY); CREATE INDEX rep_reused_ix ON rep_reused(a); CREATE TABLE rep_fk_parent(id int PRIMARY KEY); CREATE TABLE rep_fk_child(id int PRIMARY KEY, p int CONSTRAINT rep_fk_cf REFERENCES rep_fk_parent(id)); CREATE TABLE rep_pk_vac(id int PRIMARY KEY, v int); CREATE UNIQUE INDEX rep_pk_vac_u ON rep_pk_vac(id); CREATE INDEX rep_pk_vac_ix ON rep_pk_vac(id); CREATE VIEW rep_pk_vac_gv AS SELECT v FROM rep_pk_vac GROUP BY id; CREATE TABLE rep_pk_vac_child(id int PRIMARY KEY, p int CONSTRAINT vac_cf REFERENCES rep_pk_vac(id)); CREATE TABLE rep_comp_ix(a int, b int, PRIMARY KEY(a, b)); CREATE UNIQUE INDEX rep_comp_u ON rep_comp_ix(a, b); CREATE INDEX rep_comp_old ON rep_comp_ix(a); CREATE SEQUENCE rep_seq_q; CREATE VIEW rep_view_v AS SELECT id FROM rep_pk_vac; CREATE TABLE rep_rev_fk(id int PRIMARY KEY, a int, b int, FOREIGN KEY (b, a) REFERENCES rep_comp_ix(b, a))")?.results.len() == 20
         let fork = e.manage(7, .Fork { branch: 0, at: .Head, name: [7] })?
         let fs = Session.new(fork)
@@ -301,6 +328,13 @@ test "scalar write subqueries see prior writes and enforce cardinality" {
         assert s.query(mut e,8,"CREATE TABLE empty_dst(i int); UPDATE empty_dst SET i=(SELECT i FROM src)")?.results ==
             [.Command("CREATE TABLE"), .Command("UPDATE 0")]
         assert s.query(mut e,9,"UPDATE dst SET i=(SELECT i FROM src) WHERE i=9")?.results[0] is .Failure(Diagnostic { code: "21000", .. })
+        // Multi-row INSERT evaluates VALUES subqueries per row, preserving earlier row errors and SERIAL allocations.
+        assert s.query(mut e,10,"CREATE TABLE ser_dst(id serial, v int NOT NULL)")?.results == [.Command("CREATE TABLE")]
+        assert s.query(mut e,11,"INSERT INTO ser_dst(v) VALUES (NULL), ((SELECT i FROM src))")?.results[0] is .Failure(Diagnostic { code: "23502", .. })
+        assert s.query(mut e,12,"INSERT INTO ser_dst(v) VALUES (100), ((SELECT i FROM src))")?.results[0] is .Failure(Diagnostic { code: "21000", .. })
+        assert s.query(mut e,13,"INSERT INTO ser_dst(v) VALUES (200)")?.results == [.Command("INSERT 0 1")]
+        assert s.query(mut e,14,"SELECT id, v FROM ser_dst")?.results[0] is .Rows { rows: ser_rows, .. } &&
+            ser_rows == [[.Some("3"), .Some("200")]]
     }
 }
 

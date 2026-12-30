@@ -123,7 +123,7 @@ priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, ind
     }
 }
 
-priv struct InsertRow { values: Vec<keys.Value>, generate: Vec<u64> }
+priv struct InsertRow { values: Vec<keys.Value>, generate: Vec<u64>, deferred_exprs: Vec<(u64, str, i32)> = [] }
 
 // Key every SERIAL and IDENTITY counter by its immutable 1-based attribute
 // number so primary-key promotion, column drops and portable exports preserve
@@ -209,6 +209,7 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
         }
         let values = Vec.filled(table.columns.len(),keys.Value.Null)
         let generate = defaults.clone()
+        let deferred_exprs: Vec<(u64, str, i32)> = []
         for i in 0..row.len() {
             if row[i] is .Default { continue }
             let offset = value_offset(at, row_index, i)
@@ -229,7 +230,9 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
                 if !assignable(expr.field.oid, field_oid(field)) {
                     fail Diagnostic { code: "42804", position: offset }
                 }
-                if fold && (!planning || !has_sublink_or_volatile(expr)) {
+                if params.subqueries.contains(raw) || has_sublink_or_volatile(expr) {
+                    if fold && !planning { deferred_exprs.push((pos, raw.clone(), offset)) }
+                } else if fold {
                     let row_rt = params.runtime.clone()
                     row_rt.locator = row_index + 1
                     row_rt.column = pos + 1
@@ -248,7 +251,7 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
         // PostgreSQL resolves all references in one row before coercing
         // them. Subsequent rows see these parameters as already typed.
         params.inferred_in_row = []
-        batch.push(.{ values: move values, generate })
+        batch.push(.{ values: move values, generate, deferred_exprs: move deferred_exprs })
     }
     if range_error { return .None }
     .Some(batch)
@@ -316,9 +319,35 @@ priv fn conflict_lock_mode(table: catalog.Table, indexes: [WriteIndex], assignme
     .NoKeyUpdate
 }
 
-priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, access: RowAccess, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
+priv fn eval_insert_expr(mut e: transactions.Engine, s: Session, tx: u64, table: catalog.Table, pos: u64, raw: str, offset: i32,
+    locator: u64, temporary: bool, mut evaluated_subqueries: Set<str>, mut params: Parameters)
+    -> keys.Value needs { commit.Events, std.sys.Fs, std.sys.Clock }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if params.subqueries.contains(raw) && evaluated_subqueries.insert(raw.clone()) {
+        try {
+            if temporary { e.use_temporary(tx, false)? }
+            write_subquery(mut e, s, .Expression(raw.clone()), false, mut params)?
+        } catch {
+            err => {
+                if temporary { e.use_temporary(tx, true) ?? () }
+                fail err
+            },
+        }
+        if temporary { e.use_temporary(tx, true)? }
+    }
+    let empty = catalog.Table { name: "", columns: [], indexes: [] }
+    let expr = write_expression(empty, raw, "", mut params)?
+    let row_rt = params.runtime.clone()
+    row_rt.locator = locator
+    row_rt.column = pos + 1
+    if uses_wall_clock(expr) { row_rt.wall_ns = std.sys.Clock.wall().ns }
+    let result = evaluate_column(empty, [], expr, params.time_zone, row_rt, params.date_style, params.interval_style)?
+    assign_cell(table.columns[pos], expr.field.oid, result, params.time_zone, offset, params.date_style, params.interval_style)?
+}
+
+priv fn insert_rows(mut e: transactions.Engine, s: Session, tx: u64, now: u64, table: catalog.Table, access: RowAccess, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
     conflict: Option<parser.Conflict>, returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
-    mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
+    mut fetch: Fetch, mut command_started: bool, mut refs: References, temporary: bool = false) -> Output
     needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let values = resolve_values(table, targets, rows, at, mut params)?
@@ -344,20 +373,39 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
         if sources.is_empty() { return .Command("INSERT 0 0") }
         return return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move sources, [], "INSERT 0")?
     }
-    let .Some(id) = e.reserve_range(tx, catalog.counter(object.oid), batch.len(), true)? else { fail Diagnostic { code: "54000" } }
+    let batch_len = batch.len()
+    let .Some(id) = e.reserve_range(tx, catalog.counter(object.oid), batch_len, true)? else { fail Diagnostic { code: "54000" } }
     let describe = conflict.is_some() && params.role == "postgres"
     let affected: Set<u64> = Set.new()
     let parent_keys: Vec<(Vec<keys.Value>, Option<Vec<keys.Value>>)> = []
+    let evaluated_subqueries: Set<str> = Set.new()
     let count = 0u64
     let data: Vec<Record> = []
     for row in move batch {
         check_time(e.deadline())?
         id += 1
-        let InsertRow { values, generate } = move row
-        // Evaluate volatile defaults only as their row reaches execution.
-        // The reserved heap locator is stable through a lock wait.
-        for pos in generate {
-            values[pos] = row_default(mut e,tx,now,table,object.oid,pos,id,params)?
+        let InsertRow { values, generate, deferred_exprs } = move row
+        // Evaluate volatile expressions and defaults only as their row reaches execution.
+        // Single-row Result evaluates targetlist in table-column order; multi-row ValuesScan
+        // evaluates the row's VALUES expressions before ModifyTable draws row defaults.
+        if batch_len == 1 && !deferred_exprs.is_empty() {
+            for col_pos in 0..table.columns.len() {
+                for (pos, raw, offset) in deferred_exprs {
+                    if pos == col_pos {
+                        values[pos] = eval_insert_expr(mut e, s, tx, table, pos, raw, offset, id, temporary, mut evaluated_subqueries, mut params)?
+                    }
+                }
+                if generate.contains(col_pos) {
+                    values[col_pos] = row_default(mut e,tx,now,table,object.oid,col_pos,id,params)?
+                }
+            }
+        } else {
+            for (pos, raw, offset) in deferred_exprs {
+                values[pos] = eval_insert_expr(mut e, s, tx, table, pos, raw, offset, id, temporary, mut evaluated_subqueries, mut params)?
+            }
+            for pos in generate {
+                values[pos] = row_default(mut e,tx,now,table,object.oid,pos,id,params)?
+            }
         }
         generate_stored(table, mut values, mut bound)?
         if !permits_row(access, values, "insert", true)? { fail Diagnostic { code: "42501" } }
