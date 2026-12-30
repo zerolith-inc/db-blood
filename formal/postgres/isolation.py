@@ -1,5 +1,4 @@
 """PostgreSQL schedules. Control order by observing wait edges, never by sleeping."""
-import os
 import select
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -8,44 +7,10 @@ from itertools import product
 import psycopg
 from psycopg.pq import TransactionStatus
 
-from harness.sql import ROW_LOCK_MATRIX, TABLE_LOCK_MATRIX, sql_outcome as outcome, wait_for_blocker
+from harness.sql import ROW_LOCK_MATRIX, TABLE_LOCK_MATRIX, Schedule, sql_outcome as outcome, wait_for_blocker
 
 # negative.py mutates one cell per runpy invocation. Keep those faults private.
 ROW, TABLE = ROW_LOCK_MATRIX.copy(), TABLE_LOCK_MATRIX.copy()
-
-
-class Schedule(unittest.TestCase):
-    def connect(self):
-        return psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True, prepare_threshold=None)
-
-    def client(self):
-        conn = self.connect()
-        self.addCleanup(conn.close)
-        return conn
-
-    def accounts(self, owner, clients, name, *, timeout=False):
-        # Each schedule owns a fresh namespace. Never drop pre-existing relations.
-        schema = psycopg.sql.Identifier(name)
-        owner.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
-
-        def configure(conn):
-            conn.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
-            if timeout:
-                conn.execute("SET statement_timeout='10s'")
-            return conn
-
-        for conn in clients:
-            configure(conn)
-        owner.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
-        owner.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
-        self.session = lambda: configure(self.client())
-
-    def expect(self, conn, sql, expected):
-        self.assertEqual(outcome(conn, sql), expected)
-
-    def begin(self, *clients):
-        for conn in clients:
-            conn.execute("BEGIN")
 
 
 class Isolation(Schedule):

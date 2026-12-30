@@ -190,6 +190,14 @@ class WireSession:
     def command(self, sql, tag, status=b"I"):
         self.exchange(query(sql), complete(tag), (b"Z", status))
 
+    def until_ready(self, requests=b""):
+        if requests:
+            self.sock.sendall(requests)
+        frames = []
+        while not frames or frames[-1][0] != b"Z":
+            frames.append(self.receive())
+        return frames
+
     def close(self, *, terminate=True):
         try:
             if terminate:

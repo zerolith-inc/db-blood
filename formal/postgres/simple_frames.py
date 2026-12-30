@@ -1,14 +1,14 @@
 """M6 Simple Query wire transcript on one disposable, empty local database."""
 import os
 import socket
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from struct import pack, unpack_from
 
 from psycopg import pq
 
 from harness.sql import check as compare, expect_raises
 # local_process.py and tls_process.py also load message and string via runpy.
-from harness.wire import IDLE, column, columns, complete, description, message, query, receive, row, string
+from harness.wire import IDLE, WireSession, column, columns, complete, description, message, query, receive, row, string
 
 SELECT = "SELECT * FROM a ORDER BY k"
 QUERIES = {
@@ -67,7 +67,7 @@ def check_negotiation(host, port, ceiling):
                     raise AssertionError(("expected fatal unsupported protocol", offers))
 
 
-def exchange(sock, reader):
+def exchange(session):
     empty, tables, seed, *rest = map(query, QUERIES.values())
     split = seed.index("猫".encode()) + 1
     # Require the previous ReadyForQuery before releasing the rest of a length
@@ -77,14 +77,7 @@ def exchange(sock, reader):
         "tables": tables[3:] + seed[:split],
         "seed": seed[split:] + b"".join(rest),
     }
-    transcript = {}
-    for stage in QUERIES:
-        if stage in writes:
-            sock.sendall(writes[stage])
-        frames = transcript[stage] = []
-        while not frames or frames[-1][0] != b"Z":
-            frames.append(receive(reader))
-    return transcript
+    return {stage: session.until_ready(writes.get(stage, b"")) for stage in QUERIES}
 
 
 def origin(frame):
@@ -126,20 +119,17 @@ def verify(transcript):
 
 def check_connection(conn):
     """Consume a freshly authenticated local plaintext PGconn, including Terminate."""
-    with ExitStack() as sockets:
+    if conn.status != pq.ConnStatus.OK:
+        raise RuntimeError(conn.error_message)
+    if (conn.ssl_in_use or conn.full_protocol_version != 30000
+            or conn.transaction_status != pq.TransactionStatus.IDLE):
+        raise AssertionError("expected idle plaintext protocol 3.0 session")
+    with WireSession.borrowed(conn, timeout=10) as session:
         try:
-            if conn.status != pq.ConnStatus.OK:
-                raise RuntimeError(conn.error_message)
-            if (conn.ssl_in_use or conn.full_protocol_version != 30000
-                    or conn.transaction_status != pq.TransactionStatus.IDLE):
-                raise AssertionError("expected idle plaintext protocol 3.0 session")
-            sock = sockets.enter_context(socket.socket(fileno=os.dup(conn.socket)))
-            sock.settimeout(10)
-            reader = sockets.enter_context(sock.makefile("rb"))
-            transcript = exchange(sock, reader)
+            transcript = exchange(session)
         finally:
             conn.finish()  # libpq sends Terminate. Keep the duplicate open to check for trailing frames.
-        if reader.read(1):
+        if session.reader.read(1):
             raise AssertionError("unexpected response after final ReadyForQuery")
     verify(transcript)
     return transcript

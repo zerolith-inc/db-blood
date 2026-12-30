@@ -1,18 +1,13 @@
 """Fixed PostgreSQL 18.7 schedules. Only the observer decides when a wait exists."""
-import sys
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import product
-from pathlib import Path
 
 import psycopg
 from psycopg.pq import TransactionStatus as Tx
 
-from harness.sql import ROW_LOCK_MATRIX, sql_outcome as result, wait_for_blocker
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from isolation import Schedule
+from harness.sql import ROW_LOCK_MATRIX, Schedule, sql_outcome as result, wait_for_blocker
 
 READ = "SELECT id,v FROM accounts ORDER BY id"
 EXCLUSIVE = "LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE"

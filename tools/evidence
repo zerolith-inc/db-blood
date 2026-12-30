@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatchcase
 from functools import cache, partial
 from pathlib import Path
 from unittest import TestCase
@@ -144,10 +145,133 @@ def parse_blood_call(name, min_tests, min_cases, tail):
     return name, min_tests, min_cases, tuple(selectors), frozenset(modes), seeds, fuzz
 
 
-REQUIRED_JQ_OUTER = (".ok", ".sanitizer == $sanitizer", ".failed == 0", ".skipped == 0", ".refused == 0",
-                     ".picked >= $minimum", ".passed == .picked", "(.choices | length) == .picked")
-REQUIRED_JQ_CHOICE = (".observation.engine == $engine", '.observation.stop == "Complete"',
-                      ".observation.ran == .cases", ".observation.ran >= $cases")
+EXIT_KEYWORDS = frozenset({"return", "exit", "continue", "break"})
+DISALLOWED_BUILTINS = frozenset({"eval", "exec", "source", ".", "alias", "set", "shopt", "enable", "let"})
+WRAPPER_BUILTINS = frozenset({"command", "builtin", "time", "nohup", "nice", "env"})
+SAFE_HELPER_DIAG_CMDS = frozenset({"cat", "tail", "head", "echo", "printf"})
+FORBIDDEN_FUNC_NAMES = (
+    frozenset({"jq", "blood", "ael", "python3", "bash", "sh", "diff", "grep", "awk", "sed",
+               "test", "true", "false", "shellcheck", "shfmt", "actionlint", "local", "declare",
+               "typeset", "export", "readonly", "unset", "read", "mapfile", "readarray", "getopts",
+               "trap", "shift"})
+    | SAFE_HELPER_DIAG_CMDS | WRAPPER_BUILTINS | DISALLOWED_BUILTINS | EXIT_KEYWORDS
+)
+REQUIRED_JQ_OUTER = frozenset({
+    ".ok", ".sanitizer == $sanitizer", ".failed == 0", ".skipped == 0", ".refused == 0",
+    ".picked >= $minimum", ".passed == .picked", "(.choices | length) == .picked",
+})
+REQUIRED_JQ_CHOICE = frozenset({
+    ".observation.engine == $engine", '.observation.stop == "Complete"',
+    ".observation.ran == .cases", ".observation.ran >= $cases",
+})
+EXPECTED_BLOOD_TEST_FN = """blood_test() {
+    local name=$1 minimum=$2 cases=$3 report="target/evidence/blood-$1.json"
+    local engine=native sanitizer=none
+    case "$name" in
+        vm|fuzz) engine=vm ;;
+        guard) engine=guarded ;;
+        asan|tsan|ubsan) sanitizer=$name ;;
+    esac
+    shift 3
+    if ! blood test --json "$@" >"$report" || ! jq -e \\
+        --arg engine "$engine" --arg sanitizer "$sanitizer" \\
+        --argjson minimum "$minimum" --argjson cases "$cases" '
+        .ok and .sanitizer == $sanitizer and .failed == 0 and .skipped == 0 and .refused == 0 and
+        .picked >= $minimum and .passed == .picked and
+        (.choices | length) == .picked and
+        all(.choices[]; .observation.engine == $engine and .observation.stop == "Complete" and
+            .observation.ran == .cases and .observation.ran >= $cases)
+    ' "$report" >/dev/null; then
+        cat "$report" >&2
+        return 1
+    fi
+    jq -r --arg name "$name" '"Blood \\($name): \\(.passed) tests, \\([.choices[].observation.ran] | add) cases"' "$report"
+}
+"""
+@cache
+def shfmt_ast(src):
+    res = subprocess.run(["shfmt", "-ln", "bash", "-tojson"], input=src, text=True, capture_output=True)
+    if res.returncode != 0:
+        raise ValueError(f"invalid shell syntax: {res.stderr.strip()}")
+    return json.loads(res.stdout)
+
+
+@cache
+def case_dsemi_op():
+    return shfmt_ast("case x in a) : ;; esac")["Stmts"][0]["Cmd"]["Items"][0]["Op"]
+
+
+@cache
+def stderr_redir_slim():
+    return ast_slim(shfmt_ast("echo x >&2")["Stmts"][0]["Redirs"])
+
+
+def ast_slim(node):
+    if isinstance(node, dict):
+        if set(node.keys()) == {"Offset", "Line", "Col"}:
+            return None
+        return {k: v for k, val in node.items() if k != "Comments" and (v := ast_slim(val)) is not None}
+    if isinstance(node, list):
+        return [ast_slim(x) for x in node]
+    return node
+
+
+def word_text(word, env=()):
+    if not isinstance(word, dict):
+        return None
+    env_map = dict(env)
+    out = []
+    for part in word.get("Parts") or ():
+        kind = part.get("Type")
+        if kind == "Lit":
+            out.append(part.get("Value", ""))
+        elif kind == "SglQuoted" and not part.get("Dollar"):
+            out.append(part.get("Value", ""))
+        elif kind == "DblQuoted":
+            sub = word_text({"Parts": part.get("Parts") or ()}, env)
+            if sub is None:
+                return None
+            out.append(sub)
+        elif (kind == "ParamExp" and not any(part.get(k) for k in ("Exp", "Slice", "Repl", "Length", "Excl"))
+              and (pname := (part.get("Param") or {}).get("Value")) in env_map):
+            out.append(env_map[pname])
+        else:
+            return None
+    return "".join(out)
+
+
+def jq_conjuncts(expr):
+    norm = " ".join(expr.strip().split())
+    parts, depth, start, i, in_str = [], 0, 0, 0, False
+    while i < len(norm):
+        ch = norm[i]
+        if in_str:
+            i += 2 if ch == "\\" else 1
+            if ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced parentheses in blood_test jq filter")
+        elif depth == 0:
+            if norm.startswith(" and ", i):
+                parts.append(norm[start:i].strip())
+                i += 5
+                start = i
+                continue
+            if (norm.startswith((" or ", "//", "try ", "if ", "def ", "catch "), i)
+                    or ch in (",", ";", "?", "|")):
+                raise ValueError(f"weakened top-level operator in blood_test jq filter: {norm[i:i + 6]!r}")
+        i += 1
+    if depth != 0 or in_str:
+        raise ValueError("unclosed group or string in blood_test jq filter")
+    parts.append(norm[start:].strip())
+    return [p for p in parts if p]
 
 
 @cache
@@ -169,22 +293,6 @@ def verify_jq_filter_semantics(jq_filter):
             raise ValueError("incorrect blood_test jq verdict")
 
 
-# Pin the control flow and variable bindings. Only jq predicates, stderr diagnostics and summary suffix may vary.
-HELPER_PREFIX = (
-    '    local name=$1 minimum=$2 cases=$3 report="target/evidence/blood-$1.json"\n'
-    '    local engine=native sanitizer=none\n'
-    '    case "$name" in\n'
-    '        vm|fuzz) engine=vm ;;\n'
-    '        guard) engine=guarded ;;\n'
-    '        asan|tsan|ubsan) sanitizer=$name ;;\n'
-    '    esac\n'
-    '    shift 3\n'
-    '    if ! blood test --json "$@" >"$report" || ! jq -e '
-    '--arg engine "$engine" --arg sanitizer "$sanitizer" '
-    '--argjson minimum "$minimum" --argjson cases "$cases" \''
-)
-
-
 @cache
 def verify_summary_format(fmt):
     sample = dict(passed=2, failed=0, skipped=0, picked=2, executed=2,
@@ -195,116 +303,418 @@ def verify_summary_format(fmt):
         raise ValueError("blood_test summary format must preserve 'Blood <lane>: <passed> tests, <cases> cases'")
 
 
-def validate_blood_test_helper(body):
-    joined = re.sub(r"[ \t]*\\\n[ \t]*", " ", body)
-    if not joined.startswith(HELPER_PREFIX):
-        raise ValueError("changed blood_test invocation or jq bindings")
-    raw_expr, sep, tail = joined[len(HELPER_PREFIX):].partition('\' "$report" >/dev/null; then\n')
-    if not sep:
-        raise ValueError("changed blood_test report redirection or failure branch")
-    expr = " ".join(raw_expr.split())
-    outer, sep, inner = expr.partition(" and all(.choices[]; ")
-    terms = set(outer.split(" and "))
-    if (not sep or not inner.endswith(")") or set(inner[:-1].split(" and ")) != set(REQUIRED_JQ_CHOICE)
-            or not set(REQUIRED_JQ_OUTER) <= terms <= {*REQUIRED_JQ_OUTER, ".executed == .picked"}):
-        raise ValueError("invalid blood_test jq predicates")
-    verify_jq_filter_semantics(expr)
-    fail_block, sep, summary_block = tail.partition("\n    fi\n")
-    fail_lines = [ln.strip() for ln in fail_block.splitlines() if ln.strip()]
-    sum_lines = [ln.strip() for ln in summary_block.splitlines() if ln.strip()]
-    if (not sep or not fail_lines or len(sum_lines) != 1
-            or not re.fullmatch(r"(?:return|exit) (?:[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])", fail_lines[-1])
-            or any(not re.fullmatch(r'(?:cat|tail|head|echo|printf)(?: [-\w"$: ]+)* >&2', ln)
-                   for ln in fail_lines[:-1])):
-        raise ValueError("invalid blood_test failure handling")
-    m = re.fullmatch(r'jq -r --arg name "\$name" \'("Blood \\\(\$name\): [^\']+")\' "\$report"', sum_lines[0])
-    if not m:
-        raise ValueError("invalid blood_test summary command")
-    verify_summary_format(m.group(1))
+def sgl_quoted_value(word):
+    parts = (word or {}).get("Parts") or ()
+    if len(parts) != 1 or parts[0].get("Type") != "SglQuoted" or parts[0].get("Dollar"):
+        return None
+    return parts[0].get("Value", "")
+
+
+def has_subst(node):
+    if isinstance(node, dict):
+        if node.get("Type") in ("CmdSubst", "ProcSubst"):
+            return True
+        return any(has_subst(v) for v in node.values())
+    return isinstance(node, list) and any(has_subst(x) for x in node)
+
+
+def validate_blood_test_helper(func_decl):
+    exp_stmts = shfmt_ast(EXPECTED_BLOOD_TEST_FN)["Stmts"][0]["Cmd"]["Body"]["Cmd"]["Stmts"]
+    body = func_decl.get("Body") or {}
+    if body.get("Redirs") or (body.get("Cmd") or {}).get("Type") != "Block":
+        raise ValueError("malformed blood_test helper block")
+    stmts = body["Cmd"].get("Stmts") or ()
+    if len(stmts) < 6 or ast_slim(stmts[:4]) != ast_slim(exp_stmts[:4]):
+        raise ValueError("blood_test helper bindings must remain intact")
+    if_stmt, exp_if = stmts[4], exp_stmts[4]
+    if_cmd = if_stmt.get("Cmd") or {}
+    if (if_stmt.get("Redirs") or if_stmt.get("Negated") or if_stmt.get("Background")
+            or if_cmd.get("Type") != "IfClause" or if_cmd.get("Else") or len(if_cmd.get("Cond") or ()) != 1):
+        raise ValueError("blood_test helper validation branch altered")
+    bcmd, exp_bcmd = if_cmd["Cond"][0]["Cmd"], exp_if["Cmd"]["Cond"][0]["Cmd"]
+    if (if_cmd["Cond"][0].get("Redirs") or if_cmd["Cond"][0].get("Negated")
+            or bcmd.get("Type") != "BinaryCmd" or bcmd.get("Op") != exp_bcmd["Op"]
+            or ast_slim(bcmd["X"]) != ast_slim(exp_bcmd["X"])):
+        raise ValueError("blood_test invocation must remain intact")
+    y, exp_y = bcmd["Y"], exp_bcmd["Y"]
+    yargs, exp_yargs = (y.get("Cmd") or {}).get("Args") or (), exp_y["Cmd"]["Args"]
+    if (not y.get("Negated") or y.get("Background") or (y.get("Cmd") or {}).get("Type") != "CallExpr"
+            or y["Cmd"].get("Assigns") or ast_slim(y.get("Redirs")) != ast_slim(exp_y.get("Redirs"))
+            or len(yargs) != len(exp_yargs) or ast_slim(yargs[:-2]) != ast_slim(exp_yargs[:-2])
+            or ast_slim(yargs[-1]) != ast_slim(exp_yargs[-1])):
+        raise ValueError("blood_test jq invocation must inspect \"$report\" >/dev/null")
+    jq_expr = sgl_quoted_value(yargs[-2])
+    if jq_expr is None:
+        raise ValueError("blood_test jq filter must be single-quoted")
+    outer = set(jq_conjuncts(jq_expr))
+    if not REQUIRED_JQ_OUTER <= outer or not any(
+            c.startswith("all(.choices[];") and c.endswith(")")
+            and REQUIRED_JQ_CHOICE <= set(jq_conjuncts(c[len("all(.choices[];"):-1])) for c in outer):
+        raise ValueError("blood_test jq filter missing required predicates")
+    verify_jq_filter_semantics(jq_expr)
+    then_stmts = if_cmd.get("Then") or ()
+    if not then_stmts or has_subst(then_stmts):
+        raise ValueError("invalid blood_test failure branch")
+    for s in then_stmts[:-1]:
+        c = s.get("Cmd") or {}
+        dargs = [word_text(w) for w in (c.get("Args") or ())]
+        if (s.get("Negated") or s.get("Background") or c.get("Type") != "CallExpr" or c.get("Assigns")
+                or not dargs or dargs[0] not in SAFE_HELPER_DIAG_CMDS
+                or (s.get("Redirs") and ast_slim(s.get("Redirs")) != stderr_redir_slim())
+                or (dargs[0] == "printf" and any(a is None or a == "-v" or a.startswith("-v") for a in dargs[1:]))):
+            raise ValueError("disallowed command in blood_test failure branch")
+    last = then_stmts[-1]
+    lcmd = last.get("Cmd") or {}
+    largs = [word_text(w) for w in (lcmd.get("Args") or ())]
+    if (last.get("Redirs") or last.get("Negated") or last.get("Background") or lcmd.get("Type") != "CallExpr"
+            or lcmd.get("Assigns") or len(largs) != 2 or largs[0] not in ("return", "exit")
+            or not (largs[1] or "").isdigit() or not 1 <= int(largs[1]) <= 255):
+        raise ValueError("blood_test failure branch must end with non-zero return")
+    tail_stmts = stmts[5:]
+    if not tail_stmts or has_subst(tail_stmts):
+        raise ValueError("invalid blood_test summary branch")
+    for s in tail_stmts[:-1]:
+        c = s.get("Cmd") or {}
+        dargs = [word_text(w) for w in (c.get("Args") or ())]
+        if (s.get("Negated") or s.get("Background") or c.get("Type") != "CallExpr" or c.get("Assigns")
+                or not dargs or dargs[0] not in ("echo", "printf")
+                or (s.get("Redirs") and ast_slim(s.get("Redirs")) != stderr_redir_slim())
+                or (dargs[0] == "printf" and any(a is None or a == "-v" or a.startswith("-v") for a in dargs[1:]))):
+            raise ValueError("disallowed pre-summary command in blood_test")
+    sum_stmt, exp_sum = tail_stmts[-1], exp_stmts[5]
+    scmd, exp_sargs = sum_stmt.get("Cmd") or {}, exp_sum["Cmd"]["Args"]
+    sargs = scmd.get("Args") or ()
+    fmt = sgl_quoted_value(sargs[-2]) if len(sargs) == len(exp_sargs) else None
+    if (sum_stmt.get("Redirs") or sum_stmt.get("Negated") or sum_stmt.get("Background")
+            or scmd.get("Type") != "CallExpr" or scmd.get("Assigns") or fmt is None
+            or ast_slim(sargs[:-2]) != ast_slim(exp_sargs[:-2]) or ast_slim(sargs[-1]) != ast_slim(exp_sargs[-1])
+            or not (fmt.startswith('"Blood \\($name): ') and fmt.endswith('"'))):
+        raise ValueError("blood_test summary output must emit 'Blood <lane>:' via jq -r")
+    verify_summary_format(fmt)
+
+
+def is_strict_set(args):
+    short, pipe = set(), False
+    it = iter(args[1:])
+    for arg in it:
+        if arg is None or arg.startswith("+") or arg == "--":
+            return False
+        if arg == "-o":
+            opt = next(it, None)
+            if opt == "pipefail":
+                pipe = True
+            elif opt in ("errexit", "nounset"):
+                short.add(opt[0])
+            else:
+                return False
+        elif arg.startswith("-") and len(arg) > 1:
+            idx = 1
+            while idx < len(arg):
+                ch = arg[idx]
+                if ch in ("e", "u"):
+                    short.add(ch)
+                    idx += 1
+                elif ch == "o":
+                    opt = arg[idx + 1:] or next(it, None)
+                    if opt != "pipefail":
+                        return False
+                    pipe = True
+                    break
+                else:
+                    return False
+        else:
+            return False
+    return short == {"e", "u"} and pipe
+
+
+def calls_any(node, targets):
+    if isinstance(node, dict):
+        if node.get("Type") == "CallExpr" and (args := node.get("Args")):
+            w0 = word_text(args[0])
+            if w0 is None or w0 in targets:
+                return True
+        return any(calls_any(v, targets) for v in node.values())
+    return isinstance(node, list) and any(calls_any(x, targets) for x in node)
+
+
+def iter_subst_stmts(node, loop_vars=frozenset()):
+    if isinstance(node, dict):
+        if node.get("Type") in ("ProcSubst", "ArithmExp"):
+            raise ValueError("process substitution or arithmetic expansion is not allowed in verification script")
+        if (loop_vars and node.get("Type") == "ParamExp" and node.get("Exp")
+                and ((node.get("Param") or {}).get("Value")) in loop_vars):
+            raise ValueError("parameter expansion operator on active loop variable")
+        if node.get("Type") == "CmdSubst":
+            yield node.get("Stmts") or ()
+        for v in node.values():
+            yield from iter_subst_stmts(v, loop_vars)
+    elif isinstance(node, list):
+        for x in node:
+            yield from iter_subst_stmts(x, loop_vars)
+
+
+def walk_stmts(stmts, suite_names, helper_names, *, env=(), conditional=False, is_helper=False):
+    lanes, callees, helpers = [], [], []
+    loop_vars = frozenset(dict(env))
+    for stmt in stmts:
+        cmd = stmt.get("Cmd") or {}
+        for sub_stmts in iter_subst_stmts(cmd, loop_vars):
+            walk_stmts(sub_stmts, suite_names, helper_names, env=env, conditional=True, is_helper=is_helper)
+        for sub_stmts in iter_subst_stmts(stmt.get("Redirs") or (), loop_vars):
+            walk_stmts(sub_stmts, suite_names, helper_names, env=env, conditional=True, is_helper=is_helper)
+        if stmt.get("Background"):
+            raise ValueError("background execution is not allowed in verification suite")
+        kind = cmd.get("Type")
+        neg = bool(stmt.get("Negated"))
+        if kind == "CallExpr":
+            for assign in cmd.get("Assigns") or ():
+                if ((assign.get("Name") or {}).get("Value")) in loop_vars:
+                    raise ValueError("loop variable reassigned")
+            raw_args = cmd.get("Args") or ()
+            if not raw_args:
+                continue
+            args = [word_text(w, env) for w in raw_args]
+            head = args[0]
+            if head is None:
+                raise ValueError("dynamic command name in verification suite")
+            if head in WRAPPER_BUILTINS:
+                if not (conditional and head == "command" and len(args) == 3 and args[1] in ("-v", "-V") and args[2]):
+                    raise ValueError(f"disallowed wrapper {head}")
+                continue
+            if head in ("return", "continue", "break"):
+                raise ValueError(f"disallowed {head} in verification suite")
+            if head == "exit":
+                if (not conditional or neg or len(args) != 2 or not (args[1] or "").isdigit()
+                        or not 1 <= int(args[1]) <= 255):
+                    raise ValueError("disallowed exit in verification suite")
+                continue
+            if head in DISALLOWED_BUILTINS:
+                raise ValueError(f"disallowed builtin {head} in verification suite")
+            if head == "trap":
+                if args[1:2] != ["-p"]:
+                    raise ValueError("disallowed trap handler in verification suite")
+                continue
+            if head in ("unset", "read", "mapfile", "readarray", "getopts") and loop_vars:
+                raise ValueError(f"disallowed {head} inside active loop")
+            if head == "printf" and any(a is None or a == "-v" or a.startswith("-v") for a in args[1:]):
+                raise ValueError("printf -v is not allowed in verification suite")
+            if head == "blood_test":
+                if (is_helper or conditional or neg or stmt.get("Redirs") or cmd.get("Assigns")
+                        or len(args) < 4 or any(a is None for a in args[1:])
+                        or not args[2].isdigit() or not args[3].isdigit()):
+                    raise ValueError("conditional, redirected or malformed blood_test call")
+                lanes.append(parse_blood_call(args[1], int(args[2]), int(args[3]),
+                                              " ".join(shlex.quote(a) for a in args[4:])))
+            elif head in suite_names:
+                if is_helper or conditional or neg or stmt.get("Redirs") or cmd.get("Assigns") or len(args) != 1:
+                    raise ValueError(f"conditional, redirected or parameterized suite call: {head}")
+                callees.append(head)
+            elif head in helper_names:
+                helpers.append((head, env))
+        elif kind == "DeclClause":
+            if loop_vars:
+                for darg in cmd.get("Args") or ():
+                    dname = (darg.get("Name") or {}).get("Value")
+                    dval = word_text(darg["Value"], env) if darg.get("Value") else ""
+                    target = dname or (dval.split("=", 1)[0] if dval is not None else None)
+                    if target is None or target in loop_vars:
+                        raise ValueError("declaration modifies active loop variable")
+        elif kind in ("Block", "Subshell"):
+            sub_cond = conditional or neg or kind == "Subshell"
+            l, c, h = walk_stmts(cmd.get("Stmts") or (), suite_names, helper_names,
+                                 env=env, conditional=sub_cond, is_helper=is_helper)
+            lanes.extend(l); callees.extend(c); helpers.extend(h)
+        elif kind == "BinaryCmd":
+            for side in ("X", "Y"):
+                l, c, h = walk_stmts([cmd[side]], suite_names, helper_names,
+                                     env=env, conditional=True, is_helper=is_helper)
+                lanes.extend(l); callees.extend(c); helpers.extend(h)
+        elif kind == "IfClause":
+            cur = cmd
+            while cur:
+                for branch in (cur.get("Cond") or (), cur.get("Then") or ()):
+                    walk_stmts(branch, suite_names, helper_names, env=env, conditional=True, is_helper=is_helper)
+                nxt = cur.get("Else")
+                if nxt and (nxt.get("Cmd") or {}).get("Type") == "IfClause":
+                    cur = nxt["Cmd"]
+                else:
+                    if nxt:
+                        walk_stmts([nxt], suite_names, helper_names, env=env, conditional=True, is_helper=is_helper)
+                    cur = None
+        elif kind == "ForClause":
+            loop = cmd.get("Loop") or {}
+            if loop.get("Type") != "WordIter" or neg or stmt.get("Redirs"):
+                raise ValueError("unsupported for loop in verification suite")
+            var = loop["Name"]["Value"]
+            raw_items = loop.get("Items") or ()
+            items = [word_text(w, env) for w in raw_items]
+            body = cmd.get("Do") or ()
+            if not raw_items or any(it is None for it in items) or conditional:
+                walk_stmts(body, suite_names, helper_names, env=env, conditional=True, is_helper=is_helper)
+            else:
+                for it in items:
+                    next_env = tuple({**dict(env), var: it}.items())
+                    l, c, h = walk_stmts(body, suite_names, helper_names,
+                                         env=next_env, conditional=False, is_helper=is_helper)
+                    lanes.extend(l); callees.extend(c); helpers.extend(h)
+        elif kind == "CaseClause":
+            for item in cmd.get("Items") or ():
+                walk_stmts(item.get("Stmts") or (), suite_names, helper_names,
+                           env=env, conditional=True, is_helper=is_helper)
+        elif kind != "TestClause":
+            raise ValueError(f"unsupported shell statement {kind}")
+    return lanes, callees, helpers
+
+
+def unique_lanes(lanes):
+    seen = set()
+    for ln, *_ in lanes:
+        if ln in seen:
+            raise ValueError(f"duplicate blood_test lane name: {ln}")
+        seen.add(ln)
+    return sorted(lanes)
+
+
+def check_dispatch_arm(stmts, required_suite, suite_names, helper_names):
+    found, arm_helpers = False, []
+    for stmt in stmts:
+        cmd = stmt.get("Cmd") or {}
+        if (stmt.get("Negated") or stmt.get("Background") or stmt.get("Redirs")
+                or cmd.get("Type") != "CallExpr" or cmd.get("Assigns")):
+            raise ValueError(f"disallowed dispatch wrapper around {required_suite}")
+        args = [word_text(w) for w in (cmd.get("Args") or ())]
+        if not args or any(a is None for a in args):
+            raise ValueError(f"dynamic command in {required_suite} dispatch arm")
+        if args == [required_suite]:
+            found = True
+        elif args == ["true"]:
+            continue
+        elif args[0] in helper_names:
+            arm_helpers.append((args[0], ()))
+        else:
+            raise ValueError(f"unexpected command {args[0]} in {required_suite} dispatch arm")
+    if not found:
+        raise ValueError(f"missing unconditional {required_suite} call in case dispatch")
+    return arm_helpers
 
 
 def blood_lanes(verify_script):
-    """Recognize the runner's straight-line subset. Never source or execute the script."""
-    if re.search(r"[^\x20-\x7e\t\n]", verify_script):
-        raise ValueError("unexpected runner character")
-    declarations, dispatch = verify_script.split('\ncase "${1:-all}" in\n')
-    sections = re.split(r"^(\w+)\(\) \{\n(.*?)^\}\n", declarations + "\n", flags=re.M | re.S)
-    setup = [s for s in sections[0].split("\n") if s.strip() and not s.startswith("#")]
-    if (not setup or not re.fullmatch(r"set -(eu|ue)o pipefail", setup[0])
-            or setup[1:] not in ([], ['cd "$(dirname "$0")/.."', "mkdir -p target/evidence"])
-            or any(s.strip() for s in sections[3::3])):
-        raise ValueError("unexpected top-level command or missing strict mode")
-    functions = dict(zip(sections[1::3], sections[2::3]))
-    external = {"blood", "actionlint", "shellcheck", "bash", "python3", "ael", "diff"}
-    if (len(functions) != len(sections[1::3]) or functions.keys() & (external | {"jq", "cat", "local", "shift",
-            "return", "exit", "trap", "set", "eval", "exec", "source", "alias", "shopt", "unset", "declare"})):
-        raise ValueError("duplicate or shadowing function")
-    validate_blood_test_helper(functions.pop("blood_test", ""))
-    # Reject multiline quoting, heredocs and substitutions even outside the called suites.
-    if any(not re.fullmatch(
-            r'(?:#[^\n]*|[\w.,= />;\\\s-]|"\$1"|"(?:--)?\$sanitizer"|"target/\$1"|"zerolith\.\$1\.main")+',
-            body) for body in functions.values()):
-        raise ValueError("unsupported function syntax")
-    arms = {}
-    if not dispatch.endswith("\nesac\n"):
-        raise ValueError("missing case terminator")
-    for arm in dispatch[:-6].strip().removesuffix(";;").split(";;"):
-        patterns, command = arm.lstrip().split(")", 1)
-        if patterns == "*" and {"engine", "stress"} <= arms.keys() and re.fullmatch(
-                r' echo "Usage: [\w/ |\[\]-]+" >&2; exit 2 ', command):
-            continue
-        if "blood_test" in command or not re.fullmatch(r'(?:[\w.,= /;\t\n-]|"\$(?:@|\{[12]:-\w+\})")+', command):
-            raise ValueError(f"unsupported dispatch: {command}")
-        for pattern in patterns.split("|"):
-            if not re.fullmatch(r"[\w-]+", pattern) or pattern in arms:
-                raise ValueError(f"ambiguous dispatch: {pattern}")
-            arms[pattern] = command.strip()
-    if (arms.get("engine") not in ("engine_checks", "engine_checks; true", "engine_checks; postgres_checks")
-            or arms.get("stress") != "stress"):
-        raise ValueError("missing unconditional engine or stress dispatch")
+    ast = shfmt_ast(verify_script)
+    stmts = ast.get("Stmts") or ()
+    funcs = {}
+    top_stmts = []
+    for stmt in stmts:
+        cmd = stmt.get("Cmd") or {}
+        if cmd.get("Type") == "FuncDecl":
+            if stmt.get("Negated") or stmt.get("Background") or stmt.get("Redirs"):
+                raise ValueError("decorated function declaration in tools/verify")
+            fname = cmd["Name"]["Value"]
+            if fname in funcs or fname in FORBIDDEN_FUNC_NAMES:
+                raise ValueError(f"duplicate or forbidden function {fname} in tools/verify")
+            funcs[fname] = cmd
+        else:
+            top_stmts.append(stmt)
+    if not funcs:
+        lanes, _, _ = walk_stmts(top_stmts, frozenset(), frozenset())
+        return unique_lanes(lanes)
+    if any(calls_any(s, {"blood_test"}) for s in top_stmts):
+        raise ValueError("blood_test must only be called from verification suite functions")
+    if "blood_test" not in funcs or "engine_checks" not in funcs or "stress" not in funcs:
+        raise ValueError("missing blood_test, engine_checks or stress in tools/verify")
+    validate_blood_test_helper(funcs["blood_test"])
+    has_strict_set = False
+    case_cmd = None
+    top_helpers = []
+    for stmt in top_stmts:
+        cmd = stmt.get("Cmd") or {}
+        if stmt.get("Negated") or stmt.get("Background"):
+            raise ValueError("negated or background top-level statement in tools/verify")
+        if cmd.get("Type") == "CallExpr":
+            if case_cmd is not None:
+                raise ValueError("unexpected top-level command after case dispatch in tools/verify")
+            for sub in iter_subst_stmts(cmd):
+                walk_stmts(sub, frozenset(), frozenset(), conditional=True, is_helper=True)
+            for sub in iter_subst_stmts(stmt.get("Redirs") or ()):
+                walk_stmts(sub, frozenset(), frozenset(), conditional=True, is_helper=True)
+            args = [word_text(w) for w in (cmd.get("Args") or ())]
+            if not args or args[0] is None:
+                raise ValueError("dynamic top-level command in tools/verify")
+            if args[0] == "set":
+                if not is_strict_set(args) or stmt.get("Redirs") or cmd.get("Assigns"):
+                    raise ValueError("invalid top-level set command in tools/verify")
+                has_strict_set = True
+            elif args[0] in EXIT_KEYWORDS | DISALLOWED_BUILTINS | WRAPPER_BUILTINS | {"trap"}:
+                raise ValueError(f"disallowed top-level {args[0]} in tools/verify")
+            else:
+                top_helpers.append(args[0])
+        elif cmd.get("Type") == "CaseClause":
+            if case_cmd is not None or stmt.get("Redirs"):
+                raise ValueError("duplicate or redirected top-level case block in tools/verify")
+            case_cmd = cmd
+        else:
+            raise ValueError(f"unsupported top-level statement {cmd.get('Type')} in tools/verify")
+    if not has_strict_set or case_cmd is None:
+        raise ValueError("tools/verify must enable strict mode and end with case dispatch")
+    subj_start, subj_end = case_cmd["Word"]["Pos"]["Offset"], case_cmd["Word"]["End"]["Offset"]
+    if verify_script[subj_start:subj_end] not in ('"${1:-all}"', '"$1"', '"${1:-}"'):
+        raise ValueError("missing or altered top-level case subject in tools/verify")
+    dispatched = {}
+    for item in case_cmd.get("Items") or ():
+        for pat_word in item.get("Patterns") or ():
+            p_raw = verify_script[pat_word["Pos"]["Offset"]:pat_word["End"]["Offset"]]
+            if p_raw in ("engine", "stress"):
+                if p_raw in dispatched or item.get("Op") != case_dsemi_op():
+                    raise ValueError(f"ambiguous or fallthrough {p_raw} arm in tools/verify")
+                dispatched[p_raw] = item.get("Stmts") or ()
+            else:
+                p_lit = word_text(pat_word)
+                for target in ("engine", "stress"):
+                    if target not in dispatched and (p_lit is None or fnmatchcase(target, p_lit)):
+                        raise ValueError(f"case pattern {p_raw!r} shadows {target} in tools/verify")
+    if set(dispatched) != {"engine", "stress"}:
+        raise ValueError("tools/verify must dispatch engine and stress explicitly")
 
-    def expand(loop):
-        call = loop[2].replace('"$sanitizer"', "$sanitizer").replace('"--$sanitizer"', "--$sanitizer")
-        return "\n".join(call.replace("$sanitizer", mode) for mode in loop[1].split())
-
-    lanes, visited = {}, set()
-    pending = [cmd for cmd in arms["engine"].split("; ") if cmd != "true"] + ["stress"]
-    while pending:
-        name = pending.pop()
-        if name in visited:
+    non_bt = {fn: fcmd["Body"]["Cmd"].get("Stmts") or () for fn, fcmd in funcs.items() if fn != "blood_test"
+              and not fcmd["Body"].get("Redirs") and fcmd["Body"]["Cmd"].get("Type") == "Block"}
+    if len(non_bt) != len(funcs) - 1:
+        raise ValueError("malformed function body in tools/verify")
+    reaching = {fn for fn, body in non_bt.items() if calls_any(body, {"blood_test"})}
+    changed = True
+    while changed:
+        changed = False
+        for fn in non_bt.keys() - reaching:
+            if calls_any(non_bt[fn], reaching):
+                reaching.add(fn)
+                changed = True
+    suite_names = frozenset(reaching | {"engine_checks", "stress"})
+    helper_names = frozenset(non_bt.keys() - suite_names)
+    if any(h in suite_names for h in top_helpers):
+        raise ValueError("verification suite called before case dispatch in tools/verify")
+    helper_work = ([(h, ()) for h in top_helpers if h in helper_names]
+                   + check_dispatch_arm(dispatched["engine"], "engine_checks", suite_names, helper_names)
+                   + check_dispatch_arm(dispatched["stress"], "stress", suite_names, helper_names))
+    parsed, reachable, work = {}, set(), ["engine_checks", "stress"]
+    while work:
+        fn = work.pop()
+        if fn in reachable or fn not in suite_names:
             continue
-        if name not in functions:
-            raise ValueError(f"missing suite {name}")
-        visited.add(name)
-        joined = re.sub(r"[ \t]*\\\n[ \t]*", " ", functions[name])
-        body = re.sub(
-            r"(?m)^[ \t]*for sanitizer in ((?:guard|asan|tsan|ubsan)(?: (?:guard|asan|tsan|ubsan))*); do\n"
-            r"[ \t]*(blood_test [^\n]+)\n[ \t]*done$",
-            expand, joined,
-        )
-        for raw_line in body.split("\n"):
-            line = raw_line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            stmt, sep, redir = line.partition(" >")
-            if not re.fullmatch(r"[\w.,= /\t-]+", stmt) or (sep and not (
-                    stmt.startswith("target/") and re.fullmatch(r"target/[\w./-]+", redir))):
-                raise ValueError(f"unsupported suite syntax: {line}")
-            command, *args = shlex.split(stmt)
-            if command == "blood_test":
-                lane, tests, cases, *tail = args
-                if lane in lanes or not tests.isdigit() or not cases.isdigit():
-                    raise ValueError(f"duplicate or invalid lane {lane}")
-                lanes[lane] = parse_blood_call(lane, int(tests), int(cases), " ".join(tail))
-            elif command in functions:
-                if args:
-                    raise ValueError(f"unexpected suite arguments: {line}")
-                pending.append(command)
-            elif command not in external and not command.startswith(("tools/", "target/")):
-                raise ValueError(f"unexpected suite command {command}")
-    if any("blood_test" in functions[f] for f in functions.keys() - visited):
-        raise ValueError("unreachable blood_test")
-    return sorted(lanes.values())
+        reachable.add(fn)
+        fn_lanes, fn_callees, fn_helpers = walk_stmts(non_bt[fn], suite_names, helper_names)
+        parsed[fn] = fn_lanes
+        work.extend(fn_callees)
+        helper_work.extend(fn_helpers)
+    checked_helpers = set()
+    while helper_work:
+        hfn, henv = helper_work.pop()
+        if (hfn, henv) in checked_helpers or hfn not in helper_names:
+            continue
+        checked_helpers.add((hfn, henv))
+        _, _, more = walk_stmts(non_bt[hfn], suite_names, helper_names, env=henv, is_helper=True)
+        helper_work.extend(more)
+    for fn in non_bt.keys() - reachable:
+        if calls_any(non_bt[fn], {"blood_test"}):
+            raise ValueError(f"uncalled blood_test in {fn}")
+    return unique_lanes([lane for fn in sorted(reachable) for lane in parsed[fn]])
 
 
 def strip_namespace(qualified_name, namespace):
@@ -313,11 +723,126 @@ def strip_namespace(qualified_name, namespace):
     return qualified_name.split(".", 1)[1] if "." in qualified_name else qualified_name
 
 
-def blood_catalog(root, lanes, *, report=None):
-    listing = report or json.loads(subprocess.check_output(["blood", "test", "--list", "--json"], cwd=root))
+CANONICAL_NS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+CANONICAL_TAG_RE = re.compile(r'^@tag\("[A-Za-z0-9_.-]+"\)$')
+
+
+def is_canonical_single_case_test(qualified_name, namespace, decl_text):
+    if not CANONICAL_NS_RE.fullmatch(namespace) or not decl_text.endswith("}"):
+        return False
+    if not qualified_name.startswith(namespace + "."):
+        return False
+    label = qualified_name[len(namespace) + 1:]
+    if not label or "$" in label or any(ord(ch) < 32 for ch in label):
+        return False
+    lines = decl_text.splitlines()
+    if len(lines) < 2 or lines[0] != f"namespace {namespace};":
+        return False
+    idx = 1
+    while idx < len(lines) and lines[idx].startswith("@"):
+        if not CANONICAL_TAG_RE.fullmatch(lines[idx]):
+            return False
+        idx += 1
+    if idx >= len(lines):
+        return False
+    prefix = f"test {json.dumps(label, ensure_ascii=False)} {{"
+    if lines[idx] == prefix:
+        return (len(lines) >= idx + 3 and lines[-1] == "}"
+                and all(not ln or ln.startswith("    ") for ln in lines[idx + 1:-1]))
+    tail = lines[idx][len(prefix):]
+    return (idx == len(lines) - 1 and lines[idx].startswith(prefix)
+            and tail.startswith(" ") and tail.endswith("}")
+            and "{" not in tail and "}" not in tail[:-1] and "/*" not in tail)
+
+
+def validate_blood_listing(listing, *, report_supplied=False):
     choices = listing.get("choices") or []
-    if not choices or listing.get("refused", 0) != 0 or listing.get("omitted", 0) != 0:
+    flag = listing.get("listing")
+    if not isinstance(flag, bool):
+        raise ValueError("invalid Blood listing flag")
+    picked = listing.get("picked", len(choices))
+    listed = listing.get("listed", len(choices) if flag else 0)
+    if (not choices or listing.get("ok") is not True
+            or isinstance(picked, bool) or picked != len(choices)
+            or (flag and (isinstance(listed, bool) or listed != len(choices)))
+            or listing.get("skipped", 0) != 0
+            or listing.get("refused", 0) != 0 or listing.get("omitted", 0) != 0
+            or listing.get("exclusions") or listing.get("refusals")):
         raise ValueError("incomplete Blood test listing")
+    return choices, (not report_supplied and flag is True)
+
+
+def choice_direct_cases(choice, *, is_listing):
+    name = choice["name"]
+    if choice.get("first", 0) != 0 or choice.get("refusal"):
+        raise ValueError(f"invalid Blood test bounds: {name}")
+    cases = choice.get("cases", 0)
+    if isinstance(cases, bool) or not isinstance(cases, int):
+        raise ValueError(f"invalid Blood test bounds: {name}")
+    if cases >= 1:
+        return cases
+    if is_listing and cases == 0:
+        return None
+    raise ValueError(f"invalid Blood test bounds: {name}")
+
+
+def probe_blood_test_cases(root, names, *, artifact_path=Path("target/evidence/blood-probe.json")):
+    if not names:
+        return {}
+    selector_args = [arg for name in names for arg in ("-k", name)]
+    artifact = Path(artifact_path)
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    with artifact.open("wb") as output:
+        res = subprocess.run(
+            ["blood", "test", "--json", "--exact", *selector_args],
+            cwd=root, stdout=output, check=False,
+            env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+        )
+    raw = artifact.read_bytes()
+    if not raw:
+        res.check_returncode()
+        raise ValueError("empty Blood probe report")
+    probed = json.loads(raw)
+    validate_blood_execution(probed)
+    res.check_returncode()
+    cases_by_name = {c["name"]: choice_direct_cases(c, is_listing=False) for c in probed["choices"]}
+    if len(cases_by_name) != len(probed["choices"]):
+        raise ValueError("duplicate probed Blood tests")
+    return cases_by_name
+
+
+def resolve_blood_choice_cases(choices, declarations, *, is_listing, probe_cases):
+    resolved, to_probe, seen = {}, [], set()
+    for c in choices:
+        name = c["name"]
+        if name in seen:
+            raise ValueError(f"duplicate Blood test choice: {name}")
+        seen.add(name)
+        if name not in declarations:
+            raise ValueError(f"missing Blood declaration: {name}")
+        direct = choice_direct_cases(c, is_listing=is_listing)
+        if direct is not None:
+            resolved[name] = direct
+            continue
+        decl_text = declarations[name]["text"]
+        namespace = decl_text.split(";", 1)[0].removeprefix("namespace ").strip()
+        if is_canonical_single_case_test(name, namespace, decl_text):
+            resolved[name] = 1
+        else:
+            to_probe.append(name)
+    if to_probe:
+        probed = probe_cases(to_probe)
+        if set(probed.keys()) != set(to_probe) or any(
+            isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in probed.values()
+        ):
+            raise ValueError("incomplete probed Blood test bounds")
+        resolved.update(probed)
+    return resolved
+
+
+def blood_catalog(root, lanes, *, report=None, probe_artifact="target/evidence/blood-probe.json"):
+    listing = report or json.loads(subprocess.check_output(["blood", "test", "--list", "--json"], cwd=root))
+    choices, is_listing = validate_blood_listing(listing, report_supplied=report is not None)
     names = [c["name"] for c in choices]
     shown_res = subprocess.run(["blood", "show", "--json", *names], cwd=root, stdout=subprocess.PIPE, check=False)
     shown = json.loads(shown_res.stdout)
@@ -325,6 +850,10 @@ def blood_catalog(root, lanes, *, report=None):
         raise ValueError(f"missing Blood declarations: {shown['missing']}")
     shown_res.check_returncode()
     declarations = {item["name"]: item for item in shown.get("items", [shown])}
+    resolved_cases = resolve_blood_choice_cases(
+        choices, declarations, is_listing=is_listing,
+        probe_cases=lambda pending: probe_blood_test_cases(root, pending, artifact_path=probe_artifact),
+    )
     all_names = frozenset(names)
     matched_by_selector = {(): all_names}
     for _, _, _, selector, _, _, _ in lanes:
@@ -341,8 +870,6 @@ def blood_catalog(root, lanes, *, report=None):
             )
     entries = []
     for c in choices:
-        if c.get("first", 0) != 0 or c.get("cases", 0) < 1:
-            raise ValueError(f"invalid Blood test bounds: {c['name']}")
         namespace = declarations[c["name"]]["text"].split(";", 1)[0].removeprefix("namespace ").strip()
         label = strip_namespace(c["name"], namespace)
         cov_floors = {}
@@ -352,13 +879,13 @@ def blood_catalog(root, lanes, *, report=None):
                 for mode in modes:
                     k = (lane_name, mode)
                     cov_floors[k] = tuple(map(max, cov_floors.get(k, fl), fl))
-        entries.append((label, cov_floors, c["cases"]))
+        entries.append((label, cov_floors, resolved_cases[c["name"]]))
     return entries
 
 
 def validate_blood_execution(report):
     choices = report.get("choices") or []
-    if not (report.get("ok") and report.get("picked") == report.get("executed") == report.get("passed")
+    if not (report.get("ok") is True and report.get("picked") == report.get("executed") == report.get("passed")
             == len(choices) > 0 and report.get("skipped") == 0
             and report.get("refused") == 0 and report.get("omitted") == 0):
         # Keep raw output and rerun details in the artifact.
@@ -368,9 +895,10 @@ def validate_blood_execution(report):
                          f"picked={report.get('picked')} failed={report.get('failed')} "
                          f"first incomplete tests={json.dumps(failures[:5])}")
     for choice in choices:
-        observed = choice["observation"]
-        if (choice.get("first", 0) != 0 or observed["stop"] != "Complete"
-                or observed["ran"] != choice["cases"] or observed["ran"] < 1):
+        cases = choice_direct_cases(choice, is_listing=False)
+        observed = choice.get("observation") or {}
+        if (observed.get("stop") != "Complete"
+                or observed.get("ran") != cases or observed.get("ran", 0) < 1):
             raise ValueError(f"incomplete Blood test: {choice['name']}")
 
 
@@ -378,7 +906,8 @@ def compare_blood_catalogs(base, base_lanes, cand_lanes, blood_changed):
     # The archived base and working tree have independent Blood workspaces.
     # Keep each workspace's selector queries serial to bound compiler memory.
     with ThreadPoolExecutor(max_workers=1) as pool:
-        previous = pool.submit(blood_catalog, base, base_lanes)
+        previous = pool.submit(blood_catalog, base, base_lanes,
+                               probe_artifact="target/evidence/blood-probe-base.json")
         report = None
         if blood_changed:
             path = Path("target/evidence/blood-baseline.json")
@@ -389,7 +918,8 @@ def compare_blood_catalogs(base, base_lanes, cand_lanes, blood_changed):
             report = json.loads(path.read_bytes())
             validate_blood_execution(report)
             result.check_returncode()
-        current = blood_catalog(".", cand_lanes, report=report)
+        current = blood_catalog(".", cand_lanes, report=report,
+                                probe_artifact="target/evidence/blood-probe-candidate.json")
         preserve_blood_catalog(previous.result(), current)
 
 
@@ -488,129 +1018,213 @@ def exact(name, old, new):
 def self_test():
     rejected = partial(TestCase().assertRaises, ValueError)
 
-    steps = ["seed", {"kind": "flow", "id": "check"}, {"action": "read both keys"}]
-    preserve_steps({"run": steps}, {"run": ["start", *steps]})
-    for broken in (steps[1:], [steps[0], steps[2]], steps[::-1], [*steps[:2], {"action": "read one"}],
-                   [steps[0], steps[0], steps[2]]):
+    steps = ["seed", {"kind": "flow", "id": "check"},
+             {"target": {"kind": "operation", "id": "db::read"}, "action": "read both keys"}]
+    preserve_steps({"run": steps}, {"run": [*steps[:1], "fork", *steps[1:]]})
+    for broken in (steps[1:], [steps[0], steps[2]], [*steps[:2], dict(steps[2], action="read one")],
+                   [steps[1], steps[0], steps[2]], [steps[0], steps[0], steps[2]]):
         rejected(preserve_steps, {"run": steps}, {"run": broken})
     rejected(preserve_steps, {"run": steps}, {"another": steps})
-    choice = dict(name="pkg.read.db.v2", cases=8, observation=dict(stop="Complete", ran=8))
+    choice = dict(name="pkg.read.db.v2", first=0, cases=8, observation=dict(stop="Complete", ran=8))
     report = dict(ok=True, picked=1, executed=1, passed=1, skipped=0, refused=0, omitted=0, choices=[choice])
     validate_blood_execution(report)
-    for broken in (dict(report, skipped=1), dict(report, choices=[dict(choice, cases=9)]),
-                   dict(report, choices=[dict(choice, first=1)])):
+    for broken in (dict(report, skipped=1), dict(report, ok=1),
+                   dict(report, choices=[dict(choice, cases=9)]),
+                   dict(report, choices=[dict(choice, first=1)]),
+                   dict(report, choices=[dict(choice, refusal="rejected")])):
         rejected(validate_blood_execution, broken)
     choice["observation"].update(stop="Failed", detail="private test output")
-    with TestCase().assertRaisesRegex(ValueError, choice["name"]) as failure:
+    with TestCase().assertRaises(ValueError) as failure:
         validate_blood_execution(dict(report, ok=False, passed=0, failed=1))
+    TestCase().assertIn("pkg.read.db.v2", str(failure.exception))
     TestCase().assertNotIn("private test output", str(failure.exception))
     assert strip_namespace("pkg.storage.read.db.v2", "pkg.storage") == "read.db.v2"
+    assert is_canonical_single_case_test(
+        "pkg.storage.plain check", "pkg.storage",
+        'namespace pkg.storage;\n@tag("native")\ntest "plain check" {\n    assert true\n}',
+    )
+    assert is_canonical_single_case_test(
+        "pkg.inline", "pkg", 'namespace pkg;\ntest "inline" { assert true }',
+    )
+    for non_canonical in (
+        ("zerolith.seeded", "zerolith", 'namespace zerolith;\n@tag("bytes")\ntest "seeded" (seed: u64) {\n    assert seed >= 0\n}'),
+        ("zerolith.taped", "zerolith", 'namespace zerolith;\ntest "taped" (seed: u64, mut t: std.Tape) {\n    assert true\n}'),
+        ("pkg.empty_parens", "pkg", 'namespace pkg;\ntest "empty_parens" () {\n    assert true\n}'),
+        ("pkg.non_tag_attr", "pkg", 'namespace pkg;\n@timeout(ms: 500)\ntest "non_tag_attr" {\n    assert true\n}'),
+        ("pkg.bad_attr", "pkg", 'namespace pkg;\n@tag("""bad""")\ntest "bad_attr" {\n    assert true\n}'),
+        ("pkg.bad_delim", "pkg", 'namespace pkg;\n@tag("ok"])\ntest "bad_delim" {\n    assert true\n}'),
+        ("pkg.$interp", "pkg", 'namespace pkg;\ntest "$interp" {\n    assert true\n}'),
+        ("pkg.trailing", "pkg", 'namespace pkg;\ntest "trailing" { assert true } extra {}'),
+        ("pkg.multi_decl", "pkg", 'namespace pkg;\ntest "multi_decl" {\n    assert true\n}\ntest "other" {\n    assert true\n}'),
+    ):
+        assert not is_canonical_single_case_test(*non_canonical)
+    sample_listing = {
+        "ok": True, "listing": True, "listed": 1, "picked": 1, "skipped": 0, "refused": 0, "omitted": 0,
+        "exclusions": [], "refusals": [],
+        "choices": [{"name": "pkg.a", "first": 0, "cases": 0, "refusal": ""}],
+    }
+    assert validate_blood_listing(sample_listing) == (sample_listing["choices"], True)
+    assert validate_blood_listing(sample_listing, report_supplied=True) == (sample_listing["choices"], False)
+    for bad_listing in (
+        dict(sample_listing, skipped=1),
+        dict(sample_listing, refused=1),
+        dict(sample_listing, omitted=1),
+        dict(sample_listing, ok=False),
+        dict(sample_listing, ok=1),
+        {k: v for k, v in sample_listing.items() if k != "ok"},
+        dict(sample_listing, picked=2),
+        dict(sample_listing, listed=2),
+        dict(sample_listing, choices=[]),
+        dict(sample_listing, exclusions=[{"name": "pkg.skip", "why": "skip"}]),
+        dict(sample_listing, refusals=[{"name": "pkg.bad", "why": "refused"}]),
+        dict(sample_listing, listing="false"),
+        dict(sample_listing, listing=1),
+        {k: v for k, v in sample_listing.items() if k != "listing"},
+    ):
+        rejected(validate_blood_listing, bad_listing)
+    assert choice_direct_cases({"name": "pkg.a", "first": 0, "cases": 0, "refusal": ""}, is_listing=True) is None
+    assert choice_direct_cases({"name": "pkg.s", "first": 0, "cases": 8, "refusal": ""}, is_listing=False) == 8
+    rejected(choice_direct_cases, {"name": "pkg.a", "first": 0, "cases": 0, "refusal": ""}, is_listing=False)
+    rejected(choice_direct_cases, {"name": "pkg.a", "first": 1, "cases": 0, "refusal": ""}, is_listing=True)
+    rejected(choice_direct_cases, {"name": "pkg.a", "first": 0, "cases": 0, "refusal": "rejected"}, is_listing=True)
+    rejected(choice_direct_cases, {"name": "pkg.a", "first": 0, "cases": True, "refusal": ""}, is_listing=False)
+    decls_sample = {
+        "pkg.a": {"text": 'namespace pkg;\ntest "a" {\n    assert true\n}'},
+        "pkg.s": {"text": 'namespace pkg;\n@tag("bytes")\ntest "s" (seed: u64) {\n    assert seed >= 0\n}'},
+    }
+    probed_calls = []
+    assert resolve_blood_choice_cases(
+        [{"name": "pkg.a", "first": 0, "cases": 0, "refusal": ""},
+         {"name": "pkg.s", "first": 0, "cases": 0, "refusal": ""}],
+        decls_sample, is_listing=True,
+        probe_cases=lambda pending: (probed_calls.append(list(pending)) or {"pkg.s": 8}),
+    ) == {"pkg.a": 1, "pkg.s": 8}
+    assert probed_calls == [["pkg.s"]]
+    for bad_choices, bad_probe in (
+        ([{"name": "pkg.a", "first": 0, "cases": 0, "refusal": ""}] * 2, {}),
+        ([{"name": "pkg.s", "first": 0, "cases": 0, "refusal": ""}], {"pkg.s": 0}),
+        ([{"name": "pkg.s", "first": 0, "cases": 0, "refusal": ""}], {}),
+    ):
+        rejected(resolve_blood_choice_cases, bad_choices, decls_sample, is_listing=True,
+                 probe_cases=lambda _, res=bad_probe: res)
 
-    default_filter = " and ".join([*REQUIRED_JQ_OUTER, f"all(.choices[]; {' and '.join(REQUIRED_JQ_CHOICE)})"])
-    helper_fn = (
-        "blood_test() {\n" + HELPER_PREFIX + default_filter + '\' "$report" >/dev/null; then\n'
-        '        cat "$report" >&2\n'
-        '        return 1\n'
-        '    fi\n'
-        '    jq -r --arg name "$name" \'"Blood \\($name): \\(.passed) tests, '
-        '\\([.choices[].observation.ran] | add) cases"\' "$report"\n}\n'
+    loop_call = '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n'
+    valid_verify = (
+        "blood_test faults 1 1 --engine native --tag faults --timeout 120 --show-output\n"
+        "blood_test vm 13 1 --engine vm --skip-tag live,native\n"
+        "blood_test native 15 1 --engine native --skip-tag generated,simulation,faults\n"
+        "blood_test bytes 1 256 --engine native --tag bytes --seeds 256\n"
+        "for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "done\n"
+        "blood_test fuzz 1 10000 --tag generated --fuzz 10000\n"
     )
-    loop_call = '    blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n'
-    full_suite = (
-        "set -euo pipefail\n"
-        + helper_fn
-        + 'release() {\n  blood build "zerolith.$1.main" --release -o "target/$1"\n}\n'
-        "sub() {\n  blood build zerolith.kvcheck.main --release -o target/kvcheck\n"
-        "  blood_test compound 1 1 --engine native --tag compound\n}\n"
-        "engine_checks() {\n  sub # don't skip\n"
-        "  blood_test faults 1 1 --engine native --tag faults --timeout 120 --show-output\n"
-        "  blood_test vm 13 1 --engine vm --skip-tag live,native\n"
-        "  blood_test native 15 1 --engine native --skip-tag generated,simulation,faults\n"
-        "  blood_test bytes 1 256 --engine native --tag bytes --seeds 256\n}\n"
-        "stress() {\n  blood --version # style\n  for sanitizer in guard asan tsan ubsan; do\n"
-        + loop_call
-        + "  done\n  blood_test fuzz 1 10000 --tag generated --fuzz 10000\n}\n"
-        'case "${1:-all}" in\n  engine) engine_checks; true ;;\n  stress) stress ;;\nesac\n'
-    )
-    lanes = blood_floor(full_suite)
+    lanes = blood_floor(valid_verify)
     assert any(name == "faults" and sel == ("--tag", "faults") for name, _, _, sel, _, _, _ in lanes)
-    more_lanes = blood_floor(full_suite.replace("--fuzz 10000", "--fuzz 20000"))
+    blood_floor(valid_verify + 'echo "Verifying exit codes"\nif [[ -n "${DEBUG:-}" ]]; then echo "ok"; fi\n')
+    blood_floor(valid_verify + "blood_test extra 1 256 --engine native --tag extra --seeds 256\n")
+    more_lanes = blood_floor(valid_verify.replace("10000", "20000"))
     preserve_blood_lanes(lanes, more_lanes)
     rejected(preserve_blood_lanes, more_lanes, lanes)
     rejected(preserve_blood_lanes, lanes, lanes[1:])
 
+    full_suite = (
+        "set -euo pipefail\n"
+        + EXPECTED_BLOOD_TEST_FN
+        + 'release() {\n  blood build "zerolith.$1.main" --release -o "target/$1"\n}\n'
+        "function sub {\n  release kvcheck\n  blood_test compound 1 1 --engine native --tag compound\n}\n"
+        "engine_checks() {\n  sub # don't skip\n  echo Starting stress verification\n"
+        '  cat <<< "ok" >/dev/null || { echo fail >&2; exit 1; }\n'
+        '  if [[ -n "${A:-}" &&\n        -n "${B:-}" ]]; then echo both; fi\n'
+        "  trap -p EXIT\n  python3 -I -c '\nprint(1)\n'\n"
+        "  if ! (command -v clang >/dev/null); then echo missing; fi\n"
+        "  if [[ $# -gt 0 ]]; then echo args; fi\n"
+        + "\n".join(valid_verify.splitlines()[:4]) + "\n}\n"
+        "stress() {\n  blood --version # style\n" + "\n".join(valid_verify.splitlines()[4:]) + "\n}\n"
+        'case "${1:-all}" in\n  engine) engine_checks; true ;;\n  stress) stress ;;\nesac\n'
+    )
+    blood_floor(full_suite)
     for valid in (
         full_suite.replace("set -euo pipefail", "set -ueo pipefail"),
-        full_suite.replace("13 1 --engine vm", "13 1 \\\n    --engine vm"),
+        full_suite.replace("13 1 --engine vm", "13 1 \\\n  --engine vm"),
         full_suite.replace('cat "$report" >&2', 'tail -c 65536 "$report" >&2\n        echo "failed: $name" >&2'),
         full_suite.replace(".passed == .picked and", ".passed == .picked and .executed == .picked and"),
         full_suite.replace("cases\"'", "cases, \\(.failed) failures\"'"),
-        full_suite.replace("  sub # don't skip\n",
-                           "  sub\n  blood_test extra 1 256 --engine native --tag extra --seeds 256\n"),
-        full_suite.replace(
-            "  for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "  done\n",
-            "  for sanitizer in guard; do\n" + loop_call + "  done\n"
-            "  for sanitizer in asan tsan ubsan; do\n" + loop_call + "  done\n",
+        valid_verify.replace(
+            "for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "done\n",
+            "for sanitizer in guard; do\n" + loop_call + "done\n"
+            "for sanitizer in asan tsan ubsan; do\n" + loop_call + "done\n",
         ),
     ):
-        assert valid != full_suite
+        assert valid not in (full_suite, valid_verify)
         blood_floor(valid)
+
+    for bad_snippet in (
+        valid_verify + "blood_test native 15 1 --engine native --tag extra\n",
+        valid_verify + "blood_test extra 1 1 --engine native --tag bytes --seeds 128\n"
+                       "blood_test extra 1 1 --engine native --tag generated --seeds 8\n",
+        valid_verify + "blood_test fuzz 1 100 --tag generated --fuzz 100\n",
+        valid_verify + "blood_test faults 1 1 --engine native -k narrow\n",
+        'if [[ -n "${FULL_FUZZ:-}" ]]; then\n' + valid_verify + "fi\n",
+        'for m in ${FULL:-}; do\n  blood_test compound 1 1 --engine native --tag compound\ndone\n' + valid_verify,
+        valid_verify.replace(
+            "for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "done\n",
+            "for sanitizer in guard; do\n" + loop_call + "done\n"
+            "for sanitizer in asan tsan ubsan; do\n" + loop_call.replace("13 1", "1 1") + "done\n",
+        ),
+        valid_verify.replace("--fuzz 10000", "--fuzz 1"),
+        valid_verify.replace("native 15 1", "native 1 1"),
+        valid_verify.replace('"$sanitizer" 13 1', '"$sanitizer" 1 1'),
+        valid_verify.replace("--seeds 256", "--seeds 128"),
+    ):
+        assert bad_snippet != valid_verify
+        rejected(blood_floor, bad_snippet)
 
     for bad_script in (
         full_suite.replace("set -euo pipefail\n", ""),
-        "jq() {\n  command jq \"$@\" || true\n}\n" + full_suite,
+        'jq() { command jq "$@" || true; }\n' + full_suite,
+        'tail() { return 0; }\n' + full_suite.replace('cat "$report" >&2', 'tail "$report" >&2'),
         full_suite.replace("shift 3\n", "shift 3\n    cases=1\n    set -- --tag generated --fuzz 1\n"),
-        full_suite.replace(".picked >= $minimum and ", ""),
+        full_suite.replace(".picked >= $minimum and", ""),
         full_suite.replace(".passed == .picked and", ".passed == .picked or"),
         full_suite.replace("ran >= $cases)", "ran >= $cases) and true | true"),
         full_suite.replace("        return 1\n", ""),
         full_suite.replace("        return 1\n", "        echo return 1\n"),
         full_suite.replace('        cat "$report" >&2\n', '        release "$report"\n'),
-        full_suite.replace("  blood build zerolith.kvcheck", "  exit 0\n  blood build zerolith.kvcheck"),
+        full_suite.replace("  blood build", "  exit 0\n  blood build"),
+        full_suite.replace("exit 1", "exit 0"),
+        full_suite.replace(loop_call, '  if [[ "$sanitizer" == tsan ]]; then sanitizer=asan; fi\n' + loop_call),
+        full_suite.replace(loop_call, "  sanitizer+=x\n" + loop_call),
+        full_suite.replace(loop_call, '  declare "sanitizer=asan"\n' + loop_call),
+        full_suite.replace(loop_call, "  printf -vsanitizer asan\n" + loop_call),
+        full_suite.replace(loop_call, '  printf "-v" sanitizer asan\n' + loop_call),
+        full_suite.replace("  sub # don't skip\n", '  if [[ -n "${FULL:-}" ]]; then sub; fi\n'),
         full_suite.replace("  sub # don't skip\n", "  return 0\n  sub\n"),
+        full_suite.replace("  sub # don't skip\n", "  # trailing \\\n  return 0\n  sub\n"),
         full_suite.replace("  sub # don't skip\n", '  "return" 0\n  sub\n'),
         full_suite.replace("  sub # don't skip\n", "  set +e\n  sub\n"),
-        full_suite.replace("  sub # don't skip\n", "  trap 'echo bye' EXIT\n  sub\n"),
-        full_suite.replace("  sub # don't skip\n", '  if [[ -n "${FULL:-}" ]]; then sub; fi\n'),
+        full_suite.replace("  trap -p EXIT\n", "  trap 'echo bye' EXIT\n"),
         full_suite.replace("  sub # don't skip\n",
                            '  if [[ -z "${FULL:-}" ]]; then\n    echo "skipped" # quick\n    return 0\n  fi\n  sub\n'),
-        full_suite.replace("  blood_test vm", '  [[ -n "${FULL:-}" ]] &&\n  blood_test vm'),
-        full_suite.replace("  blood_test fuzz", '  echo "Blood fuzz: skipped" ||\n  blood_test fuzz'),
+        full_suite.replace("  sub # don't skip\n",
+                           "  if ! (command -v clang >/dev/null); then return 0; fi\n  sub\n"),
+        full_suite.replace("  sub # don't skip\n", "  x=$(date); return 0\n  sub\n"),
         full_suite.replace("  sub # don't skip\n", "  sub >target/sub.log\n"),
         full_suite.replace("  sub # don't skip\n", "  sub fast\n"),
-        full_suite.replace("  sub # don't skip\n",
-                           "  sub\n  blood_test native 15 1 --engine native --tag extra\n"),
-        full_suite.replace("  sub # don't skip\n",
-                           "  sub\n  blood_test extra 1 1 --engine native --tag bytes --seeds 128\n"
-                           "  blood_test extra 1 1 --engine native --tag generated --seeds 8\n"),
-        full_suite.replace("  sub # don't skip\n",
-                           "  sub\n  blood_test extra_vm 1 1 --engine vm --tag extra\n"),
-        full_suite.replace("--tag faults", "--tag faults -k narrow"),
-        full_suite.replace('case "${1:-all}"',
-                           'uncalled() {\n  blood_test extra 1 1 --engine native --tag extra\n}\ncase "${1:-all}"'),
-        full_suite.replace("--fuzz 10000", "--fuzz 100"),
-        full_suite.replace("--fuzz 10000", "--fuzz 1"),
-        full_suite.replace("native 15 1", "native 1 1"),
-        full_suite.replace("--seeds 256", "--seeds 128"),
-        full_suite.replace('"$sanitizer" 13 1', '"$sanitizer" 1 1'),
-        full_suite.replace("guard asan tsan ubsan", "${FULL:-}"),
-        full_suite.replace(loop_call, '    if [[ "$sanitizer" == tsan ]]; then sanitizer=asan; fi\n' + loop_call),
-        full_suite.replace(loop_call, "    sanitizer+=x\n" + loop_call),
-        full_suite.replace(loop_call, '    declare "sanitizer=asan"\n' + loop_call),
-        full_suite.replace(loop_call, "    printf -vsanitizer asan\n" + loop_call),
-        full_suite.replace(loop_call, '    printf "-v" sanitizer asan\n' + loop_call),
-        full_suite.replace(loop_call, '    if [[ "$sanitizer" == tsan ]]; then continue; fi\n' + loop_call),
-        full_suite.replace(loop_call, "    [[ ${#sanitizer} -gt 4 ]] || continue\n" + loop_call),
-        full_suite.replace(loop_call, "    [[ $# -gt 0 ]] || continue\n" + loop_call),
-        full_suite.replace(loop_call, loop_call + "    break\n"),
-        full_suite.replace(
-            "  for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "  done\n",
-            "  for sanitizer in guard; do\n" + loop_call + "  done\n"
-            "  for sanitizer in asan tsan ubsan; do\n" + loop_call.replace("13 1", "1 1") + "  done\n",
-        ),
+        full_suite.replace("  sub # don't skip\n", "  blood_test extra_vm 1 1 --engine vm --tag extra\n  sub\n"),
+        full_suite.replace("blood_test vm 13 1 --engine vm --skip-tag live,native\n",
+                           '[[ -n "${FULL:-}" ]] &&\n  blood_test vm 13 1 --engine vm --skip-tag live,native\n'),
+        full_suite.replace("blood_test vm 13 1 --engine vm --skip-tag live,native\n",
+                           '[[ -n "${FULL:-}" ]] && {\n  blood_test vm 13 1 --engine vm --skip-tag live,native\n}\n'),
+        full_suite.replace("blood_test fuzz 1 10000 --tag generated --fuzz 10000\n",
+                           'echo "Blood fuzz: skipped" ||\n  blood_test fuzz 1 10000 --tag generated --fuzz 10000\n'),
+        full_suite.replace(loop_call, '  if [[ "$sanitizer" == tsan ]]; then continue; fi\n' + loop_call),
+        full_suite.replace(loop_call, "  [[ ${#sanitizer} -gt 4 ]] || continue\n" + loop_call),
+        full_suite.replace(loop_call, "  [[ $# -gt 0 ]] || continue\n" + loop_call),
+        full_suite.replace(loop_call, loop_call + "  break\n"),
         full_suite.replace("engine) engine_checks; true ;;", "engine) engine_checks || true ;;"),
         full_suite.replace("  engine) engine_checks; true ;;",
                            "  en*) true ;;\n  engine) engine_checks; true ;;"),
+        full_suite.replace("  sub # don't skip\n", "").replace(
+            "  engine) engine_checks; true ;;", "  engine) engine_checks; sub ;;"),
     ):
         assert bad_script != full_suite
         rejected(blood_floor, bad_script)

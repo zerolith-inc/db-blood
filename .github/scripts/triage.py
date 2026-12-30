@@ -393,23 +393,6 @@ def evaluate_stage1(pr, files, open_prs, resolve_issue, read_base_blob=None):
             "Fill in the `## Verification` section with the exact commands you ran and observed results (or explicitly state which Linux/Nix checks you could not run locally)."
         )
 
-    protected_touched = []
-    test_rewrites = []
-    total_lines = 0
-    for f in files:
-        fname = f.get("filename") or ""
-        prev = f.get("previous_filename") or ""
-        total_lines += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
-        if is_protected_path(fname) or is_protected_path(prev):
-            protected_touched.append(fname or prev)
-        elif modifies_existing_tests(f, read_base_blob):
-            test_rewrites.append(fname or prev)
-
-    expected_file_count = int(pr.get("changed_files") or len(files))
-    effective_file_count = max(len(files), expected_file_count)
-    oversized = effective_file_count > MAX_UNAPPROVED_FILES or total_lines > MAX_UNAPPROVED_LINES
-    needs_accepted_issue = bool(protected_touched or test_rewrites or oversized)
-
     issue_nums = extract_issue_numbers(pr.get("body") or "")
     accepted_issues = []
     for num in issue_nums:
@@ -419,6 +402,23 @@ def evaluate_stage1(pr, files, open_prs, resolve_issue, read_base_blob=None):
         labels = {lbl.get("name") for lbl in (issue.get("labels") or []) if isinstance(lbl, dict)}
         if "accepted" in labels:
             accepted_issues.append(issue)
+
+    protected_touched = []
+    test_rewrites = []
+    total_lines = 0
+    for f in files:
+        fname = f.get("filename") or ""
+        prev = f.get("previous_filename") or ""
+        total_lines += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
+        if is_protected_path(fname) or is_protected_path(prev):
+            protected_touched.append(fname or prev)
+        elif not accepted_issues and modifies_existing_tests(f, read_base_blob):
+            test_rewrites.append(fname or prev)
+
+    expected_file_count = int(pr.get("changed_files") or len(files))
+    effective_file_count = max(len(files), expected_file_count)
+    oversized = effective_file_count > MAX_UNAPPROVED_FILES or total_lines > MAX_UNAPPROVED_LINES
+    needs_accepted_issue = bool(protected_touched or test_rewrites or oversized)
 
     if needs_accepted_issue and not accepted_issues:
         details = []

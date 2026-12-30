@@ -3,6 +3,7 @@ import os
 import select
 import subprocess
 import time
+import unittest
 
 import psycopg
 from psycopg import pq
@@ -178,3 +179,38 @@ def expect_sqlstate(conn, sql, code):
     if exc.sqlstate != code:
         raise AssertionError((sql, exc.sqlstate, code))
     return exc
+
+
+class Schedule(unittest.TestCase):
+    """Isolated per-test PostgreSQL schema and accounts fixture for lock/isolation schedules."""
+
+    def connect(self):
+        return psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True, prepare_threshold=None)
+
+    def client(self):
+        conn = self.connect()
+        self.addCleanup(conn.close)
+        return conn
+
+    def accounts(self, owner, clients, name, *, timeout=False):
+        schema = psycopg.sql.Identifier(name)
+        owner.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
+
+        def configure(conn):
+            conn.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
+            if timeout:
+                conn.execute("SET statement_timeout='10s'")
+            return conn
+
+        for conn in clients:
+            configure(conn)
+        owner.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
+        owner.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
+        self.session = lambda: configure(self.client())
+
+    def expect(self, conn, sql, expected):
+        self.assertEqual(sql_outcome(conn, sql), expected)
+
+    def begin(self, *clients):
+        for conn in clients:
+            conn.execute("BEGIN")

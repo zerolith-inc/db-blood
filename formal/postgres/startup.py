@@ -17,7 +17,7 @@ from psycopg.pq import TransactionStatus
 from harness.local import free_port, init_cluster
 from harness.reference import clear_pg_env
 from harness.sql import check as compare, observe, psql
-from harness.wire import (ACTIVE, FAILED, IDLE, NESTED, NO_TX, complete, query as query_frame,
+from harness.wire import (ACTIVE, FAILED, IDLE, NESTED, NO_TX, WireSession, complete, query as query_frame,
                           receive, startup as packet, status)
 
 check_mutations = runpy.run_path(str(Path(__file__).with_name("simple_frames.py")))["check_mutations"]
@@ -217,26 +217,16 @@ def jdbc_startup(port, passfile, *, local=False):
         for name in ("first", "peer"):
             conn = stack.enter_context(psycopg.connect(**params, application_name=name, autocommit=True))
             actual[name] = conn.info.parameter_status("application_name")
-            sock = stack.enter_context(socket.socket(fileno=os.dup(conn.pgconn.socket)))
-            sock.settimeout(5)
-            sessions[name] = conn, sock, stack.enter_context(sock.makefile("rb"))
+            sessions[name] = conn, stack.enter_context(WireSession.borrowed(conn.pgconn))
         reply = subprocess.check_output(["jdbc-startup", str(port)], text=True, timeout=20,
                                         env=dict(os.environ, PGPASSFILE=str(passfile)))
         actual["pgJDBC"] = reply.splitlines()
 
-        def query(session, stage, sql):
-            _, sock, reader = sessions[session]
-            sock.sendall(query_frame(sql))
-            response = []
-            while not response or response[-1][0] != b"Z":
-                response.append(receive(reader))
-            actual[stage] = response
-
         for session, stage, sql, _ in SETTINGS + BOUNDARIES:
-            query(session, stage, sql)
-        for conn, _, reader in sessions.values():
+            actual[stage] = sessions[session][1].until_ready(query_frame(sql))
+        for conn, wire_session in sessions.values():
             conn.close()
-            if reader.read(1):
+            if wire_session.reader.read(1):
                 raise AssertionError("trailing frame after SET")
 
     # Diagnose the former compatibility gaps, including their recovery
