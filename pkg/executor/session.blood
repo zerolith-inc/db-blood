@@ -83,6 +83,9 @@ priv fn allows_recovery(item: parser.Located) -> bool {
 priv enum Binding { Deferred, Reads(Vec<str>), Scan { table: str, path: Path }, NoRows, Insert(u64), Modify(u32) }
 
 priv struct Pending {
+    // SQL PREPARE stores a nested query with the enclosing batch's text.
+    // Only wire statements have an exact text key for syntax reuse.
+    nested: bool = false,
     advisory: Vec<Option<str>> = [],
     binding: Binding = .Deferred,
     phase: Phase = .Simple,
@@ -97,6 +100,18 @@ priv struct Pending {
     syncing: bool = false,
     // COPY FROM STDIN first collects its input without a statement open.
     receiving: bool = false, input: Option<Vec<u8>> = .None,
+}
+
+// Recycle one immutable parse tree after dispatch. It contains neither
+// values nor schema bindings. A live portal always owns its own tree.
+priv struct Syntax { sql: str, source: Option<str>, statements: Vec<parser.Located> }
+
+priv fn take_syntax(mut slot: Option<Syntax>, sql: str, source: Option<str>) -> Option<Vec<parser.Located>> {
+    if slot is .Some(cached) && cached.sql == sql && cached.source == source {
+        let .Some(hit) = std.mem.replace(mut slot, .None) else { return .None }
+        return .Some(move hit.statements)
+    }
+    .None
 }
 
 priv struct Prepared { path: Vec<str> = [], dependencies: Vec<(str,Vec<u8>)> = [], batch: Pending, description: Output }
@@ -140,6 +155,7 @@ pub struct Session {
     priv pending: Option<Pending>,
     priv current_values: Map<u32,i64> = Map.new(),
     priv decoded: SchemaCache = .{},
+    priv syntax: Option<Syntax> = .None,
     priv prepared: Map<str, Prepared> = Map.new(),
     priv cursors: Map<str, SqlCursor> = Map.new(),
     priv portals: Map<str, Portal> = Map.new(),
@@ -433,8 +449,11 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, input_co
         response.parameter_types = .Some(move types)
         return response
     }
-    let batch = plan.batch.clone()
-    batch.phase = .Describe
+    let cached: Option<Vec<parser.Located>> = if plan.batch.nested { .None }
+        else { take_syntax(mut s.syntax, plan.batch.sql, .Some(statement.clone())) }
+    let batch = Pending { sql: plan.batch.sql.clone(), statement: statement.clone(), nested: plan.batch.nested,
+        statements: cached ?? plan.batch.statements.clone(), params: plan.batch.params.clone(),
+        temporary: plan.batch.temporary, path: plan.batch.path.clone(), at: 0, phase: .Describe }
     if input_codes is .Some(codes) {
         batch.phase = .Bind(inputs.formats.len())
         // Bind can fail before run_statements checks the target. Admit the
@@ -642,7 +661,8 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
         recheck_target(mut s, mut e, now, false)?
         return s.protocol_error(mut e, "0A000", .Query)?
     }
-    let statements = match try parser.located(sql) {
+    let cached: Option<Vec<parser.Located>> = if phase == .Simple { take_syntax(mut s.syntax, sql, .None) } else { .None }
+    let statements = cached ?? match try parser.located(sql) {
         .Ok(batch) => batch,
         .Err(error) => {
             reject(mut s, mut e, phase == .Parse)?
@@ -796,14 +816,24 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             // No statement will finish the implicit analysis transaction.
             if batch.phase == .Simple && s.state == .Idle { abort_unit(mut s, mut e)? }
             results.push(.Empty)
-        } else { run_statements(mut s, mut e, fixed, mut batch, mut results)? }
+        } else {
+            // Borrow the tree across dispatch without aliasing mutable
+            // execution state. A wait transfers ownership to the retry.
+            let tree = std.mem.replace(mut batch.statements, [])
+            run_statements(mut s, mut e, fixed, tree, mut batch, mut results)?
+            if std.mem.replace(mut s.pending, .None) is .Some(wait) {
+                wait.statements = move tree
+                s.pending = .Some(move wait)
+            } else { batch.statements = move tree }
+        }
         if analyzing(batch.phase) && s.pending.is_none() && !(results[0] is .Failure(_)) {
             if batch.phase == .Parse {
                 if !batch.statements.is_empty() && (batch.params.types.contains(0) || !batch.params.sparse.is_empty()) {
                     return s.protocol_error(mut e, "42P18")?
                 }
                 if s.prepared.contains(batch.statement) { return s.protocol_error(mut e, "42P05")? }
-                s.prepared.insert(batch.statement.clone(), .{ batch: batch.clone(), description: results[0].clone() })
+                let saved = std.mem.replace(mut batch, .{ sql: "", statements: [], path: .None, at: 0, phase: .Parse })
+                s.prepared.insert(saved.statement.clone(), .{ batch: move saved, description: results[0].clone() })
             } else {
                 let .Some(plan) = s.prepared.get_view(batch.statement) else { fail transactions.Error.Invalid }
                 if !same_result(plan.description, results[0]) { return s.protocol_error(mut e, "0A000")? }
@@ -854,6 +884,13 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     attach_prefix(mut response, mut batch.fetch, batch.phase != .Simple)
     // The first Execute can finish in resume_at after a write lock wait.
     if batch.phase == .Execute { finish_fetch(mut s, batch.portal, mut response, mut batch.fetch)? }
+    // Limit retained syntax per idle connection, especially after a large
+    // literal or IN list. All catalog lookups and permissions run again.
+    if !batch.nested && !response.waiting && (batch.phase == .Simple || batch.phase == .Execute) && batch.sql.len() <= 4096 &&
+        batch.statements.len() == 1 && (batch.statements[0].statement is .Select { .. } || batch.statements[0].statement is .Catalog(_)) {
+        let source: Option<str> = if batch.phase == .Execute { .Some(batch.statement.clone()) } else { .None }
+        s.syntax = .Some(.{ source, sql: std.mem.replace(mut batch.sql, ""), statements: std.mem.replace(mut batch.statements, []) })
+    }
     response
 }
 
@@ -925,11 +962,11 @@ priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: 
     }
 }
 
-priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut batch: Pending,
+priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, statements: [parser.Located], mut batch: Pending,
     mut results: Vec<Output>)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    for i in batch.at..batch.statements.len() {
+    for i in batch.at..statements.len() {
         let now = seconds(fixed)
         observe_dispatch(mut s, mut e, now)?
         if batch.completing is .Some(output) {
@@ -943,7 +980,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         batch.fetch.time_zone = session_zone(s)
         batch.params.time_zone = session_zone(s)
         e.limit_time(s.until)
-        let located = batch.statements[i].clone()
+        let located = statements[i]
         if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         let historical = s.target is .Historical(_, _)
         let locking = located.locking.is_some() && (historical || located.at.update_lock.is_some())
@@ -1072,7 +1109,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 reset_all(mut s)
                 .Some(.Command("RESET"))
             } else if stmt is .DiscardAll {
-                if s.state != .Idle || batch.statements.len() != 1 || s.executed { fail Diagnostic { code: "25001" } }
+                if s.state != .Idle || statements.len() != 1 || s.executed { fail Diagnostic { code: "25001" } }
                 reset_all(mut s, true)
                 s.temporary = transactions.Temporary.new()
                 e.attach_temporary(s.tx, s.temporary)?
@@ -1105,7 +1142,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Some(.Rows { tag: if analyzing(batch.phase) { "" } else { "SHOW" },
                     fields: [.{ name: label, oid: 25 }], rows, path: .Heap })
             } else if stmt is .Set { name, value, local, reset } {
-                if local && s.state is .Idle && batch.statements.len() == 1 && message_level(s) != "error" {
+                if local && s.state is .Idle && statements.len() == 1 && message_level(s) != "error" {
                     results.push(.Warning(.LocalOutside))
                 }
                 if name == "role" || name == "session_authorization" {
@@ -1113,7 +1150,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 } else { .Some(assign_setting(mut s, name, value, local, reset)?) }
             } else if stmt is .DeclareCursor(name, options, query) {
                 let hold = (options & 32) != 0
-                if !hold && s.state == .Idle && batch.statements.len() == 1 { fail Diagnostic { code: "25P01" } }
+                if !hold && s.state == .Idle && statements.len() == 1 { fail Diagnostic { code: "25P01" } }
                 if s.cursors.contains(name) || s.portals.contains(name) { fail Diagnostic { code: "42P03" } }
                 let .Some(sources) = read_sources(mut e, s, query, .Simple, mut batch.binding)? else { fail transactions.Error.Waiting }
                 e.start_at(s.tx, now)?
@@ -1146,7 +1183,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                     dependencies.push((source.name.clone(),definition))
                 }
                 e.end_statement(s.tx)?
-                let prepared = Pending { statement: id.clone(), params, statements: [plan], sql: batch.sql.clone(), at: 0, path: .None, phase: .Parse }
+                let prepared = Pending { nested: true, statement: id.clone(), params, statements: [plan], sql: batch.sql.clone(), at: 0, path: .None, phase: .Parse }
                 s.prepared.insert(id.clone(), .{ batch: prepared, description, path: search_path(s), dependencies })
                 .Some(.Command("PREPARE"))
             } else if stmt is .Execute(id, args) {
@@ -1261,7 +1298,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         if batch.phase == .Execute {
             s.executed = true
-        } else if batch.phase == .Simple && s.state is .Idle && i + 1 == batch.statements.len() {
+        } else if batch.phase == .Simple && s.state is .Idle && i + 1 == statements.len() {
             // The last statement is only complete after implicit commit.
             let end = seconds(fixed)
             if !s.settings.refs.pending.is_empty() {
