@@ -54,6 +54,23 @@ The writer checks its selected files before append, after WAL sync and before ac
 
 At this stage, reclamation runs at explicit checkpoints. Retained data and timestamps for all versions reside in memory, and checkpoints serialize other operations. These tests exclude automatic reclamation, dynamic retention changes, concurrent transactions, SQL, replication, and physical power loss.
 
+## Cost of updating an integer beside a large text value
+
+The [paired release measurements](https://github.com/zerolith-inc/db/issues/198#issuecomment-8235409349) compare `f0082055` and the storage change in `34d96080` on the same i5-12400 and NVMe/ext4 volume with Blood 0.0.28. A single Simple Query client updated one row in `(k int PRIMARY KEY, v int, payload text)` over loopback. After one warmup, each trial committed 32 increments of `v` at `k=1` with local durability enabled. The replacement control alternated seed-35 and seed-36 text, or empty and one byte for the narrow row. PostgreSQL 18.7 used fsync and synchronous commit. The table gives median WAL bytes per commit across seven alternating pairs, using file growth for Zerolith and insert LSN distance for PostgreSQL.
+
+| Payload | Changed columns | Base | Shared | PostgreSQL |
+|---|---|---:|---:|---:|
+| 0 | v | 187 | 187 | 112 |
+| 4096 | v | 4289 | 188 | 168.75 |
+| 65536 | v | 65731 | 190 | 168.75 |
+| 0 | v + payload | 187.5 | 187.5 | 120 |
+| 4096 | v + payload | 4289 | 4289 | 4862.25 |
+| 65536 | v + payload | 65731 | 65731 | 72236 |
+
+The table names include the decimal width. With the same table name (`items`), both wide rows used 182 bytes per increment. In the separate syscall trace, 32 hot reads made zero file reads on both builds at every width. Each set of 32 commits made 32 fdatasync and 64 fsync calls on both builds. A shared lookup follows one direct reference and copies the requested value. Comparing or returning the complete row still takes time proportional to its size. These measurements exclude checkpoint writes. Host load varied too much to infer a latency improvement.
+
+The [SQL regression](../pkg/executor/shared_value_tests.blood) limits 32 increments to 8,192 WAL bytes and checks full SQL values, logical diffs and a charge of 51 bytes plus payload length. The [worker image regression](../pkg/branches/shared_image_tests.blood) limits the four revisions after the base to 66,560 payload bytes including one new 64 KiB literal. Expanding them individually took 262,144 bytes. It also checks historical lookups and scans through chunk merges.
+
 ## Additional checks for history reclamation
 
 In addition to the 14 fixed steps, `nix develop -c tools/verify branches` runs two more checks.
