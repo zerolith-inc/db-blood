@@ -4,8 +4,8 @@ namespace branches
 // worker tasks. Workers never mutate Catalog or share mutable BlockCache state.
 pub struct ReadImage {
     priv database: types.DatabaseId,
-    priv version: u64,
-    priv live_generation: u64,
+    priv root: str,
+    priv runs: Map<u64, (u64, u64)>,
     priv catalog: Catalog,
 }
 
@@ -37,11 +37,21 @@ pub fn Database.shared_read_image(mut db: Database, reader: u64) -> (u64, std.sy
         }
         release_read_image(move shared)
     }
+    let .Local(log) = db.journal else { fail Error.Invalid }
+    let runs: Map<u64, (u64, u64)> = Map.new()
+    let live = log.live_runs() ?? fail Error.Unavailable
+    if !live.is_empty() {
+        let sizes = log.usage() ?? fail Error.Unavailable
+        for i in 0..live.len() {
+            let (origin, id) = live[i]
+            if id != sizes.blocks[i].0 { fail Error.Corrupt }
+            runs.insert(id, (origin, sizes.blocks[i].1))
+        }
+    }
     let built = std.sync.Shared.new(ReadImage {
         database: db.database,
-        version: ver,
-        live_generation: gen,
-        catalog: indexed(db.catalog.clone()),
+        root: log.run_root(), runs: move runs,
+        catalog: db.catalog.clone(),
     })
     let out = built.share()
     let prev = std.mem.replace(mut db.read_cache, .Some((ver, gen, move built)))
@@ -49,14 +59,181 @@ pub fn Database.shared_read_image(mut db: Database, reader: u64) -> (u64, std.sy
     (cut, move out)
 }
 
-pub fn ReadImage.get_at(image: ReadImage, cut: u64, key: Vec<u8>) -> Option<Vec<u8>> {
-    get(image.catalog, cut, key)
+// SQL evaluation is pure with respect to storage. Record the exact cold
+// revisions it consumed, then validate them against the installed files
+// before releasing any result. This keeps Fs out of Engine.get/scan and
+// avoids reading discarded rows, including those beyond a reverse LIMIT.
+pub struct ReadChecks {
+    priv hits: Vec<Revision> = [],
+    priv headers: Set<u64> = Set.new(),
+    priv misses: Vec<(u64, Vec<u8>)> = [],
 }
 
-pub fn ReadImage.origin_at(image: ReadImage, cut: u64, key: Vec<u8>) -> Option<(u64, Vec<u8>)> {
-    visible_value(image.catalog, cut, key)
+pub struct ReadCache {
+    priv headers: Map<(u64, u64), ColdRun> = Map.new(),
+    priv blocks: storage.BlockCache,
 }
 
-pub fn ReadImage.scan_at(image: ReadImage, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>) -> Vec<types.Change> {
-    merged(image.catalog, cut, lower, upper, [])
+priv fn remember_cold(image: ReadImage, mut checks: ReadChecks, hit: Revision) {
+    if !image.runs.is_empty() && image.runs.contains(image.catalog.nodes[hit.node].id) {
+        checks.hits.push(hit)
+    }
 }
+
+pub fn ReadImage.origin_at(image: ReadImage, cut: u64, key: Vec<u8>, mut checks: ReadChecks) -> Option<(u64, Vec<u8>)> {
+    let found = revision(image.catalog, cut, key)
+    // Even an absent point must authenticate the run's fences and Bloom
+    // filter. Visit only candidates preceding the winning revision.
+    if !image.runs.is_empty() {
+        let at = cut
+        while at != 0 {
+            let branch = image.catalog.nodes[node_index(image.catalog, at)].branch
+            let line = image.catalog.index.branches.get_view(branch)?
+            let i = line.frozen.len()
+            while i > 0 {
+                i -= 1
+                let slot = line.frozen[i].node
+                let id = image.catalog.nodes[slot].id
+                if found is .Some(hit) && id <= image.catalog.nodes[hit.node].id { break }
+                if id <= at && image.runs.contains(id) { checks.misses.push((slot, key.clone())) }
+            }
+            if found is .Some(hit) && image.catalog.nodes[hit.node].branch == branch { break }
+            at = parent_cut(image.catalog, branch)
+        }
+    }
+    let hit = found?
+    remember_cold(image, mut checks, hit)
+    let node = image.catalog.nodes[hit.node]
+    .Some((node.branch, row_value(node, hit.row)?))
+}
+
+pub fn ReadImage.get_at(image: ReadImage, cut: u64, key: Vec<u8>, mut checks: ReadChecks) -> Option<Vec<u8>> {
+    let (_, value) = image.origin_at(cut, key, mut checks)?
+    .Some(move value)
+}
+
+pub fn ReadImage.scan_at(image: ReadImage, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    mut checks: ReadChecks, cancelled: std.sync.Atomic<bool>) -> Vec<types.Change> fails { Error } {
+    image.scan_bounded_at(cut, lower, upper, std.u64.MAX, false, mut checks, cancelled)?
+}
+
+pub fn ReadImage.scan_bounded_at(image: ReadImage, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool, mut checks: ReadChecks, cancelled: std.sync.Atomic<bool>)
+    -> Vec<types.Change> fails { Error } {
+    if limit == 0 { return [] }
+    let c = image.catalog
+    let inspected = 0u64
+    let layers = scan_layers(c, cut, lower, upper, [], reverse, mut inspected)
+    if !image.runs.is_empty() {
+        for layer in layers {
+            if layer.source is .Frozen { node, .. } && image.runs.contains(c.nodes[node].id) {
+                let _ = checks.headers.insert(node)
+            }
+        }
+    }
+    let rows: Vec<types.Change> = []
+    while scan_winner(c, [], layers, reverse) is .Some((_, hit)) {
+        if cancelled.load(.Relaxed) { fail Error.Invalid }
+        remember_cold(image, mut checks, hit)
+        let node = c.nodes[hit.node]
+        if row_value(node, hit.row) is .Some(value) {
+            rows.push(.{ key: node.changes[hit.row].key.clone(), value: .Some(move value) })
+            if rows.len() == limit { break }
+        }
+        advance_layers(mut layers, c, [], hit, lower, upper, reverse, mut inspected)
+    }
+    move rows
+}
+
+priv fn image_range(image: ReadImage, header: (u64,u64), size: u64, offset: u64, length: u64)
+    -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if offset > size || length > size - offset { fail Error.Corrupt }
+    let (origin,id) = header
+    let fd = std.sys.Fs.open("${image.root}/run2-$origin-$id", .ReadNonBlockNoFollow) ?? fail Error.Unavailable
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail Error.Unavailable
+    if stat.kind != .File || stat.len != size { fail Error.Corrupt }
+    std.sys.Fs.read_exact_at(fd, offset, length) ?? fail Error.Unavailable
+}
+
+priv fn image_header(image: ReadImage, mut cache: ReadCache, slot: u64) -> ((u64, u64), u64)
+    needs { std.sys.Fs } fails { Error } {
+    let node = image.catalog.nodes[slot]
+    let .Some((origin, size)) = image.runs.lookup(node.id) else { fail Error.Corrupt }
+    let header = (origin, node.id)
+    if !cache.headers.contains(header) {
+        let run = open_cold_run(node.id, size) { off, len => image_range(image, header, size, off, len)? }?
+        let .Some(line) = image.catalog.index.branches.get_view(node.branch) else { fail Error.Corrupt }
+        let matches = for frozen in line.frozen {
+            if frozen.node == slot { break matches_authenticated_run(run, node, frozen.index) }
+        } else { matches_authenticated_run(run, node, build_frozen_index(node)) }
+        if !matches { fail Error.Corrupt }
+        if cache.headers.len() >= 128 { cache.headers.clear() }
+        cache.headers.insert(header, move run)
+    }
+    (header, size)
+}
+
+priv fn check_image_row(image: ReadImage, mut cache: ReadCache, mut window: ColdWindow, hit: Revision)
+    needs { std.sys.Fs } fails { Error } {
+    let node = image.catalog.nodes[hit.node]
+    let (header, size) = image_header(image, mut cache, hit.node)?
+    let origin = header.0
+    let .Some(run) = cache.headers.get_view(header) else { fail Error.Corrupt }
+    let .Indexed(idx) = run else { return }
+    let key = node.changes[hit.row].key
+    if window.header != .Some(header) || hit.row < window.first || hit.row >= window.first + window.rows.len() {
+        let b = idx.index.block_for(key) ?? fail Error.Corrupt
+        let block = idx.index.blocks[b]
+        let cache_key = storage.BlockCacheKey { database: image.database.bytes.to_vec(), origin, run_id: node.id,
+            offset: block.offset, length: block.length }
+        window.rows = cache.blocks.load_block(cache_key, block, idx.index.value_bytes, commit.MAX_ENTRY_SIZE) { off,len =>
+            image_range(image, header, size, idx.data_base + off, len)?
+        }? ?? fail Error.Corrupt
+        window.header = .Some(header)
+        window.first = block.row
+    }
+    if hit.row < window.first || hit.row >= window.first + window.rows.len() { fail Error.Corrupt }
+    let row = window.rows[hit.row - window.first]
+    if row.key != key { fail Error.Corrupt }
+    if row.value is .External { offset, length, crc } {
+        let _ = fetch_verified_external(idx.payload_base, offset, length, crc) { off,len =>
+            image_range(image, header, size, off, len)?
+        }?
+    }
+}
+
+pub fn ReadImage.verify(image: ReadImage, checks: ReadChecks, mut cache: ReadCache, cancelled: std.sync.Atomic<bool>)
+    needs { std.sys.Fs } fails { Error } {
+    if image.runs.is_empty() { return }
+    for slot in checks.headers.items_view() { let _ = image_header(image, mut cache, slot)? }
+    for (slot, key) in checks.misses {
+        if cancelled.load(.Relaxed) { fail Error.Invalid }
+        let (header, size) = image_header(image, mut cache, slot)?
+        let .Some(run) = cache.headers.get_view(header) else { fail Error.Corrupt }
+        let found = get_cold_run(image.database, header.0, run, key, mut cache.blocks) { off, len =>
+            image_range(image, header, size, off, len)?
+        }?
+        if found.is_some() { fail Error.Corrupt }
+    }
+    let window = ColdWindow {}
+    for hit in checks.hits {
+        if cancelled.load(.Relaxed) { fail Error.Invalid }
+        check_image_row(image, mut cache, mut window, hit)?
+    }
+}
+
+// A worker has no journal handle or admission authority. Its only data
+// path is the immutable image obtained from the reactor.
+pub fn Database.read_worker() -> Database {
+    let db = restored(.{ bytes: [0; 16] }, .InFlight, initial(), 0)
+    db.ready = false
+    move db
+}
+
+pub fn Database.worker_only(db: Database) -> bool { !db.ready && db.journal is .InFlight }
+
+pub fn worker_access(branch: u64) -> Access { .{ instance: 0, target: branch, at: .None } }
+
+pub fn ReadChecks.new() -> ReadChecks { .{} }
+pub fn ReadCache.new() -> ReadCache { .{ blocks: storage.BlockCache.new() } }

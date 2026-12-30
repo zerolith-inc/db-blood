@@ -1,0 +1,210 @@
+namespace zerolith
+
+priv fn read_client(pid: u32, sql: str) -> Client {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(['Q'])
+    input.push_u32_be((sql.len() + 5).to_u32())
+    input.push_bytes(std.bytes.of_str(sql))
+    input.push_bytes([0])
+    .{ pid, fd: -1, conn_gen: std.sync.next_unique_id(), login: pgwire.Handshake.new(),
+        session: executor.Session.new(0), input: move input, output: std.bytes.Bytes.new(), queued: 1, until: 0 }
+}
+
+@tag("native")
+test "parallel read holds DDL until cancellation, drops stale completions and disconnect releases a reader" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let owner = executor.Session.new(0)
+        let _ = owner.query(mut e, 0, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT INTO t VALUES(1,10),(2,20)")?
+        let (lane, fast, scans, replies) = open_read_lane(false, true)
+        defer release_read_lane(move lane, move fast, move scans, move replies, mut e)
+        let a = read_client(1, "SELECT sum(v) FROM t")
+        let b = read_client(2, "SELECT id FROM t WHERE id=1")
+        assert dispatch_read(mut lane, fast, scans, mut a, mut e, 0, true)
+        assert dispatch_read(mut lane, fast, scans, mut b, mut e, 0, true)
+        assert a.query is .Reading(1) && b.query is .Reading(1)
+        let scan = scans.recv()?
+        defer discard_read(move scan)
+        let waiter = owner.query(mut e, 0, "ALTER TABLE t ADD COLUMN extra int")?
+        assert waiter.waiting
+        assert cancel_inflight_read(mut lane, mut a, mut e, 1)?
+        assert (scan.cancel.with { flag => flag.load(.Acquire) })
+        assert !forget_read(mut lane, scan.id, false)
+        assert sqlstate_of(decode_wire_frames(a.output.view_of().to_vec())?) == .Some("57014")
+        assert owner.lock_blocked(e)
+        on_client_closed_read(mut lane, b.pid, b.conn_gen, mut e)
+        b.session.disconnect(mut e)?
+        assert !owner.lock_blocked(e)
+        assert owner.resume(mut e, 0)?.results == [.Command("ALTER TABLE")]
+        let .Rows { rows, .. } = a.session.query(mut e, 0, "SELECT id FROM t WHERE id=1")?.results[0]
+            else { fail NotFound {} }
+        assert rows == [[.Some("1")]]
+    }
+}
+
+@tag("native")
+test "parallel read executes a fixed cut while another session commits and honors a queued exclusive lock" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let owner = executor.Session.new(0)
+        let s = executor.Session.new(0)
+        let _ = owner.query(mut e, 0, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT INTO t VALUES(1,10),(2,20)")?
+        let sql = "SELECT sum(v) FROM t"
+        let plan = s.plan_read(sql) ?? fail NotFound {}
+        let .Some((cut, image)) = s.pin_read(mut e, mut plan)? else { fail NotFound {} }
+        defer branches.release_read_image(move image)
+        let q = s.take_read(move plan)?
+        let _ = owner.query(mut e, 0, "UPDATE t SET v=90 WHERE id=1")?
+        let worker = transactions.Engine.read_worker()
+        defer transactions.Engine.close(move worker)
+        let cache = branches.ReadCache.new()
+        let result = worker.run_read(0, cut, image.share(), std.sync.Shared.new_atomic(false), mut cache) { mut w, tx =>
+            q.execute(mut w, 0, tx)
+        }?
+        let .Rows { rows, .. } = result.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("30")]]
+        s.finish_read(mut e, move q)?
+        assert owner.query(mut e, 0, "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE")?.state is .InTrans
+        let retry = s.plan_read(sql) ?? fail NotFound {}
+        if s.pin_read(mut e, mut retry)? is .Some((_, other)) {
+            branches.release_read_image(move other)
+            fail NotFound {}
+        }
+        assert s.lock_blocked(e)
+        let _ = owner.query(mut e, 0, "ROLLBACK")?
+        let .Rows { rows: latest, .. } = s.resume(mut e, 0)?.results[0] else { fail NotFound {} }
+        assert latest == [[.Some("110")]]
+    }
+}
+
+@tag("native")
+test "parallel reads verify checkpoint blocks, reverse limits and external payloads" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = branches.Database.open("data", .Create, .{ bytes: [2; 16] })?
+        defer branches.Database.close(move db)
+        let changes: Vec<types.Change> = []
+        for i in 0..128u64 {
+            changes.push(.{ key: [i.to_u8()], value: .Some(Vec.filled(if i == 1 { 1024u64 } else { 64u64 }, i.to_u8())) })
+        }
+        let _ = db.apply(1, .Write { branch: 0, changes: move changes })?
+        let _ = db.apply(90000, .Checkpoint)?
+        let reader = db.acquire(90000, .Branch { id: 0, at: .Head })?
+        let (cut, image) = db.shared_read_image(reader)?
+        defer branches.release_read_image(move image)
+        let cache = branches.ReadCache.new()
+        let checks = branches.ReadChecks.new()
+        let flag = std.sync.Atomic.new(false)
+        assert (image.with { im => im.get_at(cut, [1], mut checks) }) == .Some(Vec.filled(1024, 1u8))
+        for reverse in [false, true] {
+            let expected = db.scan_cold_bounded(reader, [1], .Some([99]), 5, reverse)?
+            let result = image.with { im => try im.scan_bounded_at(cut, [1], .Some([99]), 5, reverse, mut checks, flag) }
+            assert result? == expected
+        }
+        let valid = image.with { im => try im.verify(checks, mut cache, flag) }
+        valid?
+        let file = "data/run2-1-1"
+        let bytes = std.sys.Fs.read(file)?
+        assert std.bytes.eq(bytes[8..12], "ZBS1")
+        bytes[bytes.len()-5] ^= 1
+        std.sys.Fs.write(file, bytes)?
+        let fresh = branches.ReadCache.new()
+        assert (image.with { im => try im.verify(checks, mut fresh, flag) }) is .Err(.Corrupt)
+        flag.store(true, .Release)
+        assert (image.with { im => try im.scan_at(cut, [], .None, mut checks, flag) }) is .Err(.Invalid)
+        db.finish(reader)?
+    }
+}
+
+@tag("native")
+test "parallel admission rejects locking, modifying, session and temporary operations" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let s = executor.Session.new(0)
+        for sql in ["SELECT id FROM t FOR UPDATE", "SELECT id FROM t FOR SHARE", "SELECT id FROM t; SELECT 2",
+            "SELECT nextval('x') FROM t", "SELECT setval('x', 1) FROM t", "SELECT currval('x') FROM t",
+            "SELECT lastval() FROM t", "SELECT pg_advisory_lock(1) FROM t", "SELECT set_config('a','b',false) FROM t",
+            "WITH x AS (DELETE FROM t RETURNING id) SELECT id FROM x", "SELECT * INTO x FROM t", "SET ROLE x", "RESET ALL"] {
+            assert s.plan_read(sql).is_none()
+        }
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let _ = s.query(mut e, 0, "BEGIN")?
+        assert s.plan_read("SELECT id FROM t").is_none()
+        let _ = s.query(mut e, 0, "ROLLBACK; CREATE TEMP TABLE t(id int)")?
+        assert s.plan_read("SELECT id FROM t").is_none()
+    }
+}
+
+@tag("native")
+test "reserved worker returns a point reply while a scan remains queued" {
+    provide { runtime.Live, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = transactions.Engine.new(branches.Database.open(path, .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let a = read_client(1, "SELECT id+0 FROM t ORDER BY id LIMIT 5")
+        let b = read_client(2, "SELECT id FROM t WHERE id=1")
+        let _ = b.session.query(mut e, 0, "CREATE TABLE t(id int PRIMARY KEY); INSERT INTO t VALUES(1),(2)")?
+        let _ = b.session.query(mut e, 0, "SELECT id FROM t WHERE id=1")?
+        let (lane, fast, scans, replies) = open_read_lane(false, true)
+        defer release_read_lane(move lane, move fast, move scans, move replies, mut e)
+        assert dispatch_read(mut lane, fast, scans, mut a, mut e, 0, true)
+        assert dispatch_read(mut lane, fast, scans, mut b, mut e, 0, true)
+        assert lane.scans == 1 && lane.outstanding == 2
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let waker = std.sys.Poller.waker(mut poll, .{ raw: WAL_WAKE_TOKEN })?
+        defer std.sys.Waker.release(move waker)
+        stop_read_lane(fast, scans)
+        run_read_worker(read_worker_context(lane, 0), waker, fast, scans, replies)
+        let .Ok(r) = replies.try_recv() else { fail NotFound {} }
+        assert !r.scan && r.id.pid == b.pid && forget_read(mut lane, r.id, false)
+        let frames = decode_wire_frames(r.bytes)?
+        assert frames.len() == 4 && frames[1] == ('D', [0,1,0,0,0,1,'1']) && frames[3] == ('Z', ['I'])
+        b.session.finish_read(mut e, r.query.take())?
+        assert a.query is .Reading(1) && cancel_inflight_read(mut lane, mut a, mut e, 1)?
+        run_read_worker(read_worker_context(lane, 1), waker, fast, scans, replies)
+        let .Ok(stale) = replies.try_recv() else { fail NotFound {} }
+        assert stale.bytes.is_empty() && !forget_read(mut lane, stale.id, false)
+    }
+}
+
+@tag("native")
+test "cold inline runs authenticate absent keys and empty ranges" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = branches.Database.open("data", .Create, .{ bytes: [2; 16] })?
+        defer branches.Database.close(move db)
+        let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] })?
+        let _ = db.apply(90000, .Checkpoint)?
+        let reader = db.acquire(90000, .Branch { id: 0, at: .Head })?
+        let (cut, image) = db.shared_read_image(reader)?
+        defer branches.release_read_image(move image)
+        let cache = branches.ReadCache.new()
+        let checks = branches.ReadChecks.new()
+        let flag = std.sync.Atomic.new(false)
+        assert (image.with { im => im.origin_at(cut, [1], mut checks) }) == .Some((0u64, [2u8]))
+        let valid = image.with { im => try im.verify(checks, mut cache, flag) }
+        valid?
+        let bytes = std.sys.Fs.read("data/run2-1-1")?
+        assert std.bytes.eq(bytes[8..12], "ZBS0")
+        bytes[8] ^= 1
+        std.sys.Fs.write("data/run2-1-1", bytes)?
+        let fresh = branches.ReadCache.new()
+        let miss = branches.ReadChecks.new()
+        assert (image.with { im => im.get_at(cut, [99], mut miss) }).is_none()
+        assert (image.with { im => try im.verify(miss, mut fresh, flag) }) is .Err(.Corrupt)
+        let empty = branches.ReadChecks.new()
+        let rows = image.with { im => try im.scan_at(cut, [99], .None, mut empty, flag) }
+        assert rows?.is_empty()
+        assert (image.with { im => try im.verify(empty, mut fresh, flag) }) is .Err(.Corrupt)
+        db.finish(reader)?
+    }
+}
