@@ -3,9 +3,10 @@ namespace parser
 // Types that a column stores without a key kind of their own.
 priv fn stored_type(name: str) -> Option<u32> {
     match name {
-        "int2" => .Some(21), "float4" => .Some(700), "float8" => .Some(701), "bpchar" => .Some(1042), "date" => .Some(1082),
-        "time" => .Some(1083), "timestamp" => .Some(1114), "timestamptz" => .Some(1184), "interval" => .Some(1186),
-        "uuid" => .Some(2950), "jsonb" => .Some(3802), _ => .None,
+        "int2" => .Some(21), "oid" => .Some(26), "lseg" => .Some(601), "path" => .Some(602),
+        "float4" => .Some(700), "float8" => .Some(701), "macaddr" => .Some(829), "bpchar" => .Some(1042),
+        "date" => .Some(1082), "time" => .Some(1083), "timestamp" => .Some(1114), "timestamptz" => .Some(1184),
+        "interval" => .Some(1186), "uuid" => .Some(2950), "jsonb" => .Some(3802), _ => .None,
     }
 }
 
@@ -74,7 +75,7 @@ priv fn column_type(ty: std.json.DocNode) -> Column fails { NotFound } {
     }
     if stored_type(name) is .Some(oid) {
         if !mods.is_empty() && ((oid != 1083 && oid != 1114 && oid != 1184) || mods[0] < 0 || mods[0] > 6) { fail NotFound {} }
-        return .{ name: "", kind: if oid == 21 { .Int4 } else { .Text }, stored_oid: oid,
+        return .{ name: "", kind: if oid == 26 { .Bigint } else if oid == 21 { .Int4 } else { .Text }, stored_oid: oid,
             precision: if mods.is_empty() { -1 } else { mods[0] }, array }
     }
     if !mods.is_empty() { fail NotFound {} }
@@ -316,13 +317,31 @@ priv fn maintenance(node: std.json.DocNode, mut at: Locations) -> Statement fail
     .Maintenance(cmd)
 }
 
+priv fn execute_stmt(plan: std.json.DocNode) -> Statement fails { NotFound } {
+    fields(plan, ["name", "params"])?
+    let args: Vec<Literal> = []
+    if plan.get("params") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let value = if (try literal(item)) is .Ok(lit) { lit } else { Literal.Expression(item.encode()) }
+            args.push(move value)
+        }
+    }
+    .Execute(text(plan, "name")?, args)
+}
+
 priv fn table_key(rule: std.json.DocNode) -> TableKey fails { NotFound } {
-    fields(rule, ["contype", "keys", "conname", "nulls_not_distinct", "deferrable", "initdeferred", "location"])?
+    fields(rule, ["contype", "keys", "including", "conname", "nulls_not_distinct", "deferrable", "initdeferred", "location"])?
     let kind = text(rule, "contype")?
     let primary = kind == "CONSTR_PRIMARY"
     if (!primary && kind != "CONSTR_UNIQUE") || (primary && rule.get("deferrable").is_some()) { fail NotFound {} }
     let (column, tail) = key_names(child(rule, "keys")?)?
-    .{ column, tail, primary, deferrable: rule.get("deferrable").is_some(), deferred: rule.get("initdeferred").is_some(),
+    let include: Vec<str> = []
+    if rule.get("including") is .Some(inc) {
+        for i in 0..inc.len() { include.push(text(child(inc.at(i) ?? fail NotFound {}, "String")?, "sval")?) }
+    }
+    if tail.len() + include.len() >= 32 { fail NotFound {} }
+    .{ column, tail, include, primary, deferrable: rule.get("deferrable").is_some(), deferred: rule.get("initdeferred").is_some(),
         nulls_equal: rule.get("nulls_not_distinct").is_some(), position: location(rule), name: text(rule, "conname") ?? "" }
 }
 
@@ -381,36 +400,61 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
     if node.get("CreateTableAsStmt") is .Some(ctas) {
         fields(ctas, ["query", "into", "objtype"])?
         let into = child(ctas, "into")?
-        fields(into, ["rel", "onCommit"])?
+        fields(into, ["rel", "onCommit", "skipData"])?
         if text(ctas, "objtype")? != "OBJECT_TABLE" || text(into, "onCommit")? != "ONCOMMIT_NOOP" { fail NotFound {} }
+        let .Object { keys: into_keys, values: into_values } = into.to_value() else { fail NotFound {} }
+        into_keys.push("createAs")
+        into_values.push(.Bool(true))
+        let into_val = std.json.Value.Object { keys: into_keys, values: into_values }
+        if child(ctas, "query")?.get("ExecuteStmt") is .Some(exec_plan) {
+            at.execute_into = .Some(move into_val)
+            return execute_stmt(exec_plan)?
+        }
         let select = child(child(ctas, "query")?, "SelectStmt")?
         if select.get("intoClause").is_some() || select.get("lockingClause").is_some() { fail NotFound {} }
         for clause in ["limitOffset", "limitCount"] {
             if select.get(clause) is .Some(bound) { let _ = child(bound, "A_Const")? }
         }
-        let .Object { keys: into_keys, values: into_values } = into.to_value() else { fail NotFound {} }
-        into_keys.push("createAs")
-        into_values.push(.Bool(true))
         let .Object { keys, values } = select.to_value() else { fail NotFound {} }
         keys.push("intoClause")
-        values.push(.Object { keys: into_keys, values: into_values })
+        values.push(move into_val)
         return .Catalog(.Object { keys, values })
     }
     if node.get("ViewStmt") is .Some(view) {
-        fields(view, ["view", "query", "withCheckOption"])?
+        fields(view, ["view", "aliases", "query", "withCheckOption"])?
         if text(view, "withCheckOption")? != "NO_CHECK_OPTION" { fail NotFound {} }
-        let (schema, table) = relation(child(view, "view")?, mut at)?
+        let target = child(view, "view")?
+        let persistence = text(target, "relpersistence")?
+        if persistence != "p" && persistence != "t" { fail NotFound {} }
+        let (schema, table) = relation(target, mut at, persistence)?
+        let temporary = persistence == "t"
+        let columns: Vec<str> = []
+        if view.get("aliases") is .Some(aliases) {
+            for i in 0..aliases.len() { columns.push(field_name(aliases, i)?) }
+        }
         let select = child(child(view, "query")?, "SelectStmt")?
-        fields(select, ["targetList", "fromClause", "op", "limitOption"])?
-        if text(select, "op")? != "SETOP_NONE" { fail NotFound {} }
-        let (base, source) = relation(child(one(child(select, "fromClause")?)?, "RangeVar")?, mut at)?
-        let targets = result_targets(child(select, "targetList")?, true)?
-        let definition = View { schema: base, table: source, targets, position: at.relation }
-        return .Create { table, schema, columns: [], view: .Some(definition) }
+        let simple_view: Option<View> = if !temporary && columns.is_empty() {
+            try {
+                fields(select, ["targetList", "fromClause", "op", "limitOption"])?
+                if text(select, "op")? != "SETOP_NONE" { fail NotFound {} }
+                let local_at = Locations { values: [] }
+                let (base, source) = relation(child(one(child(select, "fromClause")?)?, "RangeVar")?, mut local_at)?
+                let targets = result_targets(child(select, "targetList")?, true)?
+                .Some(View { schema: base, table: source, targets, position: local_at.relation })
+            } catch { NotFound {} => .None }
+        } else { .None }
+        let definition = if move simple_view is .Some(v) {
+            at.relation = v.position
+            v
+        } else {
+            View { schema: "", table: "", targets: [], position: at.relation, columns, query: .Some(select.to_value()) }
+        }
+        return .Create { table, schema, temporary, columns: [], view: .Some(definition) }
     }
     if node.get("IndexStmt") is .Some(index) {
         fields(index, ["idxname", "relation", "accessMethod", "indexParams", "indexIncludingParams", "whereClause", "unique"])?
-        if text(index, "accessMethod")? != "btree" { fail NotFound {} }
+        let method = text(index, "accessMethod")?
+        if method != "btree" && method != "hash" { fail NotFound {} }
         let params = child(index, "indexParams")?
         if params.len() == 0 || params.len() > 32 { fail NotFound {} }
         let item = child(params.at(0) ?? fail NotFound {}, "IndexElem")?
@@ -440,7 +484,8 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         let (schema, table) = relation(child(index, "relation")?, mut at)?
         let unique = index.get("unique").is_some()
         if !pattern.is_empty() && (unique || lower || !tail.is_empty()) { fail NotFound {} }
-        return .Index { name: text(index, "idxname") ?? "", table, schema, column, pattern, unique, lower, tail, include, predicate }
+        if method == "hash" && (unique || !tail.is_empty() || !include.is_empty() || !pattern.is_empty()) { fail NotFound {} }
+        return .Index { method, name: text(index, "idxname") ?? "", table, schema, column, pattern, unique, lower, tail, include, predicate }
     }
     if node.get("DropStmt") is .Some(drop) {
         if text(drop, "removeType")? == "OBJECT_SCHEMA" {
