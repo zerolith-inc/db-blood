@@ -162,3 +162,27 @@ printf 'a\tprobe.py %s long\n' one two three >formal/vectors/python_cases.tsv
 printf 'a\tformal/single_server.py long one\n' >>formal/vectors/python_cases.tsv
 python3 -I -m harness.cases a >log
 sed -n 's/^Python passed: //p' log | diff -u formal/vectors/python_cases.tsv -
+
+# Both reference servers must start with independent, writable copies of the
+# same never-started cluster. Creating database main twice also detects reuse.
+cat >cluster.py <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+from harness import local
+
+template = Path(os.environ["ZDB_PROBE_TEMPLATE"])
+Path(sys.argv[1]).write_text(str(template))
+with tempfile.TemporaryDirectory() as tmp, local.configured(Path(tmp)):
+    with local.postgres_reference(Path(tmp), local.free_port()):
+        control = Path("global/pg_control")
+        assert not (template / control).samefile(Path(tmp) / "pg" / control)
+        assert not (template / "postmaster.pid").exists()
+PY
+printf 'local\tcluster.py local-template\nfocused\tcluster.py focused-template\n' >formal/vectors/python_cases.tsv
+python3 -I -m harness.cases local focused >log
+sed -n 's/^Python passed: //p' log | diff -u formal/vectors/python_cases.tsv -
+cmp local-template focused-template
+[[ ! -e $(cat local-template) ]]

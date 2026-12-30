@@ -144,7 +144,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 4:
         relay(os.environ["QUORUM_BINARY"])
     else:
-        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=2) as pool:
+        # Let the five independent timeout cases wait on their original deadlines together.
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=5) as pool:
             cases = [pool.submit(challenge, Path(root) / fault, fault)
                      for fault in ("wrong", "split", "eof", "binary", "silent", "partial", "newline", *WRITE_FAULTS)]
             for case in cases:
