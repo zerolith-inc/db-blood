@@ -1,0 +1,247 @@
+namespace zerolith
+
+// Intercept the real file flush, including on the resident worker. Record
+// the WAL fd at pwrite so stable head and directory syncs do not count.
+priv struct WalProbe {
+    listening: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    fd: std.sync.Atomic<i32> = std.sync.Atomic.new(-1),
+    syncs: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    pause: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    fail_sync: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+}
+
+priv fn release_wal_probe(move probe: std.sync.Shared<WalProbe>) {
+    std.sync.Shared.release(move probe)
+}
+
+priv layer PausedWal(listening: std.sync.Channel<()>, entered: std.sync.Channel<()>,
+    unblock: std.sync.Channel<()>, move probe: std.sync.Shared<WalProbe>): std.sys.Fs needs { std.sys.Fs } {
+    defer release_wal_probe(move probe)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/dev/null" && !(probe.with { p => p.listening.swap(true, .AcqRel) }) {
+            let _ = listening.send(())
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        probe.with { p => p.fd.store(raw, .Release) }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() == (probe.with { p => p.fd.load(.Acquire) }) {
+            let _ = probe.with { p => p.syncs.fetch_add(1, .AcqRel) }
+            if (probe.with { p => p.pause.swap(false, .AcqRel) }) {
+                let _ = entered.send(())
+                let _ = try unblock.recv()
+            }
+            if (probe.with { p => p.fail_sync.swap(false, .AcqRel) }) {
+                fail std.sys.io(.Other { code: std.os.EIO }, "WAL sync")
+            }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv fn wal_read_value(mut c: SqlClient, expected: u8)
+    needs { std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError } {
+    send_query_frame(c.fd, "SELECT v FROM pipeline WHERE k=0")?
+    let frames = read_until_ready(mut c)?
+    assert frames.len() == 4 && frames[1].0 == 'D'
+    assert frames[1].1 == [0, 1, 0, 0, 0, 1, expected]
+}
+
+priv fn wal_clients(port: u16, password: str, salt: str, iterations: u32,
+    listening: std.sync.Channel<()>, entered: std.sync.Channel<()>,
+    unblock: std.sync.Channel<()>, probe: std.sync.Shared<WalProbe>)
+    needs { std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let _ = try listening.recv()
+    let departing = connect_sql(port, password, salt, iterations)?
+    defer std.sys.Net.close_quiet(move departing.fd)
+    let reader = connect_sql(port, password, salt, iterations)?
+    defer std.sys.Net.close_quiet(move reader.fd)
+    let writers: Vec<SqlClient> = []
+    defer { for w in move writers { std.sys.Net.close_quiet(move w.fd) } }
+    for _ in 0..8 { writers.push(connect_sql(port, password, salt, iterations)?) }
+    let first = connect_sql(port, password, salt, iterations)?
+    defer std.sys.Net.close_quiet(move first.fd)
+    send_query_frame(first.fd, "CREATE TABLE pipeline(k integer PRIMARY KEY,v integer); INSERT INTO pipeline VALUES (0,0),(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0)")?
+    assert command_tags(read_until_ready(mut first)?)? == ["CREATE TABLE", "INSERT 0 9"]
+    wal_read_value(mut reader, '0')?
+    send_query_frame(first.fd, "BEGIN; UPDATE pipeline SET v=1 WHERE k=0")?
+    assert command_tags(read_until_ready(mut first)?)? == ["BEGIN", "UPDATE 1"]
+    let before = probe.with { p => p.syncs.load(.Acquire) }
+    probe.with { p => p.pause.store(true, .Release) }
+    send_query_frame(first.fd, "COMMIT")?
+    let _ = try entered.recv()
+    // Removing an earlier slot moves the committing socket in the dense vector.
+    std.sys.Net.send(departing.fd, ['X', 0, 0, 0, 4])?
+    for i in 0..8 { send_query_frame(writers[i].fd, "UPDATE pipeline SET v=v+1 WHERE k=${i+1}")? }
+    // Both Simple and Extended reads must return the prior cut while sync is gated.
+    wal_read_value(mut reader, '0')?
+    let extended = extended_packet("SELECT v FROM pipeline WHERE k=0")
+    extended.push('S')
+    extended.push_u32_be(4)
+    std.sys.Net.send(reader.fd, extended)?
+    let response = read_until_ready(mut reader)?
+    assert response.len() == 5 && response[2].0 == 'D'
+    assert response[2].1 == [0, 1, 0, 0, 0, 1, '0']
+    let _ = unblock.send(())
+    assert command_tags(read_until_ready(mut first)?)? == ["COMMIT"]
+    wal_read_value(mut reader, '1')?
+    for i in 0..8 { assert command_tags(read_until_ready(mut writers[i])?)? == ["UPDATE 1"] }
+    let syncs = probe.with { p => p.syncs.load(.Acquire) } - before
+
+    // Force an uncertain commit. A complete surviving frame may replay,
+    // but the connection must end without even one completion byte.
+    send_query_frame(first.fd, "BEGIN; UPDATE pipeline SET v=2 WHERE k=0")?
+    assert command_tags(read_until_ready(mut first)?)? == ["BEGIN", "UPDATE 1"]
+    probe.with { p => p.fail_sync.store(true, .Release) }
+    send_query_frame(first.fd, "COMMIT")?
+    assert read_backend_frame(first.fd, mut first.buf)?.is_none()
+    assert syncs == 2
+}
+
+@tag("live")
+test "async WAL keeps the old cut readable, groups queued writers and fences on failed sync" {
+    provide { runtime.Live, httpwire.Http, tls.OpenSsl, parser.PgQuery, executor.Pglz, runtime.ArchiveWorker, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("db")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let (password, line) = pgwire.mint()?
+        let verifier = pgwire.Verifier.parse(line)?
+        let parts = std.text.split(std.text.trim_end(line), "$$")
+        let params = std.text.split(parts[1], ":")
+        let iterations = std.num.parse_u32(params[0]) ?? 4096
+        let salt = params[1].clone()
+        let port = free_loopback_port()?
+        let network = Network { host: std.sys.IpAddr.parse("127.0.0.1")?, port }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let work: std.sync.Channel<ArchiveWork> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move work)
+        let replies: std.sync.Channel<ArchiveReply> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move replies)
+        let progress = ArchiveProgress {}
+        defer close_progress(move progress)
+        let probe = std.sync.Shared.new(WalProbe {})
+        defer release_wal_probe(move probe)
+        let listening: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move listening)
+        let entered: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move entered)
+        let unblock: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move unblock)
+        {
+            let local = host.Local.open_profile(root, .Local)?
+            defer host.Local.close(move local)
+            let operator = command.Context { database: std.enc.hex_str(local.database.bytes), principal: "postgres" }
+            scope {
+                let clients = fork {
+                    let state = probe.share()
+                    defer release_wal_probe(move state)
+                    wal_clients(port, password, salt, iterations, listening, entered, unblock, state) ?? fail std.sys.io(.Invalid, "WAL clients")
+                }
+                let outcome: Result<(), branches.Error> = provide { PausedWal(listening, entered, unblock, move probe.share()) } {
+                    try {
+                        serve_sql(mut local.engine, false, network, .None, signals, verifier, operator, .None, work, replies, mut progress, false, true)?
+                        .Ok(())
+                    } catch { branches.Error.Unavailable => .Err(.Unavailable), _ => .Err(.Corrupt) }
+                }
+                std.tasks.Task.join(move clients)?
+                assert outcome is .Err(.Unavailable)
+                assert (try local.engine.check_live(0, wall_seconds())) is .Err(branches.Error.Unavailable)
+            }
+        }
+        for _ in 0..2 {
+            let local = host.Local.open_profile(root, .Local)?
+            defer host.Local.close(move local)
+            let s = executor.Session.new(0)
+            let rows = s.query(mut local.engine, wall_seconds(), "SELECT v FROM pipeline ORDER BY k")?
+            assert rows.results[0] is .Rows { rows: values, .. } && values == [
+                [.Some("2")], [.Some("1")], [.Some("1")], [.Some("1")], [.Some("1")],
+                [.Some("1")], [.Some("1")], [.Some("1")], [.Some("1")],
+            ]
+            s.disconnect(mut local.engine)?
+        }
+    }
+}
+
+@tag("native")
+test "WAL read admission excludes locking reads, side effects and mixed batches" {
+    provide { parser.PgQuery } {
+        let s = executor.Session.new(0)
+        assert s.wal_read_sql("SELECT v FROM pipeline WHERE k=1")
+        assert s.wal_read_sql("SELECT 1")
+        for sql in [
+            "SELECT v FROM pipeline FOR UPDATE", "SELECT * FROM pipeline FOR SHARE",
+            "WITH x AS (DELETE FROM pipeline RETURNING k) SELECT k FROM x",
+            "SELECT nextval('seq')", "SELECT setval('seq', 3)", "SELECT pg_advisory_lock(1)",
+            "SELECT * FROM pipeline; UPDATE pipeline SET v=0", "SELECT * INTO new_t FROM pipeline",
+            "SET application_name = 'test'", "COMMIT",
+        ] { assert !s.wal_read_sql(sql) }
+    }
+}
+
+@tag("native")
+test "deadline crossing during in-flight WAL sync defers admission without failing the scheduler" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, std.sys.Clock.Test, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Clock.sleep(std.time.seconds(10))
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [3; 16] })?)
+        defer transactions.Engine.close(move e)
+        let writer = executor.Session.new(0)
+        let _ = writer.query(mut e, 10, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT INTO t VALUES(1, 10)")?
+        let receipt = e.request(10, .{ principal: "postgres" }, "ttl-fork", .Fork {
+            branch: 0, at: .Head, name: "ephemeral", ttl: .Some(5),
+        })?
+        assert receipt.outcome is .Created { expires_at: .Some(15), .. }
+        std.sys.Clock.sleep(std.time.seconds(2))
+        writer.set_defer_commit(true)
+        let _ = writer.query_live(mut e, "UPDATE t SET v = 20 WHERE id = 1")?
+        writer.set_defer_commit(false)
+        let .Some((_, tx_id)) = writer.deferred_commit_item() else { fail NotFound {} }
+        let .Some((log, frames)) = e.prepare_queued(12)? else { fail NotFound {} }
+        assert e.publication_busy()
+        let c = read_client(1, "SELECT v FROM t WHERE id = 1")
+        c.queued = 1
+        let clients: Vec<Client> = [move c]
+        let active: Vec<u64> = [0]
+        let schedule = Schedule {}
+        let served_expired = false
+        // Before the TTL deadline (14 < 15), overlap reads remain admissible.
+        std.sys.Clock.sleep(std.time.seconds(2))
+        let before = try next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)
+        assert before == .Ok(.Some((0u64, .Some(0u64))))
+        // Advance to 14.5s and set a 600ms per-read clock step so a second clock read
+        // inside statement execution would cross the 15s TTL boundary during WAL sync.
+        std.sys.Clock.sleep(std.time.millis(500))
+        std.sys.Clock.Test.set_step(std.time.millis(600))
+        let mid_dispatch: Option<Option<bool>> = try try_service_client_frame(mut clients[0], mut e, true)
+        std.sys.Clock.Test.set_step(std.time.seconds(0))
+        let frames_before = decode_wire_frames(clients[0].output.view_of().to_vec()) ?? []
+        clients[0].output.clear()
+        clients[0].query = .Idle
+        let retry = read_client(1, "SELECT v FROM t WHERE id = 1")
+        clients[0].input = std.mem.replace(mut retry.input, std.bytes.Bytes.new())
+        clients[0].queued = 1
+        // Once the deadline crosses (15 >= 15) while WAL sync is still in flight,
+        // next_client must defer admission (.None) instead of failing with Unavailable.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let during = try next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)
+        let synced: Option<()> = try {
+            if frames.len() == 1 { log.append(frames[0])? } else { let _ = log.append_batch(frames)? }
+            ()
+        }
+        e.publish_queued(move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+        assert mid_dispatch == .Some(.Some(true))
+        assert frames_before.len() == 4 && frames_before[1] == ('D', [0, 1, 0, 0, 0, 2, '1', '0'])
+        assert during == .Ok(.None)
+        let outcomes = e.finish_queued_commits(16, [tx_id])?
+        assert outcomes.len() == 1 && outcomes[0] is .Ok(.Published(_))
+        let _ = writer.complete_deferred_commit(mut e, .Published(3))?
+        assert next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)? == .Some((0u64, .Some(0u64)))
+    }
+}

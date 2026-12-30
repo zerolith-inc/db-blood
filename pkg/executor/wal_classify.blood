@@ -1,0 +1,53 @@
+namespace executor
+
+// Use the parser's closed, typed projections. Generic catalog expressions
+// can call functions or contain writes, so leave them on the normal path.
+priv fn plain_read(batch: [parser.Located]) -> bool {
+    if batch.len() != 1 { return false }
+    let item = batch[0]
+    if item.tracking || item.locking.is_some() || item.at.update_lock.is_some() ||
+        item.shadow.is_some() || item.savepoint.is_some() { return false }
+    match item.statement {
+        .Select { .. } | .JoinRows(_) | .ObjectIds(_) | .ConnectionValues(_) => true,
+        .Catalog(query) => {
+            // Constant projections (e.g. a driver health check) have no FROM.
+            if (try parser.value_fields(query, ["targetList", "op", "limitOption"])) is .Err(_) { return false }
+            let .Some(targets) = query.get_view("targetList") else { return false }
+            for i in 0..targets.len() {
+                let .Ok(value) = try { targets.at(i)?.get("ResTarget")?.get("val")? } else { return false }
+                if value.get_view("A_Const").is_none() && value.get_view("ParamRef").is_none() { return false }
+            }
+            targets.len() != 0
+        },
+        _ => false,
+    }
+}
+
+pub fn Session.wal_readable(s: Session, e: transactions.Engine, now: u64) -> bool {
+    let .Live(branch) = s.target else { return false }
+    if s.pending.is_some() || s.deferred.is_some() || s.work.is_some() || s.discard ||
+        !s.settings.refs.pending.is_empty() { return false }
+    e.can_overlap_read(branch, now, s.credential) && (s.tx == 0 || e.read_only_transaction(s.tx))
+}
+
+pub fn Session.wal_read_sql(mut s: Session, sql: str) -> bool needs { parser.PgQuery } {
+    if s.syntax is .Some(cached) && cached.source.is_none() && cached.sql == sql {
+        return plain_read(cached.statements)
+    }
+    let .Ok(batch) = try parser.located(sql) else { return false }
+    let ok = plain_read(batch)
+    if sql.len() <= 4096 {
+        s.syntax = .Some(.{ sql: sql.clone(), source: .None, statements: move batch })
+    }
+    ok
+}
+
+pub fn Session.wal_read_statement(s: Session, name: str) -> bool {
+    let .Some(plan) = s.prepared.get_view(name) else { return false }
+    plain_read(plan.batch.statements)
+}
+
+pub fn Session.wal_read_portal(s: Session, name: str) -> bool {
+    let .Some(plan) = s.portals.get_view(name) else { return false }
+    plan.execution is .Ready(batch) && plain_read(batch.statements)
+}
