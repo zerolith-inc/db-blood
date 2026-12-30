@@ -1,0 +1,81 @@
+namespace executor
+
+@tag("native")
+test "grouping uses the complete primary key of one range and rechecks dependent views and plans" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("groups")?
+        let e = open_engine("groups", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = s.query(mut e, 1, "CREATE TABLE p(k int PRIMARY KEY, v text UNIQUE NOT NULL); INSERT INTO p VALUES (1,'x'); CREATE TEMP TABLE q(k int, n int, w text, PRIMARY KEY(k,n)); INSERT INTO q VALUES (1,2,'y')")?
+        assert setup.results.len() == 4
+        assert only_row(mut e, mut s, "SELECT p.v,q.w,count(*) FROM p JOIN q USING(k) GROUP BY k,q.k,q.n")? == [.Some("x"),.Some("y"),.Some("1")]
+        for sql in ["SELECT q.w FROM q GROUP BY k,k", "SELECT k FROM p GROUP BY v", "SELECT b.v FROM p a,p b GROUP BY a.k", "SELECT v FROM p GROUP BY ROLLUP(k)"] {
+            assert s.query(mut e, 2, sql)?.results[0] is .Failure(err) && err.code == "42803"
+        }
+        assert s.query(mut e, 3, "CREATE VIEW free AS SELECT k,count(*) FROM p GROUP BY k; CREATE VIEW dep AS SELECT v FROM p GROUP BY k; CREATE VIEW child AS SELECT * FROM dep; PREPARE plan AS SELECT v FROM p GROUP BY k")?.results.len() == 4
+        assert only_row(mut e, mut s, "EXECUTE plan")? == [.Some("x")]
+        assert s.query(mut e, 4, "ALTER TABLE p DROP CONSTRAINT p_pkey")?.results[0] is .Failure(err) && err.code == "2BP01"
+        assert s.query(mut e, 5, "ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE")?.results == [.Command("ALTER TABLE")]
+        assert only_row(mut e, mut s, "SELECT * FROM free")? == [.Some("1"), .Some("1")]
+        assert s.query(mut e, 6, "SELECT * FROM child")?.results[0] is .Failure(err) && err.code == "42P01"
+        assert s.query(mut e, 7, "EXECUTE plan")?.results[0] is .Failure(err) && err.code == "42803"
+    }
+}
+
+@tag("native")
+test "CTAS keeps unrenamed VALUES columns and windows run over grouped rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("ctas")?
+        let e = open_engine("ctas", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE TABLE t(d) AS VALUES (date '2020-01-04',1),('2020-01-04',2),('2020-11-02',3)")?.results == [.Command("SELECT 3")]
+        let clocks = "SELECT to_char(timestamp '2021-08-10 11:12:13', 'Mon YYYY-MM-DD HH24:MI:SS'),to_char(timestamptz '2021-08-10 11:12:13+03', 'Mon YYYY-MM-DD HH24:MI:SS')"
+        assert only_row(mut e, mut s, clocks)? == [.Some("Aug 2021-08-10 11:12:13"),.Some("Aug 2021-08-10 08:12:13")]
+        let result = s.query(mut e, 2, "SELECT extract(month FROM d),to_char(d,'Mon YYYY-MM-DD'),sum(column2),row_number() OVER (ORDER BY d DESC) FROM t GROUP BY d ORDER BY 1")?
+        assert result.results[0] is .Rows { rows, fields, .. } && fields[0].oid == 1700 && fields[1].oid == 25 && rows ==
+            [[.Some("1"),.Some("Jan 2020-01-04"),.Some("3"),.Some("2")],[.Some("11"),.Some("Nov 2020-11-02"),.Some("3"),.Some("1")]]
+        assert only_row(mut e, mut s, "SELECT count(*),row_number() OVER () FROM t WHERE false")? == [.Some("0"),.Some("1")]
+        assert s.query(mut e, 3, "CREATE TABLE u(a,b) AS SELECT 1")?.results[0] is .Failure(err) && err.code == "42601" && err.message == "too many column names were specified"
+    }
+}
+
+@tag("native")
+test "json preserves raw slices and checks decoded escapes when extracting or converting to jsonb" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("json")?
+        let e = open_engine("json", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let select = "SELECT json '{ \"a\":  \"\\u0000\" }', json '{\"a\":1,\"a\": [ \"a,b\", {\"x\": 2.00} ]}' -> 'a', json '[0,\"\\u00a9\"]' -> -1, json '[\"\\ud83d\\ude04\"]' ->> 0"
+        assert only_row(mut e, mut s, select)? ==
+            [.Some("{ \"a\":  \"\\u0000\" }"),.Some("[ \"a,b\", {\"x\": 2.00} ]"),.Some("\"\\u00a9\""),.Some("😄")]
+        let bad = s.query(mut e, 2, "SELECT json '{\"x\":\"\\u0000\"}' ->> 'x'")?
+        assert bad.results[0] is .Failure(err) && err.code == "22P05" && err.position == 0 &&
+            err.context == "JSON data, line 1: {\"x\":\"\\u0000..."
+        assert only_row(mut e, mut s, "SELECT * FROM pg_input_error_info('\"\\ud800x\"','jsonb')")? ==
+            [.Some("invalid input syntax for type json"), .Some("Unicode low surrogate must follow a high surrogate."), .None, .Some("22P02")]
+        for raw in ["[1,]", "01", "true false", "\"\\u012g\"", "\"\\q\""] {
+            assert s.query(mut e, 3, "SELECT '$raw'::json")?.results[0] is .Failure(err) && err.code == "22P02"
+        }
+    }
+}
+
+@tag("native")
+test "grouped system attributes and outer joins retain range identity" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("ranges")?
+        let e = open_engine("ranges", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE p(k int PRIMARY KEY, v text); INSERT INTO p VALUES (1,'x'); CREATE TEMP TABLE q(k int PRIMARY KEY, v text)")?
+        let oid = only_row(mut e, mut s, "SELECT 'p'::regclass::oid AS id")?
+        assert only_row(mut e, mut s, "SELECT p.tableoid FROM p GROUP BY k")? == oid
+        let empty = s.query(mut e, 2, "SELECT p.ctid,p.xmin,p.cmax FROM p WHERE false GROUP BY k")?
+        assert empty.results[0] is .Rows { fields, rows, .. } && rows.is_empty() && fields[0].oid == 27 && fields[1].oid == 28 && fields[2].oid == 29
+        assert s.query(mut e, 3, "SELECT p.ctid FROM p GROUP BY v")?.results[0] is .Failure(err) && err.code == "42803"
+        assert only_row(mut e, mut s, "SELECT q.v,q.tableoid FROM p LEFT JOIN q USING(k) GROUP BY q.k")? == [.None,.None]
+        assert s.query(mut e, 4, "SELECT q.v FROM p LEFT JOIN q USING(k) GROUP BY k")?.results[0] is .Failure(err) && err.code == "42803"
+    }
+}

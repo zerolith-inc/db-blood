@@ -1,6 +1,8 @@
 namespace executor
 
 priv struct CatalogColumn {
+    // Range locations distinguish aliases of one heap, including self joins.
+    key_range: i32 = 0, key_width: u64 = 0, key_part: u64 = 0, heap_oid: u32 = 0,
     collation: str = "",
     qualified_only: bool = false, joined: bool = false, alias: str = "", qualified: bool = false, field: Field, level: u64 = 0,
     // Only the first slot describes missing attributes of this range.
@@ -417,7 +419,13 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 continue
             }
         }
-        let bound = catalog_target(data, columns, expr, query)?
+        let bound = try { catalog_target(data, columns, expr, query)? } catch {
+            NotFound {} => {
+                if (try query.get("groupClause")) is .Err(_) { fail NotFound {} }
+                grouped_system_target(columns, expr.get("ColumnRef")?)?
+            },
+            _ => ?,
+        }
         let field = bound.field.clone()
         field.oid = catalog_output_type(field.oid)
         if (try item.get("name")) is .Ok(alias) { field.name = alias.as_str() ?? fail NotFound {} }
@@ -466,6 +474,13 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     // expressions which can refer to outer variables, including sort keys
     // that are not already represented by the target list.
     if bind_only {
+        if (try query.get("groupClause")) is .Ok(terms) {
+            let having: Option<Scalar> = .None
+            if (try query.get("havingClause")) is .Ok(clause) { having = .Some(catalog_truth(catalog_expr(data, columns, clause)?)?) }
+            let empty = CatalogRows { columns: columns.clone() }
+            let scratch = CatalogRows {}
+            catalog_groups_with(mut effects, data, empty, values, filters, terms, having, output.columns, mut scratch, true)?
+        }
         output.bindings = move values
         output.bindings.push(move filters)
         output.sort = move sort
@@ -552,9 +567,9 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 }
                 let expr = values[slot]
                 let cell = try { eval_target(mut effects, data, input.columns, row, expr)? } catch {
-                    Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
-                        if !defer_errors { fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } }
-                        output.late_error = .Some(.{ code, message, detail, hint, schema, table, column, datatype, constraint, position })
+                    Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } => {
+                        if !defer_errors { fail Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } }
+                        output.late_error = .Some(.{ code, message, detail, hint, context, schema, table, column, datatype, constraint, position })
                         return output
                     },
                     _ => ?,
@@ -662,9 +677,9 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             for slot in 0..output.columns.len() {
                 if pre_sort_slot(slot, sort, distinct_slots) { continue }
                 let cell = try { eval_target(mut effects, data, input_columns, kept_inputs[r_idx], output.bindings[slot])? } catch {
-                    Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
-                        if !defer_errors { fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } }
-                        output.late_error = .Some(.{ code, message, detail, hint, schema, table, column, datatype, constraint, position })
+                    Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } => {
+                        if !defer_errors { fail Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } }
+                        output.late_error = .Some(.{ code, message, detail, hint, context, schema, table, column, datatype, constraint, position })
                         return output
                     },
                     _ => ?,
@@ -1058,8 +1073,9 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         }
     }
     let opened: Vec<(i32, OpenHeap, CatalogRows)> = []
+    let grouped = (try query.get("groupClause")) is .Ok(_)
     for source in sources {
-        let (heap, descriptor) = open_heap(mut e, s, source, mut params.decoded)?
+        let (heap, descriptor) = open_heap(mut e, s, source, mut params.decoded, grouped)?
         for col in descriptor.columns {
             match col.field.oid {
                 2205 => need.names = true,
@@ -1226,7 +1242,7 @@ priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.j
     for col in output.columns {
         match col.field.oid {
             oid if catalog.element_type(oid) != 0 => fields.push(col.field.clone()),
-            600 | 601 | 602 | 603 | 628 | 718 | 774 | 790 | 829 | 1560 | 1562 | 2211 | 2249 | 2277 | 16 | 17 | 18 | 1042 | 2950 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 28 | 30 | 194 | 701 | 700 | 1034 | 1700 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 22 | 114 | 1043 | 2205 | 2206 => fields.push(col.field.clone()),
+            600 | 601 | 602 | 603 | 628 | 718 | 774 | 790 | 829 | 1560 | 1562 | 2211 | 2249 | 2277 | 16 | 17 | 18 | 1042 | 2950 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 27 | 28 | 29 | 30 | 194 | 701 | 700 | 1034 | 1700 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 22 | 114 | 1043 | 2205 | 2206 => fields.push(col.field.clone()),
             _ => fail Diagnostic { code: "0A000" },
         }
     }
@@ -1333,6 +1349,12 @@ priv fn select_into(mut e: transactions.Engine, s: Session, now: u64, query: std
     if analyzing(phase) {
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(.Empty)
+    }
+    if (try into.get("colNames")) is .Ok(aliases) {
+        if aliases.len() > output.columns.len() {
+            fail Diagnostic { code: "42601", message: "too many column names were specified" }
+        }
+        rename_columns(mut output, aliases) ?? fail Diagnostic { code: "42601" }
     }
     let columns: Vec<parser.Column> = []
     let names: Set<str> = Set.new()

@@ -152,7 +152,7 @@ priv fn query_view_uses_column(mut e: transactions.Engine, tx: u64, view: catalo
 }
 
 priv fn check_views(mut e: transactions.Engine, s: Session, table: catalog.Table, temporary: bool,
-    slot: Option<u64>, cascade: bool, rewrite: bool, rename: str = "")
+    slot: Option<u64>, cascade: bool, rewrite: bool, rename: str = "", primary: str = "")
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
     let range = catalog.tables()
@@ -164,7 +164,19 @@ priv fn check_views(mut e: transactions.Engine, s: Session, table: catalog.Table
             if data.is_empty() { continue }
             let view = catalog.decode(data)?
             if !view_depends_on(view, table.name, temporary) { continue }
-            if !view.view.starts_with(QUERY_VIEW) {
+            if !primary.is_empty() {
+                if !view.view.starts_with(QUERY_VIEW) { continue }
+                let uses = query_view_uses_primary(mut e, tx, view, table.name, temporary)?
+                e.use_temporary(tx, view_temp)?
+                if !uses { continue }
+                if !cascade {
+                    e.use_temporary(tx, temporary)?
+                    let dependency = "constraint $primary on table ${local_name(table.name)}"
+                    fail Diagnostic { code: "2BP01", message: "cannot drop $dependency because other objects depend on it",
+                        detail: "view ${local_name(view.name)} depends on $dependency",
+                        hint: "Use DROP ... CASCADE to drop the dependent objects too." }
+                }
+            } else if !view.view.starts_with(QUERY_VIEW) {
                 if !rename.is_empty() || (slot is .Some(n) && !view.slots.contains(n)) { continue }
             } else if slot is .Some(n) {
                 let used = query_view_uses_column(mut e, tx, view, table, temporary, n, rename)?
@@ -292,13 +304,37 @@ priv fn query_view_rows(mut e: transactions.Engine, s: Session, table: catalog.T
     output
 }
 
+// Rebind the stored query without the affected primary key. This includes
+// every alias, set-operation arm and sublink, without inferring dependencies
+// from the spelling of column references or reading any rows.
+priv fn query_view_uses_primary(mut e: transactions.Engine, tx: u64, view: catalog.Table, name: str, temporary: bool)
+    -> bool needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let (query, sources) = view_query(view)?
+    if !json_has_key(query, "groupClause") { return false }
+    e.use_temporary(tx, false)?
+    let owner = Session.new(0)
+    owner.tx = tx
+    let params = Parameters {}
+    let data = query_data(mut e, owner, query, sources, true, mut params)?
+    for source in sources {
+        if source.temporary != temporary || source.name != name { continue }
+        let descriptor = data.heaps.remove(source.position) ?? fail catalog.Error.Corrupt
+        for col in mut descriptor.columns { col.key_width = 0; col.key_part = 0 }
+        data.heaps.insert(source.position, move descriptor)
+    }
+    try {
+        let _ = catalog_select(data, query, [], [], true)?
+        false
+    } catch {
+        Diagnostic { code, .. } if code == "42803" => true,
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+}
+
 priv fn release_pkey_view_dependents(mut e: transactions.Engine, s: Session, table: catalog.Table,
     constraint_name: str, temporary: bool, cascade: bool)
-    needs { std.sys.Fs, commit.Events }
+    needs { std.sys.Clock }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if constraint_name.is_empty() && temporary && cascade && table.name.is_empty() {
-        e.observe(0)?
-        let _ = e.get(s.tx, catalog.table_key(table.name)?)?
-        fail Diagnostic { code: "2BP01" }
-    }
+    check_views(mut e, s, table, temporary, .None, cascade, false, "", constraint_name)?
 }
