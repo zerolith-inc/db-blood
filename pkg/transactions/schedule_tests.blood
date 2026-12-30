@@ -210,26 +210,36 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             let dup_res = e.commit_batch(10, [.{ id: dup }, .{ id: dup }])?
             assert dup_res == [.Ok(.Published(1)), .Err(.Tx(.Invalid))]
 
-            // 2. Chronological WAL versions: A's shared counter (v=2) and rows (v=3) commit
-            // before B's shared counter (v=4) and rows (v=5) even when A is deferred in the queue.
-            let tx_a = e.begin_at(0, .ReadCommitted, false, 11)?
-            e.batch_allocations { mut e =>
-                e.start_at(tx_a, 11)?
-                assert e.reserve_shared(tx_a, 11, [77], 1, 1000, 0)? == .Some(0)
-                put(mut e, tx_a, 1, 101)?
-                e.end_statement(tx_a)?
+            // 2. Chronological WAL versions and single-sync counter+row coalescing: A's shared
+            // counter (v=2) and rows (v=3) commit before B's shared counter (v=4) and rows (v=5)
+            // under a single WAL durability sync when staged in with_deferred_commit_staging.
+            let before_serial_syncs = state.with { s => s.syncs.load(.Acquire) }
+            let tx_a = e.with_deferred_commit_staging(true) { mut e =>
+                let tx = e.begin_at(0, .ReadCommitted, false, 11)?
+                e.batch_allocations { mut e =>
+                    e.start_at(tx, 11)?
+                    assert e.reserve_shared(tx, 11, [77], 1, 1000, 0)? == .Some(0)
+                    put(mut e, tx, 1, 101)?
+                    e.end_statement(tx)?
+                }?
+                e.enqueue_commit(tx, 11)?
+                tx
             }?
-            e.enqueue_commit(tx_a, 11)?
-            let tx_b = e.begin_at(0, .ReadCommitted, false, 11)?
-            e.batch_allocations { mut e =>
-                e.start_at(tx_b, 11)?
-                assert e.reserve_shared(tx_b, 11, [77], 1, 1000, 0)? == .Some(1)
-                put(mut e, tx_b, 2, 102)?
-                e.end_statement(tx_b)?
+            let tx_b = e.with_deferred_commit_staging(true) { mut e =>
+                let tx = e.begin_at(0, .ReadCommitted, false, 11)?
+                e.batch_allocations { mut e =>
+                    e.start_at(tx, 11)?
+                    assert e.reserve_shared(tx, 11, [77], 1, 1000, 0)? == .Some(1)
+                    put(mut e, tx, 2, 102)?
+                    e.end_statement(tx)?
+                }?
+                e.enqueue_commit(tx, 11)?
+                tx
             }?
-            e.enqueue_commit(tx_b, 11)?
+            assert (state.with { s => s.syncs.load(.Acquire) }) == before_serial_syncs
             let ordered_res = e.finish_queued_commits(11, [tx_a, tx_b])?
             assert ordered_res == [.Ok(.Published(3)), .Ok(.Published(5))]
+            assert (state.with { s => s.syncs.load(.Acquire) }) == before_serial_syncs + 1
 
             // Verify at version 3 (after A's commit, before B's counter): A's row and counter=1 exist, B is absent.
             let (v3_access, _) = e.history(11, .Branch { id: 0, at: .Version(3) })?
@@ -262,24 +272,30 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             // After space returns, tx_c was rejected on capacity failure so commit_tx rolls back to RolledBack.
             assert e.commit_tx(tx_c, 12)? == .RolledBack
 
-            // 4. Queued A followed by an aborted B after reserving SERIAL 3: A commits at v=7 (with counter=3)
-            // BEFORE B's counter (4) publishes at v=8, so historical cut at A's commit sees counter=3.
-            let tx_def1 = e.begin_at(0, .ReadCommitted, false, 12)?
-            e.batch_allocations { mut e =>
-                e.start_at(tx_def1, 12)?
-                assert e.reserve_shared(tx_def1, 12, [77], 1, 1000, 0)? == .Some(2)
-                put(mut e, tx_def1, 4, 104)?
-                e.end_statement(tx_def1)?
+            // 4. Queued A followed by an aborted B after reserving SERIAL 3 inside staged scopes:
+            // A commits at v=7 (with counter=3 at v=6) BEFORE B's counter (4) publishes at v=8 on scope exit,
+            // so historical cut at A's commit sees counter=3.
+            let tx_def1 = e.with_deferred_commit_staging(true) { mut e =>
+                let tx = e.begin_at(0, .ReadCommitted, false, 12)?
+                e.batch_allocations { mut e =>
+                    e.start_at(tx, 12)?
+                    assert e.reserve_shared(tx, 12, [77], 1, 1000, 0)? == .Some(2)
+                    put(mut e, tx, 4, 104)?
+                    e.end_statement(tx)?
+                }?
+                e.enqueue_commit(tx, 12)?
+                tx
             }?
-            e.enqueue_commit(tx_def1, 12)?
-            let tx_aborted_b = e.begin_at(0, .ReadCommitted, false, 12)?
-            e.batch_allocations { mut e =>
-                e.start_at(tx_aborted_b, 12)?
-                assert e.reserve_shared(tx_aborted_b, 12, [77], 1, 1000, 0)? == .Some(3)
-                put(mut e, tx_aborted_b, 80, 91)?
-                e.end_statement(tx_aborted_b)?
+            e.with_deferred_commit_staging(true) { mut e =>
+                let tx_aborted_b = e.begin_at(0, .ReadCommitted, false, 12)?
+                e.batch_allocations { mut e =>
+                    e.start_at(tx_aborted_b, 12)?
+                    assert e.reserve_shared(tx_aborted_b, 12, [77], 1, 1000, 0)? == .Some(3)
+                    put(mut e, tx_aborted_b, 80, 91)?
+                    e.end_statement(tx_aborted_b)?
+                }?
+                e.abort(tx_aborted_b)?
             }?
-            e.abort(tx_aborted_b)?
             assert e.finish_queued_commits(12, [tx_def1])? == [.Ok(.Published(7))]
             let (v7_access, _) = e.history(12, .Branch { id: 0, at: .Version(7) })?
             let h7 = e.begin_history(v7_access, 12)?
@@ -369,6 +385,26 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             e.enqueue_commit(tx_queued_direct, 12, .Some(actor_a))?
             let before_qd = e.version()?
             assert e.commit_tx(tx_queued_direct, 12)? == .Published(before_qd + 1)
+
+            // 8b. Backward wall-clock timestamps fail deferred publication identically to synchronous commit_tx.
+            let tx_sync_back = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.start_at(tx_sync_back, 12)?
+            put(mut e, tx_sync_back, 82, 93)?
+            e.end_statement(tx_sync_back)?
+            let sync_back_rejected = try {
+                let _ = e.commit_tx(tx_sync_back, 11)?
+                false
+            } catch {
+                branches.Error.Invalid => true,
+                _ => ?,
+            }
+            assert sync_back_rejected
+            let tx_def_back = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.start_at(tx_def_back, 12)?
+            put(mut e, tx_def_back, 83, 94)?
+            e.end_statement(tx_def_back)?
+            e.enqueue_commit(tx_def_back, 12)?
+            assert e.finish_queued_commits(11, [tx_def_back])? == [.Err(.Branch(.Invalid))]
 
             // 9. A shared sequence allocation is already durably synced before batch_allocations
             // returns, so aborting immediately before Disk.crash(0) (with no Engine.close flush)
