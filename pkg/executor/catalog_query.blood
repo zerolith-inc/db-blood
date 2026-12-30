@@ -425,10 +425,24 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
         input = catalog_join(data, input, source, .None, false, .Some(filters.clone()))?
     }
     let order: Vec<Tuple> = []
+    let (page_limit, page_offset) = query_page_bounds(query)?
+    let stream_limit: Option<u64> = if sort.is_empty() && distinct_slots.is_empty() &&
+        (try query.get("distinctClause")) is .Err(_) && attribute(query, "limitOption")? != "LIMIT_OPTION_WITH_TIES" {
+        if page_limit is .Some(lim) { .Some(if lim > std.u64.MAX - page_offset { std.u64.MAX } else { page_offset + lim }) }
+        else { .None }
+    } else { .None }
     let having: Option<Scalar> = .None
     if (try query.get("havingClause")) is .Ok(clause) { having = .Some(catalog_truth(catalog_expr(data, columns, clause)?)?) }
     let aggregate = for expr in values { if contains_aggregate(expr) { break true } } else { false }
-    if aggregate || having.is_some() || (try query.get("groupClause")) is .Ok(_) {
+    if page_limit == .Some(0) {
+        // Bind HAVING, GROUP BY and window descriptors before short-circuiting so
+        // static analysis diagnostics remain observable while pulling zero tuples.
+        if aggregate || having.is_some() || (try query.get("groupClause")) is .Ok(_) {
+            let terms = query.get("groupClause") ?? std.json.Value.Null
+            let empty_input = CatalogRows { columns: input.columns.clone() }
+            let _ = catalog_groups(data, empty_input, values, filters, terms, having, output.columns)?
+        }
+    } else if aggregate || having.is_some() || (try query.get("groupClause")) is .Ok(_) {
         let terms = query.get("groupClause") ?? std.json.Value.Null
         output.rows = catalog_groups(data, input, values, filters, terms, having, output.columns)?
     } else if for expr in values { if expr.op is .Window(_) { break true } } else { false } {
@@ -436,6 +450,7 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     } else {
         let prior_settings = effects.settings.len()
         for row in input.rows {
+            if stream_limit is .Some(bound) && output.rows.len() >= bound { break }
             effects.row += 1
             if !filters.args.is_empty() && catalog_eval_with(mut effects, data, input.columns, row, filters)? != .Some("t") { continue }
             let projected: Vec<Option<str>> = []
@@ -677,18 +692,23 @@ priv fn catalog_set(data: CatalogData, query: std.json.Value, move left: Catalog
     output
 }
 
-priv fn catalog_page(move result: CatalogRows, query: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
-    let limit = result.rows.len()
+priv fn query_page_bounds(query: std.json.Value) -> (Option<u64>, u64) fails { NotFound, Diagnostic } {
+    let limit: Option<u64> = .None
     let offset = 0u64
     for clause in ["limitCount", "limitOffset"] {
         let .Ok(bound) = try query.get(clause) else { continue }
-
         let value = catalog_literal(bound.get("A_Const")?)?
         let .Some(text) = value.value else { continue }
         let n = std.num.parse_i64(text) ?? fail NotFound {}
         if n < 0 { fail Diagnostic { code: if clause == "limitCount" { "2201W" } else { "2201X" } } }
-        if clause == "limitCount" { limit = n.to_u64() } else { offset = n.to_u64() }
+        if clause == "limitCount" { limit = .Some(n.to_u64()) } else { offset = n.to_u64() }
     }
+    (limit, offset)
+}
+
+priv fn catalog_page(move result: CatalogRows, query: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
+    let (explicit_limit, offset) = query_page_bounds(query)?
+    let limit = explicit_limit ?? result.rows.len()
     if attribute(query, "limitOption")? == "LIMIT_OPTION_WITH_TIES" && !result.rows.is_empty() {
         if result.order_keys.is_empty() { fail Diagnostic { code: "42601" } }
         if offset < result.rows.len() && limit > 0 && limit < result.rows.len()-offset {

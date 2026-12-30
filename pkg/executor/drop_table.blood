@@ -69,6 +69,57 @@ priv fn temporary_commit(mut e: transactions.Engine, tx: u64, now: u64)
 priv struct DropProgress {
     at: u64 = 0, probe: Option<Vec<u8>> = .None, waiting: Option<str> = .None,
     shared: Vec<str> = [], local: Vec<str> = [],
+    owned_shared: Vec<(str, str)> = [], owned_local: Vec<(str, str)> = [],
+}
+
+priv fn find_owned_sequence(table: catalog.Table, seq_name: str) -> Option<u64> {
+    if !table.view.is_empty() { return .None }
+    for pos in 0..table.columns.len() {
+        let col = table.columns[pos]
+        if (col.serial || !col.identity.is_empty()) && sequence_label(table, pos) == seq_name {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+priv fn owned_sequence_owner(mut e: transactions.Engine, s: Session, now: u64, space: str, input: str)
+    -> Option<(str, bool)> needs { std.sys.Fs, commit.Events } fails { catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let range = catalog.tables()
+    if space.is_empty() {
+        e.use_temporary(tx, true)?
+        e.start_at(tx, now)?
+        let found_temp = for entry in e.scan(tx, range.lower, range.upper)? {
+            let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+            if bytes.is_empty() { continue }
+            let table = catalog.decode(bytes)?
+            if find_owned_sequence(table, input).is_some() { break table.name.clone() }
+        } else { "" }
+        e.end_statement(tx)?
+        e.use_temporary(tx, false)?
+        if !found_temp.is_empty() { return .Some((found_temp, true)) }
+    }
+    e.use_temporary(tx, false)?
+    e.start_at(tx, now)?
+    let spaces: Vec<str> = if space.is_empty() { search_path(s) } else { [space.clone()] }
+    let tables: Vec<catalog.Table> = []
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        if !bytes.is_empty() { tables.push(catalog.decode(bytes)?) }
+    }
+    e.end_statement(tx)?
+    for schema in spaces {
+        let expected = if schema == "public" { "" } else { schema.clone() }
+        for table in tables {
+            let (owner_space, _) = relation_parts(table.name)
+            let actual = if owner_space == "public" { "" } else { owner_space }
+            if actual == expected && find_owned_sequence(table, input).is_some() {
+                return .Some((table.name.clone(), false))
+            }
+        }
+    }
+    .None
 }
 
 priv fn check_pending_references(s: Session, name: str) fails { Diagnostic } {
@@ -99,16 +150,25 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
         progress.at = i + 1
         e.use_temporary(tx, false)?
         let (space, input) = cmd.targets[i]
-        let (name, temporary) = if progress.waiting is .Some(label) { (label.clone(), false) } else {
+        let owned_target = false
+        let (name, temporary) = if progress.waiting is .Some(label) {
+            if label.starts_with("owned:") {
+                owned_target = true
+                (label[6..].clone(), false)
+            } else { (label.clone(), false) }
+        } else {
             try { utility_name(mut e, s, space, input)? } catch {
                 Diagnostic { code: "42P01", .. } => {
-                    if cmd.missing_ok { continue }
-                    fail Diagnostic { code: if index { "42704" } else { "42P01" } }
+                    if cmd.tag == "DROP SEQUENCE" && owned_sequence_owner(mut e, s, now, space, input)? is .Some((owner, local_owner)) {
+                        owned_target = true
+                        (owner, local_owner)
+                    } else if cmd.missing_ok { continue }
+                    else { fail Diagnostic { code: if index { "42704" } else { "42P01" } } }
                 },
                 _ => ?,
             }
         }
-        if !temporary && (space.is_empty() || space == "pg_catalog") && catalog.system_relation(input) is .Some(system) {
+        if !owned_target && !temporary && (space.is_empty() || space == "pg_catalog") && catalog.system_relation(input) is .Some(system) {
             let same = if system is .Index { index } else if system is .ReadOnlyView { cmd.tag == "DROP VIEW" } else { cmd.tag == "DROP TABLE" }
             fail Diagnostic { code: if same { "42501" } else { "42809" } }
         }
@@ -127,14 +187,22 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
         } else { e.relation(tx, key, .TableAccessExclusive)? }
         if !acquired {
             progress.at = i
-            progress.waiting = .Some(name.clone())
+            progress.waiting = .Some(if owned_target { "owned:$name" } else { name.clone() })
             return false
         }
         e.use_temporary(tx, temporary)?
         if index && cmd.missing_ok && !e.relation_exists(tx, key)? { continue }
         if !index {
             e.start_at(tx, now)?
-            if cmd.tag == "DROP SEQUENCE" {
+            if owned_target {
+                let table = read_schema(mut e, tx, name, key, 0)?
+                if find_owned_sequence(table, input).is_none() {
+                    e.end_statement(tx)?
+                    if cmd.missing_ok { continue }
+                    fail Diagnostic { code: "42P01" }
+                }
+                let _ = row_access(mut e, s, table, "owner", false, space.is_empty(), 0)?
+            } else if cmd.tag == "DROP SEQUENCE" {
                 if e.get(tx, catalog.sequence_key(name)?)?.is_none() { fail Diagnostic { code: "42809" } }
             } else {
                 let table = read_schema(mut e, tx, name, key, 0)?
@@ -143,7 +211,12 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
             }
             e.end_statement(tx)?
         }
-        if temporary {
+        if owned_target {
+            let pair = (name.clone(), input.clone())
+            if temporary {
+                if !progress.owned_local.contains(pair) { progress.owned_local.push(move pair) }
+            } else if !progress.owned_shared.contains(pair) { progress.owned_shared.push(move pair) }
+        } else if temporary {
             if !progress.local.contains(name) { progress.local.push(name.clone()) }
         } else if !progress.shared.contains(name) { progress.shared.push(name.clone()) }
     }
@@ -218,11 +291,13 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
         // Shared writes can wait and replay. Private writes cannot wait.
         for temporary in [false, true] {
             let names = if temporary { progress.local } else { progress.shared }
-            if names.is_empty() { continue }
+            let owned = if temporary { progress.owned_local } else { progress.owned_shared }
+            if names.is_empty() && owned.is_empty() { continue }
             e.use_temporary(tx, temporary)?
             if cmd.tag == "DROP INDEX" {
                 for name in names { drop_index(mut e, s, name, temporary)? }
             } else if cmd.tag == "DROP SEQUENCE" {
+                for (owner, seq_name) in owned { drop_owned_sequence(mut e, s, owner, seq_name, temporary, cmd.cascade)? }
                 for name in names { remove_sequence(mut e, tx, name)? }
             } else { remove_drop_tables(mut e, s, names, temporary, cmd.cascade)? }
         }
@@ -230,6 +305,22 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
     e.end_statement(tx)?
     progress = .{}
     .Some(.Command(cmd.tag.clone()))
+}
+
+priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, seq_name: str, temporary: bool, cascade: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    if in_use(s, owner, temporary) { fail Diagnostic { code: "55006" } }
+    let key = catalog.table_key(owner)?
+    let table = read_schema(mut e, tx, owner, key, 0)?
+    let .Some(pos) = find_owned_sequence(table, seq_name) else { return }
+    if !cascade || !table.columns[pos].identity.is_empty() { fail Diagnostic { code: "2BP01" } }
+    let oid = relation_identity(mut e, tx, owner)?.oid
+    put(mut e, tx, sequence_key(table, oid, pos), .None)?
+    table.columns[pos].serial = false
+    table.columns[pos].sequence = ""
+    let _ = reserve_table_definition(mut e, tx, table, .None)?
+    put(mut e, tx, key, .Some(catalog.encode(table)?))?
 }
 
 // Domains are the user-defined types stored independently by this catalog.
