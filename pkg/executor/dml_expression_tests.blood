@@ -1,0 +1,127 @@
+namespace executor
+
+@tag("native")
+test "DML binds target aliases and evaluates each assignment against the same row" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let ddl = "CREATE TABLE t(id int primary key, a int default 10, b text not null, UNIQUE(a,b))"
+        assert s.query(mut e,1,ddl)?.results == [.Command("CREATE TABLE")]
+        assert s.query(mut e,2,"INSERT INTO t VALUES(1,1+1,concat('a',''))")?.results == [.Command("INSERT 0 1")]
+        let upsert = "INSERT INTO t AS dt VALUES(1,3,'b') ON CONFLICT(id) DO UPDATE SET a=dt.a+excluded.a,b=dt.b||excluded.b WHERE excluded.a>dt.a RETURNING dt.b,a+1"
+        let .Rows { rows,tag,.. } = s.query(mut e,3,upsert)?.results[0] else { fail NotFound {} }
+        assert tag == "INSERT 0 1" && rows == [[.Some("ab"),.Some("6")]]
+        assert s.query(mut e,4,upsert)?.results[0] is .Rows { rows: none,tag: "INSERT 0 0",.. } && none.is_empty()
+        let update = "UPDATE t dt SET a=case when dt.a>1 then dt.a+1 else 0 end,b=b||a::text WHERE dt.b='ab' AND dt.a%2=1 RETURNING *"
+        let .Rows { rows: changed,tag: updated,.. } = s.query(mut e,5,update)?.results[0] else { fail NotFound {} }
+        assert updated == "UPDATE 1" && changed == [[.Some("1"),.Some("6"),.Some("ab5")]]
+        let moved = "INSERT INTO t AS dt VALUES(2,6,'ab5') ON CONFLICT(b,a) DO UPDATE SET id=excluded.id,a=default RETURNING *"
+        assert s.query(mut e,6,moved)?.results[0] is .Rows { rows: next,.. } && next == [[.Some("2"),.Some("10"),.Some("ab5")]]
+        let duplicate = "INSERT INTO t VALUES(2,3,'b'),(2,4,'d') ON CONFLICT(id) DO UPDATE SET a=1"
+        assert s.query(mut e,7,duplicate)?.results == [.Failure(.{ code: "21000",
+            message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
+            hint: "Ensure that no rows proposed for insertion within the same command have duplicate constrained values." })]
+        let del = "DELETE FROM t AS dt WHERE dt.a >= 10 AND (dt.b='ab5' OR dt.a=20) RETURNING dt.*"
+        assert s.query(mut e,8,del)?.results[0] is .Rows { rows: removed,tag: "DELETE 1",.. } &&
+            removed == [[.Some("2"),.Some("10"),.Some("ab5")]]
+    }
+}
+
+@tag("native")
+test "DML reports hidden targets and ambiguous conflict columns even on an empty table" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id int primary key,a int,b text)")?
+        for (prefix,suffix) in [
+            ("DELETE FROM t AS dt WHERE ","t.a>25"),
+            ("UPDATE t dt SET a=","t.a"),
+            ("UPDATE t dt SET a=dt.a RETURNING ","t.b"),
+            ("INSERT INTO t AS dt VALUES(1,3,'b') ON CONFLICT(id) DO UPDATE SET a=","t.a"),
+        ] {
+            assert s.query(mut e,2,"$prefix$suffix")?.results == [.Failure(.{ code: "42P01", position: prefix.len().to_i32()+1,
+                message: "invalid reference to FROM-clause entry for table \"t\"",
+                hint: "Perhaps you meant to reference the table alias \"dt\"." })]
+        }
+        let prefix = "INSERT INTO t VALUES(2,3,'b') ON CONFLICT(id) DO UPDATE SET a="
+        assert s.query(mut e,3,"${prefix}a+1")?.results == [.Failure(.{ code: "42702", position: prefix.len().to_i32()+1,
+            message: "column reference \"a\" is ambiguous" })]
+    }
+}
+
+@tag("native")
+test "conflict expressions bind typed parameters and can move a composite primary key" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e,"CREATE TABLE t(a int,b int,s text,PRIMARY KEY(a,b)); INSERT INTO t VALUES(1,2,'a')")?
+        let sql = r"INSERT INTO t VALUES(1,2,'b') ON CONFLICT(b,a) DO UPDATE SET a=t.b+$1,b=t.a,s=excluded.s||$3 WHERE t.a>$2 RETURNING *"
+        assert s.parse_live(mut e,sql)?.results[0] is .Rows { .. }
+        assert s.resolve_live(mut e,.None)?.parameter_types == .Some([23,23,25])
+        let inputs = BindInputs { count: 3, values: [
+            .{ format: 0,bytes: .Some([52]) }, .{ format: 0,bytes: .Some([48]) }, .{ format: 0,bytes: .Some([122]) },
+        ] }
+        assert s.resolve_live(mut e,.Some(0),inputs)?.results[0] is .Rows { .. }
+        assert s.execute_live(mut e)?.results[0] is .Rows { rows, .. } && rows == [[.Some("6"),.Some("1"),.Some("bz")]]
+        assert s.sync_live(mut e)? is .Idle
+        assert s.query_live(mut e,"INSERT INTO t VALUES(1,2,'again')")?.results == [.Command("INSERT 0 1")]
+        assert s.parse_live(mut e,"INSERT INTO t VALUES(9,1/0,'deferred')",[], "div0")?.results == [.Empty]
+        assert s.resolve_live(mut e,.Some(0),.{},"div0")?.results[0] is .Failure(Diagnostic { code: "22012", .. })
+        assert s.sync_live(mut e)? is .Idle
+    }
+}
+
+@tag("native")
+test "aliased writes with FROM and USING preserve the target range and NOT IN filters" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(k bigint primary key,v text); INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c')")?
+        assert s.query(mut e,2,"DELETE FROM t WHERE k NOT IN (1,2)")?.results == [.Command("DELETE 1")]
+        let update = "UPDATE t dt SET v=dt.v||other.v FROM t other WHERE dt.k=1 AND other.k=2 RETURNING dt.v"
+        assert s.query(mut e,3,update)?.results[0] is .Rows { rows, .. } && rows == [[.Some("ab")]]
+        let del = "DELETE FROM t AS dt USING t other WHERE dt.k=1 AND other.k=2 RETURNING dt.v"
+        assert s.query(mut e,4,del)?.results[0] is .Rows { rows: removed, .. } && removed == [[.Some("ab")]]
+    }
+}
+
+@tag("native")
+test "upsert key changes cascade after unique checks and errors leave both tables intact" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE parent(id int primary key,v text not null unique,n int check(n>0)); CREATE TABLE child(k int references parent(id) on update cascade)")?
+        let _ = s.query(mut e,2,"INSERT INTO parent VALUES(1,'x',3),(2,'y',4); INSERT INTO child VALUES(1)")?
+        let move_key = "INSERT INTO parent VALUES(3,'x',5) ON CONFLICT(v) DO UPDATE SET id=excluded.id"
+        assert s.query(mut e,3,move_key)?.results == [.Command("INSERT 0 1")]
+        let prefix = "INSERT INTO parent VALUES(4,'x',5) ON CONFLICT(v) DO UPDATE SET "
+        for (rhs,code,detail) in [
+            ("n=parent.n-excluded.n","23514","Failing row contains (3, x, -2)."),
+            ("v=NULL","23502","Failing row contains (3, null, 3)."),
+            ("id=2","23505","Key (id)=(2) already exists."),
+            ("n=1/0 WHERE parent.id=1","22012",""),
+        ] {
+            let .Failure(error) = s.query(mut e,4,"$prefix$rhs")?.results[0] else { fail NotFound {} }
+            assert error.code == code && error.detail == detail
+        }
+        assert s.query(mut e,5,"${prefix}n=parent.n/0 WHERE parent.id=1")?.results == [.Command("INSERT 0 0")]
+        assert s.query(mut e,6,"SELECT * FROM child")?.results[0] is .Rows { rows, .. } && rows == [[.Some("3")]]
+        assert s.query(mut e,7,"SELECT * FROM parent ORDER BY id")?.results[0] is .Rows { rows: parents, .. } &&
+            parents == [[.Some("2"),.Some("y"),.Some("4")],[.Some("3"),.Some("x"),.Some("3")]]
+        assert s.query(mut e,8,"CREATE TABLE draws(id int primary key, v float8 unique); INSERT INTO draws(id) VALUES(1),(2),(3)")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 3")]
+        assert s.query(mut e,9,"UPDATE draws SET v = random()")?.results == [.Command("UPDATE 3")]
+        let .Rows { rows: randoms, .. } = s.query(mut e,10,"SELECT v FROM draws ORDER BY id")?.results[0] else { fail NotFound {} }
+        assert randoms.len() == 3 && randoms[0][0].is_some() && randoms[0] != randoms[1] && randoms[1] != randoms[2] && randoms[0] != randoms[2]
+    }
+}

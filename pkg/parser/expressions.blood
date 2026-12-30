@@ -197,11 +197,18 @@ priv fn ordering(node: std.json.DocNode) -> (Option<ColumnRef>, bool) fails { No
     let descending = false
     if node.get("sortClause") is .Some(sort) {
         let term = child(one(sort)?, "SortBy")?
-        fields(term, ["node", "sortby_dir", "sortby_nulls", "location"])?
+        fields(term, ["node", "sortby_dir", "sortby_nulls", "useOp", "location"])?
         let dir = text(term, "sortby_dir")?
-        descending = dir == "SORTBY_DESC"
-        if (dir != "SORTBY_DEFAULT" && dir != "SORTBY_ASC" && !descending) ||
-            text(term, "sortby_nulls")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
+        if dir == "SORTBY_USING" {
+            let ops = child(term, "useOp")?
+            let op = field_name(ops, ops.len()-1)?
+            if op != "<" && op != ">" { fail NotFound {} }
+            descending = op == ">"
+        } else {
+            descending = dir == "SORTBY_DESC"
+            if dir != "SORTBY_DEFAULT" && dir != "SORTBY_ASC" && !descending { fail NotFound {} }
+        }
+        if text(term, "sortby_nulls")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
         let .Column(field) = reference(child(term, "node")?)? else { fail NotFound {} }
         order = .Some(field)
     }
@@ -248,7 +255,19 @@ priv fn select_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
     let targets: Vec<ResultTarget> = []
     let count = false
     if node.get("targetList") is .Some(list) {
-        if list.len() == 1 && child(child(one(list)?, "ResTarget")?, "val")?.get("FuncCall") is .Some(call) {
+        if node.get("lockingClause").is_some() {
+            if (try result_targets(list, true)) is .Ok(columns) { targets = columns }
+            else {
+                // The row-locking executor needs physical source identities
+                // until after rechecks. Bind scalar targets separately.
+                let names = std.buf.new<str>()
+                names.push("targetList")
+                let values = std.buf.new<std.json.Value>()
+                values.push(list.to_value())
+                at.lock_projection = .Some(.Object { keys: names, values })
+                targets = [.Star]
+            }
+        } else if list.len() == 1 && child(child(one(list)?, "ResTarget")?, "val")?.get("FuncCall") is .Some(call) {
             fields(node, ["targetList", "fromClause", "whereClause", "limitCount", "limitOffset", "limitOption", "op"])?
             let result = child(one(list)?, "ResTarget")?
             fields(result, ["val", "name", "location"])?
@@ -259,29 +278,10 @@ priv fn select_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
             count = true
         } else { targets = result_targets(list, true)? }
     }
-    let (schema, table) = relation(child(one(child(node, "fromClause")?)?, "RangeVar")?, mut at)?
-    // The supported FROM clause has a single unaliased relation. Report
-    // the first invalid OF name only after resolving the SELECT expressions.
-    if node.get("lockingClause") is .Some(clauses) {
-        let locks = clauses.elems()
-        while locks.next(clauses) is .Some(entry) {
-            let lock = child(entry, "LockingClause")?
-            if clauses.len() == 1 && text(lock, "strength")? == "LCS_FORUPDATE" {
-                at.update_lock = .Some(text(lock, "waitPolicy")?)
-            }
-            let .Some(names) = lock.get("lockedRels") else { continue }
-            let relations = names.elems()
-            while relations.next(names) is .Some(ref) {
-                let name = child(ref, "RangeVar")?
-                if at.lock_error.is_some() { break }
-                if name.get("schemaname") is .Some(_) || name.get("catalogname") is .Some(_) {
-                    at.lock_error = .Some(("42601", location(name)))
-                } else if text(name, "relname")? != table {
-                    at.lock_error = .Some(("42P01", location(name)))
-                }
-            }
-        }
-    }
+    let has_lock = node.get("lockingClause").is_some()
+    let (schema, table) = relation(child(one(child(node, "fromClause")?)?, "RangeVar")?, mut at, "p", has_lock, has_lock)?
+    let lock_name = if at.target_alias.is_empty() { table.clone() } else { at.target_alias.clone() }
+    locking_clause(node, [lock_name], mut at)?
     let (key, descending) = ordering(node)?
     let order: Option<str> = .None
     if key is .Some(field) {
@@ -289,13 +289,18 @@ priv fn select_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
         at.order_qualifier = field.qualifier
         order = .Some(field.name)
     }
-    let (filter, excluded) = predicate(node, mut at, true)?
+    let (filter, excluded) = if at.update_lock.is_none() { predicate(node, mut at, true)? }
+        else if (try predicate(node, mut at, true)) is .Ok(bound) { bound }
+        else {
+            at.condition = std.json.encode(child(node, "whereClause")?.to_value())
+            (Option<Comparison>.None, false)
+        }
     .Select { table, schema, targets, count, predicate: filter, excluded, order, descending, page }
 }
 
 priv fn insert_rows(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
     fields(node, ["relation", "cols", "selectStmt", "override", "returningClause", "onConflictClause"])?
-    let conflict = conflict_clause(node)?
+    let conflict = conflict_clause(node,mut at)?
     at.overriding = text(node, "override")?
     let targets: Vec<(str, i32)> = []
     if node.get("cols") is .Some(cols) {
@@ -306,16 +311,16 @@ priv fn insert_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
             targets.push((text(target, "name")?, location(target)))
         }
     }
-    let (schema, table) = relation(child(node, "relation")?, mut at)?
+    let (schema, table) = relation(child(node, "relation")?, mut at, "p", true)?
     let returning = returning_targets(node,mut at)?
     // DEFAULT VALUES has no SelectStmt in the PostgreSQL grammar.
     if node.get("selectStmt").is_none() {
         at.values.push([])
-        return .Insert { table, schema, targets, conflict, rows: [[]], returning }
+        return .Insert { alias: at.target_alias.clone(), table, schema, targets, conflict, rows: [[]], returning }
     }
     let select = child(child(node, "selectStmt")?, "SelectStmt")?
     if select.get("valuesLists").is_none() {
-        return .Insert { table, schema, targets, conflict, rows: [], source: .Some(select.to_value()), returning }
+        return .Insert { alias: at.target_alias.clone(), table, schema, targets, conflict, rows: [], source: .Some(select.to_value()), returning }
     }
     fields(select, ["valuesLists", "limitOption", "op"])?
     ordinary(select)?
@@ -328,34 +333,14 @@ priv fn insert_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
         let offsets: Vec<i32> = []
         let operands = items.elems()
         while operands.next(items) is .Some(item) {
-            if item.get("SetToDefault") is .Some(value) {
-                offsets.push(location(value))
-                row.push(.Default)
-                continue
-            }
-            if item.get("A_ArrayExpr") is .Some(array) {
-                offsets.push(location(array))
-                row.push(.Expression(item.encode()))
-                continue
-            }
-            if runtime_value(item) is .Some(offset) {
-                offsets.push(offset)
-                row.push(.Expression(std.json.encode(item.to_value())))
-                continue
-            }
-            if constant_cast(item) is .Some(offset) {
-                offsets.push(offset)
-                row.push(.Expression(item.encode()))
-                continue
-            }
-            let (value, offset) = operand(item, mut at)?
+            let (value, offset) = assignment_value(item, mut at)?
             offsets.push(offset)
             row.push(value)
         }
         at.values.push(move offsets)
         rows.push(move row)
     }
-    .Insert { table, schema, targets, conflict, rows, returning }
+    .Insert { alias: at.target_alias.clone(), table, schema, targets, conflict, rows, returning }
 }
 
 priv fn returning_targets(node: std.json.DocNode, mut at: Locations) -> Vec<ResultTarget> fails { NotFound } {
@@ -376,4 +361,37 @@ priv fn returning_targets(node: std.json.DocNode, mut at: Locations) -> Vec<Resu
         if returning.is_empty() { fail NotFound {} }
     }
     returning
+}
+
+priv fn locking_clause(node: std.json.DocNode, names: [str], mut at: Locations) fails { NotFound } {
+    let .Some(clauses) = node.get("lockingClause") else { return }
+    let entries = clauses.elems()
+    while entries.next(clauses) is .Some(entry) {
+        let lock = child(entry, "LockingClause")?
+        if clauses.len() == 1 {
+            at.lock_strength = text(lock, "strength")?
+            at.update_lock = .Some(text(lock, "waitPolicy")?)
+        }
+        let .Some(targets) = lock.get("lockedRels") else { continue }
+        let relations = targets.elems()
+        while relations.next(targets) is .Some(ref) {
+            let name = child(ref, "RangeVar")?
+            if at.lock_error.is_some() { break }
+            let table = text(name, "relname")?
+            if name.get("schemaname").is_some() || name.get("catalogname").is_some() {
+                at.lock_error = .Some(("42601", location(name)))
+            } else if !(for candidate in names { if candidate == table { break true } } else { false }) {
+                at.lock_error = .Some(("42P01", location(name)))
+            }
+            at.lock_targets.push(table)
+        }
+    }
+}
+
+pub fn prepared_lock(query: std.json.Value) -> Located fails { NotFound } {
+    let .Ok(doc) = try std.json.Doc.parse(std.json.encode(query)) else { fail NotFound {} }
+    let at = Locations { values: [] }
+    let statement = select_rows(doc.root(), mut at)?
+    if at.update_lock.is_none() { fail NotFound {} }
+    .{ statement, at }
 }

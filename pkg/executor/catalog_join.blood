@@ -186,11 +186,17 @@ priv fn using_join(data: CatalogData, left: CatalogRows, right: CatalogRows, nam
         let name = attribute(names.at(i)?.get("String")?, "sval")?
         let a = using_column(left.columns, name)?
         let b = using_column(right.columns, name)?
-        if left.columns[a].field.oid != right.columns[b].field.oid { fail NotFound {} }
+        let lhs = left.columns[a].field.oid
+        let rhs = right.columns[b].field.oid
+        if lhs != rhs && !(catalog_integer(lhs) && catalog_integer(rhs)) { fail NotFound {} }
         for (prior, _) in pairs { if prior == a { fail Diagnostic { code: "42701" } } }
         pairs.push((a, b))
         let field = if keep_right { right.columns[b].field.clone() } else { left.columns[a].field.clone() }
-        if keep_left && keep_right { field.table_oid = 0; field.number = 0 }
+        if lhs != rhs {
+            field.oid = catalog_common(lhs, rhs) ?? fail NotFound {}
+            field.modifier = -1
+        }
+        if lhs != rhs || (keep_left && keep_right) { field.table_oid = 0; field.number = 0 }
         result.columns.push(.{ field })
     }
     let joined = catalog_join(data, left, right, .None, keep_left, .None, keep_right, pairs)?
@@ -220,8 +226,7 @@ priv fn lateral_select(mut effects: ScalarEffects, data: CatalogData, move left:
     if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
     let query = derived.get("subquery")?.get("SelectStmt")?
     let bound = catalog_nested(data, query, left.columns, [])?
-    if (try spec.get("colnames")) is .Ok(names) { rename_columns(mut bound, names)? }
-    for col in mut bound.columns { col.alias = alias.clone() }
+    alias_columns(mut bound, spec, alias)?
     if keep_right {
         for expr in bound.bindings {
             if lateral_reference(expr) is .Some(position) { fail Diagnostic { code: "42P10", position } }
@@ -329,4 +334,36 @@ priv fn lateral_reference(expr: Scalar) -> Option<i32> {
     if expr.op is .Input(_) && expr.level > 0 { return .Some(expr.position) }
     for arg in expr.args { if lateral_reference(arg) is .Some(pos) { return .Some(pos) } }
     .None
+}
+
+priv fn join_range(mut effects: ScalarEffects, data: CatalogData, join: std.json.Value, mut aliases: Set<str>, implicit: bool,
+    outer: [CatalogColumn], row: [Option<str>], restriction: std.json.Value, demand: Option<u64> = .None) -> CatalogRows fails { NotFound, Diagnostic } {
+    parser.value_fields(join, ["jointype", "larg", "rarg", "quals", "usingClause", "alias"])?
+    let kind = attribute(join, "jointype")?
+    let keep_left = kind == "JOIN_LEFT" || kind == "JOIN_FULL"
+    let keep_right = kind == "JOIN_RIGHT" || kind == "JOIN_FULL"
+    if !keep_left && !keep_right && kind != "JOIN_INNER" { fail NotFound {} }
+    let child_demand: Option<u64> = if demand == .Some(0) { .Some(0) } else { .None }
+    let left = catalog_range_with(mut effects, data, join.get("larg")?, mut aliases, implicit, outer, row,
+        if keep_right { std.json.Value.Null } else { restriction.clone() }, child_demand)?
+    let rhs = join.get("rarg")?
+    let condition: Option<std.json.Value> = try join.get("quals")
+    if !keep_right && (try rhs.get("RangeFunction")) is .Ok(series) && (try series.get("ordinality")) is .Ok(_) {
+        if condition is .Some(qualifier) {
+            let value = catalog_literal(qualifier.get("A_Const")?)?
+            if value.field.oid != 16 || value.value != .Some("t") { fail NotFound {} }
+        }
+        catalog_expand_keys(data, mut left, series, mut aliases, keep_left)?
+        return left
+    }
+    if (try rhs.get("RangeSubselect")) is .Ok(derived) && (try derived.get("lateral")) is .Ok(_) {
+        let lat_demand: Option<u64> = if demand == .Some(0) { .Some(0) }
+            else if !keep_right && condition.is_none() { demand } else { .None }
+        return lateral_select(mut effects, data, move left, derived, condition, keep_left, keep_right, mut aliases, lat_demand)?
+    }
+    let right = catalog_range_with(mut effects, data, join.get("rarg")?, mut aliases, implicit, outer, row,
+        if keep_left { std.json.Value.Null } else { restriction.clone() }, child_demand)?
+    if (try join.get("usingClause")) is .Ok(names) { return using_join(data, left, right, names, keep_left, keep_right)? }
+    let on: Option<std.json.Value> = try join.get("quals")
+    return catalog_join_with(mut effects, data, left, right, on, keep_left, .None, keep_right)?
 }

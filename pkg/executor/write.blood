@@ -23,6 +23,25 @@ priv fn check_required(table: catalog.Table, i: u64, value: keys.Value) fails { 
     }
 }
 
+// Only expose input values when the caller can read the entire tuple.
+priv fn check_write_row(table: catalog.Table, values: [keys.Value], mut bound: StoredExpressions, describe: bool)
+    needs { Pglz } fails { Diagnostic, catalog.Error } {
+    let .Err(error) = try {
+        for i in 0..values.len { check_required(table,i,values[i])? }
+        check_constraints(table,values,mut bound)?
+    } else { return check_heap_width(values)? }
+    if describe && (error.code == "23502" || error.code == "23514") {
+        let parts: Vec<str> = []
+        for value in scalar_row(values) {
+            let text = value.clone() ?? "null"
+            if text.len() > 64 { text = "${text[..std.text.floor_char_boundary(text,64)]}..." }
+            parts.push(move text)
+        }
+        error.detail = "Failing row contains (${std.text.join(parts, ", ")})."
+    }
+    fail error
+}
+
 // Each posting includes its heap locator, even for duplicate values and NULL.
 priv fn index_member(table: catalog.Table, index: catalog.Index, row: Record, mut bound: StoredExpressions) -> bool fails { Diagnostic } {
     if index.predicate.is_empty() { return true }
@@ -73,7 +92,7 @@ priv fn uniqueness_key(table: catalog.Table, item: WriteIndex, row: Record, mut 
 
 // INSERT and DELETE touch every index. UPDATE moves only entries on the
 // changed column. The heap locator stays stable across primary key moves.
-priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], row: Record, present: bool, mut bound: StoredExpressions)
+priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], row: Record, present: bool, mut bound: StoredExpressions, describe: bool = false)
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     for item in indexes {
         let i = item.index.column
@@ -88,7 +107,15 @@ priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, ind
         if item.index.deferrable { continue }
         if present && previous.is_some() {
             let constraint = item.index.name.clone()
-            fail Diagnostic { code: "23505", schema: "public", table: table.name.clone(), constraint }
+            let detail = ""
+            if describe {
+                let names: Vec<str> = [if item.index.lower { "lower(${table.columns[i].name})" } else { table.columns[i].name.clone() }]
+                let values = key_values(row.values,i,item.index.tail)
+                if item.index.lower { values[0] = index_value(table,item.index,row)? }
+                for pos in item.index.tail { names.push(table.columns[pos].name.clone()) }
+                detail = "Key (${std.text.join(names, ", ")})=(${foreign_values(values)}) already exists."
+            }
+            fail Diagnostic { code: "23505", schema: "public", table: table.name.clone(), constraint, detail }
         }
         if !present && previous != .Some(heap.clone()) { fail catalog.Error.Corrupt }
         e.stage(tx, .{ key, value: if present { .Some(heap) } else { .None } })?
@@ -142,7 +169,8 @@ priv fn value_offset(at: parser.Locations, row: u64, col: u64) -> i32 {
 
 // None denotes a numeric assignment cast that overflows after analysis.
 // Unknown strings, including out-of-range values, fail during analysis.
-priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>, at: parser.Locations, mut params: Parameters)
+priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>, at: parser.Locations,
+    mut params: Parameters, fold: bool = true, planning: bool = false)
     -> Option<Vec<InsertRow>> fails { Diagnostic } {
     // Resolve target names before inspecting any VALUES expressions.
     let positions: Vec<u64> = []
@@ -194,7 +222,20 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
             let kind = table.columns[pos].kind
             // A numeric assignment cast runs after unknown literals in
             // the entire VALUES list have been resolved.
-            if custom_field(field) || custom_operand(row[i], params) {
+            if row[i] is .Expression(raw) {
+                let empty = catalog.Table { name: "", columns: [], indexes: [] }
+                let expr = write_expression(empty,raw,"",mut params)?
+                if !assignable(expr.field.oid, field_oid(field)) {
+                    fail Diagnostic { code: "42804", position: offset }
+                }
+                if fold && (!planning || !has_sublink_or_volatile(expr)) {
+                    let row_rt = params.runtime.clone()
+                    row_rt.locator = row_index + 1
+                    row_rt.column = pos + 1
+                    let result = evaluate_column(empty,[],expr,params.time_zone,row_rt,params.date_style,params.interval_style)?
+                    values[pos] = assign_cell(field,expr.field.oid,result,params.time_zone,offset,params.date_style,params.interval_style)?
+                }
+            } else if row[i] is .CurrentUser || custom_field(field) || custom_operand(row[i], params) {
                 values[pos] = assign_operand(field, row[i], mut params, offset)?
             } else if row[i] is .Parameter(n) {
                 values[pos] = resolve_parameter(mut params, n, kind, offset, 0)?
@@ -239,6 +280,41 @@ priv fn return_rows(mut fetch: Fetch, table: catalog.Table, oid: u32, move sourc
     take_rows(mut fetch, fields)?
 }
 
+priv fn expr_uses_column(expr: Scalar, col: u64) -> bool {
+    if expr.op is .Input(i) && i == col { return true }
+    for arg in expr.args {
+        if expr_uses_column(arg, col) { return true }
+    }
+    false
+}
+
+priv fn conflict_lock_mode(table: catalog.Table, indexes: [WriteIndex], assignments: [Assignment],
+    mut bound: StoredExpressions) -> locks.Mode fails { Diagnostic } {
+    let modified: Set<u64> = Set.new()
+    for item in assignments { let _ = modified.insert(item.column) }
+    for col in 0..table.columns.len() {
+        if table.columns[col].generated.is_empty() { continue }
+        let gen = bind_expression(table, table.columns[col].generated)?
+        for src in modified.items_view() {
+            if expr_uses_column(gen, src) { let _ = modified.insert(col); break }
+        }
+    }
+    for item in indexes {
+        if !item.primary && !item.index.unique { continue }
+        if modified.contains(item.index.column) { return .Update }
+        for pos in item.index.tail {
+            if modified.contains(pos) { return .Update }
+        }
+        if !item.index.predicate.is_empty() {
+            let pred = stored_predicate(mut bound, table, item.index.predicate)?
+            for col in modified.items_view() {
+                if expr_uses_column(pred, col) { return .Update }
+            }
+        }
+    }
+    .NoKeyUpdate
+}
+
 priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, access: RowAccess, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
     conflict: Option<parser.Conflict>, returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
     mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
@@ -254,9 +330,12 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
     let object = relation_identity(mut e, tx, table.name)?
     let bound = StoredExpressions {}
     let arbiter: Option<Arbiter> = .None
+    let conflict_mode = locks.Mode.NoKeyUpdate
     if conflict is .Some(clause) {
-        let target = bind_conflict(table, clause)?
-        check_arbiter(table,indexes, target, mut bound)?
+        let target = bind_conflict(table,clause,at.target_alias,mut params)?
+        check_arbiter(table,indexes,target,mut bound)?
+        fold_assignments(table,mut target.assignments,params)?
+        conflict_mode = conflict_lock_mode(table, indexes, target.assignments, mut bound)?
         arbiter = .Some(move target)
     }
     if batch.is_empty() {
@@ -265,7 +344,9 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
         return return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move sources, [], "INSERT 0")?
     }
     let .Some(id) = e.reserve_range(tx, catalog.counter(object.oid), batch.len())? else { fail Diagnostic { code: "54000" } }
+    let describe = conflict.is_some() && params.role == "postgres"
     let affected: Set<u64> = Set.new()
+    let parent_keys: Vec<(Vec<keys.Value>, Option<Vec<keys.Value>>)> = []
     let count = 0u64
     let data: Vec<Record> = []
     for row in move batch {
@@ -279,25 +360,48 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
         }
         generate_stored(table, mut values, mut bound)?
         if !permits_row(access, values, "insert", true)? { fail Diagnostic { code: "42501" } }
-        for i in 0..values.len() { check_required(table, i, values[i])? }
-        check_constraints(table, values, mut bound)?
-        check_heap_width(values)?
+        check_write_row(table,values,mut bound,describe)?
         let record = Record { id, values: move values }
         if arbiter is .Some(target) {
             if conflict_row(mut e, tx, table, indexes, target, record, mut bound)? is .Some(heap) {
                 if target.assignments.is_empty() { continue }
                 let locator = catalog.locator(heap)?
-                if !affected.insert(locator) { fail Diagnostic { code: "21000" } }
-                let .Some(bytes) = locked(mut e, tx, heap)? else { fail catalog.Error.Corrupt }
-                let old = Record { id: locator, values: catalog.decode_row(table, bytes)? }
-                if !permits_row(access, old.values, "update")? { fail Diagnostic { code: "42501" } }
-                if !target.enabled { let _ = affected.remove(locator); continue }
-                let changes: Vec<(u64, keys.Value)> = []
-                for (dest, src) in target.assignments {
-                    check_required(table, dest, record.values[src])?
-                    changes.push((dest, record.values[src].clone()))
+                if !affected.insert(locator) {
+                    fail Diagnostic { code: "21000", message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
+                        hint: "Ensure that no rows proposed for insertion within the same command have duplicate constrained values." }
                 }
-                let updated = replace_row(mut e, tx, table, indexes, object, old, changes, mut refs, mut bound, access)?
+                let .Locked(current) = e.lock(tx, heap, .Wait, conflict_mode)? else { fail transactions.Error.Waiting }
+                let .Some(bytes) = current else { fail catalog.Error.Corrupt }
+                let old = Record { id: locator, values: catalog.decode_row(table, bytes)? }
+                if conflict_mode is .Update && e.get(tx, catalog.referenced(table.name)?)?.is_some() {
+                    for idx in indexes {
+                        if !idx.primary { continue }
+                        let pk_key = catalog.composite(table.name, key_kinds(table, idx.index.column, table.primary_tail),
+                            key_cells(table, old.values, idx.index.column, table.primary_tail)?)?
+                        e.reference_lock(tx, pk_key, .Update)?
+                        break
+                    }
+                }
+                if !permits_row(access, old.values, "update")? { fail Diagnostic { code: "42501" } }
+                let inputs = old.values.clone()
+                for cell in record.values { inputs.push(cell.clone()) }
+                let cond_rt = params.runtime.clone()
+                cond_rt.locator = locator
+                if target.condition is .Some(expr) {
+                    if uses_wall_clock(expr) { cond_rt.wall_ns = std.sys.Clock.wall().ns }
+                    if evaluate_column(table,inputs,expr,params.time_zone,cond_rt,params.date_style,params.interval_style)? != .Some("t") {
+                        let _ = affected.remove(locator)
+                        continue
+                    }
+                }
+                let changes = project_changes(mut e,tx,now,table,object.oid,locator,target.assignments,inputs,params)?
+                let updated = replace_row(mut e, tx, table, indexes, object, old, changes, mut refs, mut bound, access, describe)?
+                for idx in indexes {
+                    if !idx.primary || e.get(tx,catalog.referenced(table.name)?)?.is_none() { continue }
+                    let before = key_values(old.values,idx.index.column,table.primary_tail)
+                    let after = key_values(updated.values,idx.index.column,table.primary_tail)
+                    if before != after { parent_keys.push((before,.Some(after))) }
+                }
                 if list is .Some(output) { buffer_returning(mut data,transition_row(output,updated.values,old.values,"UPDATE",params.runtime,updated.id,params.date_style,params.interval_style)?,output.sources)? }
                 else { buffer_returning(mut data, move updated, sources)? }
                 count += 1
@@ -306,61 +410,174 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
             if !target.assignments.is_empty() { let _ = affected.insert(id) }
         }
         count += 1
-        stage_insert(mut e,tx,table,object,indexes,record,mut refs,mut bound)?
+        stage_insert(mut e,tx,table,object,indexes,record,mut refs,mut bound,describe)?
         if list is .Some(output) { buffer_returning(mut data,transition_row(output,record.values,[],"INSERT",params.runtime,record.id,params.date_style,params.interval_style)?,output.sources)? }
         else { buffer_returning(mut data, move record, sources)? }
+    }
+    if !parent_keys.is_empty() {
+        let children = referencing_tables(mut e, tx, table.name)?
+        for (key, next) in parent_keys {
+            parent_change(mut e, tx, now, table, children, key, next, params, mut refs)?
+        }
     }
     if list is .Some(output) { return transition_output(mut fetch,output,move data,"INSERT 0")? }
     if sources.is_empty() { return .Command("INSERT 0 ${count}") }
     return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move sources, move data, "INSERT 0")?
 }
 
-priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Comparison>, at: parser.Locations, mut params: Parameters, defer_casts: bool = false)
-    -> Option<(u64, keys.Value)> fails { Diagnostic } {
+// Infer an undeclared parameter from the other operand of an operator.
+// Casts, function signatures and declared inputs have already supplied
+// their own types through the normal query parameter binders.
+priv fn write_parameters(node: std.json.Value, columns: [CatalogColumn], mut params: Parameters, mut data: CatalogData)
+    fails { NotFound, Diagnostic } {
+    if node.is_array() {
+        for i in 0..node.len() { write_parameters(node.at(i)?,columns,mut params,mut data)? }
+    } else if node is .Object { keys, .. } {
+        if (try node.get("A_Expr")) is .Ok(op) && (try op.get("lexpr")) is .Ok(_) {
+            for (side,opposite) in [("lexpr","rexpr"),("rexpr","lexpr")] {
+                let arg = op.get(side)?
+                if (try arg.get("ParamRef")) is .Ok(param) {
+                    let n = param.get("number")?.as_u64() ?? fail NotFound {}
+                    if data.parameters.contains(n) { continue }
+                    let oid = catalog_expr(data,columns,op.get(opposite)?)?.field.oid
+                    catalog_parameter(arg,mut params,mut data,if oid == 705 { 25 } else { oid.to_u32() },parser.value_location(op))?
+                }
+            }
+        }
+        if (try node.get("TypeCast")) is .Ok(cast) && (try cast.get("arg")?.get("ParamRef")) is .Ok(param) {
+            let n = param.get("number")?.as_u64() ?? fail NotFound {}
+            if !data.parameters.contains(n) {
+                let oid = type_oid_named(catalog_name(cast.get("typeName")?.get("names")?)?)?
+                catalog_parameter(cast.get("arg")?,mut params,mut data,oid.to_u32(),0)?
+            }
+        }
+        for i in 0..keys.len() { write_parameters(node.get(keys.get(i))?,columns,mut params,mut data)? }
+    }
+}
+
+// An upsert exposes both ranges, including their unqualified names.
+// Their column offsets match the locked tuple followed by EXCLUDED.
+priv fn write_expression(table: catalog.Table, raw: str, alias: str, mut params: Parameters,
+    conflict: bool = false, predicate: bool = false) -> Scalar fails { Diagnostic } {
+    if raw.is_empty() { return scalar("", 16, .Some("t")) }
+    if !conflict && alias.is_empty() && !params.enabled {
+        if predicate { return bind_predicate(table,raw,viewer(params))? }
+        return bind_expression(table,raw,viewer(params))?
+    }
+    let .Ok(node) = try std.json.Value.parse(raw) else { fail Diagnostic { code: "XX000" } }
+    let columns: Vec<CatalogColumn> = []
+    let ranges: Vec<str> = [target_name(table,alias)]
+    if conflict { ranges.push("excluded") }
+    for name in ranges {
+        for col in table.columns {
+            columns.push(.{ alias: name.clone(), field: .{ name: col.name.clone(), oid: field_oid(col), modifier: field_modifier(col) } })
+        }
+    }
+    let data = CatalogData { user_name: params.role.clone(), login: params.role.clone(), time_zone: params.time_zone.clone() }
+    try {
+        if params.enabled {
+            catalog_parameters(node,mut params,mut data)?
+            session_parameters(node,mut params,mut data)?
+            write_parameters(node,columns,mut params,mut data)?
+            if predicate { catalog_parameter(node,mut params,mut data,16,0)? }
+        }
+        let expr = catalog_expr(data,columns,node)?
+        if predicate { catalog_truth(move expr)? } else { expr }
+    } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        Diagnostic { code: "42P01", position, .. } => fail write_diagnostic(table,alias,node,.{ code: "42P01", position })?,
+        Diagnostic { code: "42702", position, .. } => fail write_diagnostic(table,alias,node,.{ code: "42702", position })?,
+        _ => ?,
+    }
+}
+
+priv struct Assignment {
+    column: u64, value: keys.Value = .Null, expression: Option<Scalar> = .None, use_default: bool = false,
+}
+
+priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Comparison>, at: parser.Locations, mut params: Parameters, defer_casts: bool = false, conflict: bool = false)
+    -> Option<Assignment> fails { Diagnostic } {
     let pos = 0u64
     let value = keys.Value.Null
     if assignment is .Some(set) {
         if system_column(set.column).is_some() { fail Diagnostic { code: "0A000", position: at.target } }
         pos = column(table, set.column, at.target)?
         let field = table.columns[pos]
-        if set.value is .Default { return .Some((pos, .Null)) }
+        if set.value is .Default { return .Some(.{ column: pos, use_default: true }) }
         if field.identity == "a" || !field.generated.is_empty() { fail Diagnostic { code: "428C9" } }
-        if !at.subscripts.is_empty() { return .Some((pos,.Null)) }
+        if !at.subscripts.is_empty() { return .Some(.{ column: pos }) }
         if set.value is .Expression(raw) {
-            let expr = bind_expression(table, raw, viewer(params))?
+            let expr = write_expression(table,raw,at.target_alias,mut params,conflict)?
             if !assignable(expr.field.oid, field_oid(field)) {
                 fail Diagnostic { code: "42804", position: at.assignment }
             }
-            return .Some((pos,.Null))
+            return .Some(.{ column: pos, expression: .Some(move expr) })
         }
-        if custom_field(field) || custom_operand(set.value, params) { return .Some((pos, assign_operand(field, set.value, mut params, at.assignment)?)) }
-        if set.value is .CurrentUser { return .Some((pos, convert(field.kind, .String(params.role.clone()), at.assignment)?)) }
+        if custom_field(field) || custom_operand(set.value, params) { return .Some(.{ column: pos, value: assign_operand(field, set.value, mut params, at.assignment)? }) }
+        if set.value is .CurrentUser { return .Some(.{ column: pos, value: convert(field.kind, .String(params.role.clone()), at.assignment)? }) }
         numeric_input(set.value, at.assignment)?
         let kind = table.columns[pos].kind
         if defer_casts && set.value is .Parameter(n) &&
             ((params.types[n-1] == 20 && kind is .Int4) || (kind is .Varchar(limit) && limit > 0)) {
             params.update_casts.push((n, kind, at.assignment))
-            return .Some((pos, .Null))
+            return .Some(.{ column: pos })
         }
         if numeric_overflow(kind, set.value) { return .None }
         value = if set.value is .Parameter(n) { resolve_parameter(mut params, n, kind, at.assignment, 0)? }
             else { convert(kind, set.value, at.assignment)? }
         if kind is .Varchar(_) { value = bounded(kind, value)? }
     }
-    .Some((pos, value))
+    .Some(.{ column: pos, value })
 }
 
-priv fn additional_assignments(table: catalog.Table, first: u64, extra: [(str, parser.Literal, i32, i32)], mut params: Parameters, defer_casts: bool = false)
-    -> Vec<(u64, keys.Value)> fails { Diagnostic } {
-    let changes: Vec<(u64, keys.Value)> = []
+priv fn additional_assignments(table: catalog.Table, first: Option<u64>, extra: [(str, parser.Literal, i32, i32)], alias: str,
+    mut params: Parameters, defer_casts: bool = false, conflict: bool = false) -> Vec<Assignment> fails { Diagnostic } {
+    let changes: Vec<Assignment> = []
     let seen: Set<u64> = Set.new()
-    let _ = seen.insert(first)
+    if first is .Some(pos) { let _ = seen.insert(pos) }
     for (name, item, target, assignment) in extra {
-        let at = parser.Locations { target, assignment, values: [] }
+        let at = parser.Locations { target, assignment, target_alias: alias.clone(), values: [] }
         let set = parser.Comparison { column: name.clone(), value: item.clone() }
-        let .Some((pos, value)) = resolve_assignment(table, .Some(set), at, mut params, defer_casts)? else { fail Diagnostic { code: "22003" } }
-        if !seen.insert(pos) { fail Diagnostic { code: "42601" } }
-        changes.push((pos, value))
+        let .Some(change) = resolve_assignment(table,.Some(set),at,mut params,defer_casts,conflict)? else { fail Diagnostic { code: "22003" } }
+        if !seen.insert(change.column) { fail Diagnostic { code: "42601", message: "multiple assignments to same column \"$name\"" } }
+        changes.push(move change)
+    }
+    changes
+}
+
+// PostgreSQL plans constant arithmetic before deciding whether a
+// conflict or a qualifying row exists. Leave row-dependent expressions
+// and volatile calls for the locked tuple.
+priv fn fold_assignments(table: catalog.Table, mut assignments: Vec<Assignment>, params: Parameters) fails { Diagnostic } {
+    for item in mut assignments {
+        let .Some(expr) = item.expression else { continue }
+        if !(expr.op is .Math(_)) || first_slot(expr).is_some() || has_sublink_or_volatile(expr) { continue }
+        let value = evaluate_column(table,[],expr,params.time_zone,params.runtime,params.date_style,params.interval_style)?
+        item.value = assign_cell(table.columns[item.column],expr.field.oid,value,params.time_zone,0,params.date_style,params.interval_style)?
+        item.expression = .None
+    }
+}
+
+priv fn project_changes(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, oid: u32, id: u64,
+    assignments: [Assignment], inputs: [keys.Value], params: Parameters, defaults: [Option<keys.Value>] = []) -> Vec<(u64, keys.Value)>
+    needs { std.sys.Fs, commit.Events, std.sys.Clock }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let changes: Vec<(u64, keys.Value)> = []
+    for idx in 0..assignments.len {
+        let item = assignments[idx]
+        let pos = item.column
+        let cell = if item.use_default {
+            if idx < defaults.len && defaults[idx] is .Some(pre) { pre.clone() }
+            else { row_default(mut e,tx,now,table,oid,pos,id,params)? }
+        } else if item.expression is .Some(expr) {
+            let runtime = params.runtime.clone()
+            runtime.locator = id
+            runtime.column = pos+1
+            if uses_wall_clock(expr) { runtime.wall_ns = std.sys.Clock.wall().ns }
+            let result = evaluate_column(table,inputs,expr,params.time_zone,runtime,params.date_style,params.interval_style)?
+            assign_cell(table.columns[pos],expr.field.oid,result,params.time_zone,0,params.date_style,params.interval_style)?
+        } else { item.value.clone() }
+        changes.push((pos,move cell))
     }
     changes
 }
@@ -372,7 +589,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     let filter = stored_filter(table, predicate, at, mut params)?
     let list = return_list(table,at,false,params.time_zone)?
     let action = if assignment.is_some() { "update" } else { "delete" }
-    let condition = bind_predicate(table, at.condition, viewer(params))?
+    let condition = write_expression(table,at.condition,at.target_alias,mut params,false,true)?
     let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path, .Constant, access, action, plan.forced && plan.path is .Heap)?
     let projection = if joined is .Some(source) { Projection { width: source.returning.len(), sources: source.returning.clone() } }
         else { returning_projection(table, returning, fetch)? }
@@ -384,7 +601,8 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         return return_rows(mut fetch, table, oid, move projection.sources, [], "UPDATE")?
     }
     let resolved = resolve_assignment(table, assignment, at, mut params)?
-    let .Some((pos, value)) = resolved else { fail Diagnostic { code: "22003" } }
+    let .Some(first) = resolved else { fail Diagnostic { code: "22003" } }
+    let pos = first.column
     command_started = true
     if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
     let data: Vec<Record> = []
@@ -392,18 +610,19 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     let count = 0u64
     let bound = StoredExpressions {}
     let parent_keys: Vec<(Vec<keys.Value>, Option<Vec<keys.Value>>)> = []
-    let changes = additional_assignments(table, pos, extra, mut params)?
-    if assignment.is_some() { changes.push((pos, value)) }
+    let assignments: Vec<Assignment> = []
+    if assignment.is_some() {
+        assignments.push(move first)
+        let rest = additional_assignments(table,.Some(pos),extra,at.target_alias,mut params)?
+        for item in move rest { assignments.push(move item) }
+        fold_assignments(table,mut assignments,params)?
+    }
     let primary: Option<u64> = .None
     for index in plan.writes {
         if index.primary && e.get(tx, catalog.referenced(table.name)?)?.is_some() { primary = .Some(index.index.column) }
     }
-    let expression: Option<Scalar> = if assignment is .Some(set) && set.value is .Expression(raw) {
-        .Some(bind_expression(table, raw, viewer(params))?)
-    } else { .None }
     let cond_wall = !at.condition.is_empty() && uses_wall_clock(condition)
-    let expr_wall = if expression is .Some(ex) { uses_wall_clock(ex) } else { false }
-    let assign_default = assignment is .Some(set) && set.value is .Default
+    let target_field = if pos < table.columns.len() { table.columns[pos].clone() } else { catalog.Field { name: "", kind: .Int4 } }
     for candidate in candidates {
         check_time(e.deadline())?
         if !at.condition.is_empty() {
@@ -413,37 +632,34 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             if evaluate_column(table,candidate.values,condition,params.time_zone,cand_rt,params.date_style,params.interval_style)? != .Some("t") { continue }
         }
         let matched = 0u64
+        let joined_value = keys.Value.Null
         if joined is .Some(source) {
-            let .Some((i, cell)) = join_match(source, candidate.values, table.columns[pos], e.deadline(), [], candidate.id, pos)? else { continue }
+            let .Some((i, cell)) = join_match(source, candidate.values, target_field, e.deadline(), [], candidate.id, pos)? else { continue }
             matched = i
-            if assignment.is_some() && !assign_default { changes[changes.len()-1] = (pos, cell) }
+            joined_value = cell
         }
         // PostgreSQL evaluates DEFAULT projections (including nextval) after
         // initial scan/join filtering and before attempting the tuple lock.
-        for i in 0..changes.len() {
-            let use_default = if i == extra.len { assign_default }
-                else { let (_,item,_,_) = extra[i]; item is .Default }
-            if use_default {
-                let (slot,_) = changes[i]
-                changes[i] = (slot,row_default(mut e,tx,now,table,object.oid,slot,candidate.id,params)?)
+        let pre_defaults: Vec<Option<keys.Value>> = []
+        for item in assignments {
+            if item.use_default {
+                pre_defaults.push(.Some(row_default(mut e,tx,now,table,object.oid,item.column,candidate.id,params)?))
+            } else {
+                pre_defaults.push(.None)
             }
         }
-        // Validate non-DEFAULT projected cells before attempting the physical update.
-        if expression.is_none() && at.subscripts.is_empty() {
-            for i in 0..changes.len() {
-                let use_default = if i == extra.len { assign_default }
-                    else { let (_,item,_,_) = extra[i]; item is .Default }
-                if !use_default {
-                    let (field, cell) = changes[i]
-                    check_required(table, field, cell)?
-                }
+        if joined.is_none() && at.subscripts.is_empty() {
+            for item in assignments {
+                if !item.use_default && item.expression.is_none() { check_required(table,item.column,item.value)? }
             }
         }
         let key = catalog.heap(table.name, candidate.id)?
-        let .Some(bytes) = locked(mut e, tx, key)? else { continue }
+        let mode: locks.Mode = if assignment.is_some() { .NoKeyUpdate } else { .Update }
+        let .Locked(current) = e.lock(tx, key, .Wait, mode)? else { fail transactions.Error.Waiting }
+        let .Some(bytes) = current else { continue }
         let old = Record { id: candidate.id, values: catalog.decode_row(table, bytes)? }
         // Recheck the predicate against the latest locked row.
-        if !at.condition.is_empty() {
+        if !at.condition.is_empty() && (old.values != candidate.values || cond_wall) {
             let row_rt = params.runtime.clone()
             row_rt.locator = old.id
             row_rt.column = pos + 1
@@ -451,23 +667,17 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             if evaluate_column(table,old.values,condition,params.time_zone,row_rt,params.date_style,params.interval_style)? != .Some("t") { continue }
         }
         if !accepts(filter, old.values)? || !permits_row(access, old.values, action)? { continue }
+        let changes = project_changes(mut e,tx,now,table,object.oid,old.id,assignments,old.values,params,pre_defaults)?
         if joined is .Some(source) {
             if old.values != candidate.values {
-                let .Some((i, cell)) = join_match(source, old.values, table.columns[pos], e.deadline(), candidate.values, old.id, pos)? else { continue }
+                let .Some((i, cell)) = join_match(source, old.values, target_field, e.deadline(), candidate.values, old.id, pos)? else { continue }
                 matched = i
-                if assignment.is_some() && !assign_default { changes[changes.len()-1] = (pos, cell) }
+                joined_value = cell
             }
+            if assignment.is_some() && !assignments[0].use_default { changes[0] = (pos, move joined_value) }
         }
         if !at.subscripts.is_empty() && assignment is .Some(set) {
-            changes[changes.len()-1] = (pos,assign_subscript(table.columns[pos],old.values[pos],at.subscripts,set.value)?)
-        }
-        if expression is .Some(expr) {
-            let row_rt = params.runtime.clone()
-            row_rt.locator = old.id
-            row_rt.column = pos + 1
-            if expr_wall { row_rt.wall_ns = std.sys.Clock.wall().ns }
-            let result = evaluate_column(table,old.values,expr,params.time_zone,row_rt,params.date_style,params.interval_style)?
-            changes[changes.len()-1] = (pos,assign_cell(table.columns[pos],expr.field.oid,result,params.time_zone,0,params.date_style,params.interval_style)?)
+            changes[0] = (pos,assign_subscript(table.columns[pos],old.values[pos],at.subscripts,set.value)?)
         }
         let previous: Option<Vec<keys.Value>> = if primary is .Some(i) { .Some(key_values(old.values, i, table.primary_tail)) } else { .None }
         let prior: Vec<keys.Value> = if list.is_some() && assignment.is_some() { old.values.clone() } else { [] }
@@ -513,16 +723,14 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
 
 // Cascades use the same heap, logical meter and index maintenance as UPDATE.
 priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], object: Identity,
-    old: Record, changes: [(u64, keys.Value)], mut refs: References, mut bound: StoredExpressions, access: RowAccess = .{}) -> Record
+    old: Record, changes: [(u64, keys.Value)], mut refs: References, mut bound: StoredExpressions, access: RowAccess = .{}, describe: bool = false) -> Record
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let key = catalog.heap(table.name, old.id)?
     let next = Record { id: old.id, values: old.values.clone() }
     for (pos, value) in changes { next.values[pos] = value.clone() }
     generate_stored(table, mut next.values, mut bound)?
     if !permits_row(access, next.values, "update", true)? { fail Diagnostic { code: "42501" } }
-    for i in 0..next.values.len() { check_required(table, i, next.values[i])? }
-    check_constraints(table, next.values, mut bound)?
-    check_heap_width(next.values)?
+    check_write_row(table,next.values,mut bound,describe)?
     // A competing insert waits on unchanged mappings. Parent lookups can
     // proceed unless the UPDATE changes a primary or unique key.
     let non_key = for item in indexes {
@@ -538,14 +746,16 @@ priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
         if current != .Some(key.clone()) { fail catalog.Error.Corrupt }
     }
     e.record_row(tx, logical_record(object, table, old.id, .Update, old.values, next.values)?.len())?
-    put(mut e, tx, key, .Some(catalog.encode_row(table, next.values)?))?
+    let mode: locks.Mode = if non_key { .NoKeyUpdate } else { .Update }
+    let .Locked(_) = e.lock(tx, key, .Wait, mode)? else { fail transactions.Error.Waiting }
+    e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, next.values)?) })?
     for item in indexes {
         let idx = item.index
         if key_values(old.values, idx.column, idx.tail) == key_values(next.values, idx.column, idx.tail) &&
             index_member(table,idx,old, mut bound)? == index_member(table,idx,next, mut bound)? { continue }
         let changed = [item.clone()]
         index_row(mut e, tx, table, changed, old, false, mut bound)?
-        index_row(mut e, tx, table, changed, next, true, mut bound)?
+        index_row(mut e, tx, table, changed, next, true, mut bound, describe)?
     }
     queue_unique(table,indexes,mut refs)
     if table.reference is .Some(fk) && key_values(old.values, fk.column, fk.tail) != key_values(next.values, fk.column, fk.tail) {
@@ -555,13 +765,13 @@ priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
 }
 
 priv fn stage_insert(mut e: transactions.Engine, tx: u64, table: catalog.Table, object: Identity,
-    indexes: [WriteIndex], record: Record, mut refs: References, mut bound: StoredExpressions)
+    indexes: [WriteIndex], record: Record, mut refs: References, mut bound: StoredExpressions, describe: bool = false)
     needs { Pglz } fails { Diagnostic,catalog.Error,transactions.Error,branches.Error } {
     let key = catalog.heap(table.name, record.id)?
     if locked(mut e, tx, key)?.is_some() { fail catalog.Error.Corrupt }
     e.record_row(tx, logical_record(object, table, record.id, .Insert, [], record.values)?.len())?
     e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, record.values)?) })?
-    index_row(mut e, tx, table, indexes, record, true, mut bound)?
+    index_row(mut e, tx, table, indexes, record, true, mut bound, describe)?
     queue_unique(table,indexes,mut refs)
     child_change(table, record, mut refs)
 }

@@ -3,10 +3,13 @@ namespace executor
 priv struct Record { id: u64, values: Vec<keys.Value> }
 
 priv fn column(table: catalog.Table, name: str, position: i32) -> u64 fails { Diagnostic } {
+    let found: Option<u64> = .None
     for i in 0..table.columns.len() {
-        if table.columns[i].name == name { return i }
+        if table.columns[i].name != name { continue }
+        if found.is_some() { fail Diagnostic { code: "42702", position, message: "column reference \"$name\" is ambiguous" } }
+        found = .Some(i)
     }
-    fail Diagnostic { code: "42703", position }
+    found ?? fail Diagnostic { code: "42703", position }
 }
 
 // Unquoted constants keep their wider type through analysis. Assignment
@@ -371,6 +374,14 @@ priv struct Fetch {
     formats: Vec<u16> = [],
     // Preserve the Bind projection across write waits until the output is ready.
     bound_returning: Option<Projection> = .None,
+    lock_initialized: bool = false,
+    lock_pre_filtered: bool = false,
+    lock_has_more: bool = false,
+    scan_cursor: u64 = 0,
+    locked_skipped: u64 = 0,
+    locked_emitted: u64 = 0,
+    candidates: Vec<Record> = [],
+    join_right_ids: Vec<u64> = [],
     sources: Vec<u64> = [],
     command: str = "SELECT",
     data: Vec<Record> = [],
@@ -453,8 +464,12 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         return take_rows(mut fetch, if count { count_fields(at.count_name) } else { fields })?
     }
     if excluded { scan = .Never }
+    if at.update_lock is .Some(policy) {
+        return lock_select_rows(mut e, tx, table, access, scan, sort, descending, path, forced_heap,
+            policy, at, mut params, slice, move sources, fields, mut fetch)?
+    }
     let primary_order = !forced_heap && scan is .All && path is .Heap && sort is .Column(slot) && table.columns[slot].primary &&
-        table.view.is_empty() && slice.limit != std.u64.MAX && at.update_lock.is_none()
+        table.view.is_empty() && slice.limit != std.u64.MAX
     let input: Option<Candidates> = if primary_order {
         let group = catalog.primary_group(table.name)?
         .Some(.{ kind: .Mapping, entries: e.scan(tx,group.lower,group.upper)? })
@@ -462,7 +477,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
     let ordered = primary_order || (sort is .Column(slot) && ((scan is .All && path is .Index(_)) ||
         (scan is .Column(pos,_,_,_) && pos == slot &&
             (path is .Index(_) || (!forced_heap && table.columns[pos].primary)))))
-    let early = !count && at.update_lock.is_none() && (ordered || sort is .Constant) && slice.limit != std.u64.MAX
+    let early = !count && (ordered || sort is .Constant) && slice.limit != std.u64.MAX
     let stop = if early { slice.offset + slice.limit } else { std.u64.MAX }
     let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending, forced_heap)?
     if count { return count_rows(mut fetch, total, path, at.count_name)? }
@@ -493,7 +508,6 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         // An ordered index traversal already has ascending NULLS LAST order.
         if descending && !ordered { fetch.data.reverse() }
     }
-    if at.update_lock is .Some(policy) { lock_candidates(mut e, tx, table, access, scan, policy, slice, mut fetch)? }
     apply_page(mut fetch, slice)
     take_rows(mut fetch, fields)?
 }
