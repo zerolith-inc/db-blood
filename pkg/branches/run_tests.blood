@@ -36,6 +36,15 @@ test "a fork delta omits restored values and insert delete pairs on either side"
 }
 
 priv fn reseal_run(mut bytes: Vec<u8>) {
+    if bytes.len() >= 36 && std.bytes.eq(bytes[8..12], "ZBS1") {
+        let p_crc = std.hash.crc32c(bytes[..24])
+        bytes.put_u32_le(24, p_crc)
+        let dir_len = std.bytes.load_u32_le(bytes, 20).to_u64()
+        if dir_len >= 4 && 28 + dir_len <= bytes.len() - 4 {
+            let d_crc = std.hash.crc32c(bytes[..28 + dir_len - 4])
+            bytes.put_u32_le(28 + dir_len - 4, d_crc)
+        }
+    }
     let end = bytes.len() - 4
     let crc = std.hash.crc32c(bytes[..end])
     bytes.put_u32_le(end, crc)
@@ -52,9 +61,14 @@ test "recovery rejects noncanonical runs even with a matching CRC" {
     assert encode_blocks(saved)? == blocks
     assert encoded_size(saved.nodes[1])? == blocks[2].len()
     assert scan(saved, 1, [], .None) == c.nodes[1].changes.slice(0, 2)
-    // Magic, zone endpoints, first block row and offset, filter, external
-    // offset, and the second key (duplicate of the first).
-    for pos in [8u64, 11, 48, 53, 54, 58, 66, 83, 99] {
+    // Magic, row count, block row/rows/offset/length, fence keys, Bloom word,
+    // external offset, and duplicate second key are all rejected even after resealing.
+    let dir_len = std.bytes.load_u32_le(blocks[2], 20).to_u64()
+    let data_base = 28 + dir_len
+    for pos in [
+        8u64, 11, 28 + 16, 28 + 40, 28 + 44, 28 + 48, 28 + 56, 28 + 68, 28 + 73,
+        28 + dir_len - 12, data_base + 9, data_base + 29,
+    ] {
         let bad = blocks.clone()
         bad[2][pos] ^= 1
         reseal_run(mut bad[2])
@@ -113,4 +127,102 @@ test "overlapping checkpoint and WAL runs retain large values and shadowed delet
     ]
     let next = decode_blocks(encode_blocks(checkpoint(saved, 100000)?)?, true)?
     assert scan(next, 14, [], .None) == scan(saved, 14, [], .None)
+}
+
+@tag("native")
+test "cold point and range lookups fetch and verify single 32 KiB blocks on demand without loading entire runs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+
+        // Build a multi-block checkpointed run (> 3 blocks) with inline, tombstone, and > 256 B separated values.
+        let rows: Vec<types.Change> = []
+        for i in 0..2400u64 {
+            let k: Vec<u8> = [(i / 128).to_u8(), ((i % 128) * 2).to_u8()]
+            let v: Option<Vec<u8>> = if i == 10 {
+                .Some(Vec.filled(1024, 91u8))
+            } else if i == 2200 {
+                .Some(Vec.filled(64, 77u8))
+            } else if i % 5 == 0 {
+                .None
+            } else {
+                .Some(Vec.filled(36, (i % 251).to_u8()))
+            }
+            rows.push(.{ key: move k, value: move v })
+        }
+        let _ = db.apply(1, .Write { branch: 0, changes: move rows })?
+        let _ = db.apply(90000, .Checkpoint)?
+        let run_path = "data/run2-1-1"
+        let run_bytes = std.sys.Fs.read(run_path)?
+        assert run_bytes.len() > 95000
+
+        // 1. Verify exact byte-range budgets via range callbacks on the encoded ZBS1 image:
+        // absent keys read ONLY the 28-byte preamble + directory (zero 32 KiB data blocks).
+        let range_calls = 0u64
+        let range_bytes = 0u64
+        let cold_hdr = open_cold_run(1, run_bytes.len()) { off, len =>
+            range_calls += 1
+            range_bytes += len
+            run_bytes.slice(off, off + len)
+        }?
+        assert range_calls == 2 && range_bytes < 4096
+        let obj_cache = storage.BlockCache.new(8)
+        range_calls = 0
+        range_bytes = 0
+        assert get_cold_run(.{ bytes: [0; 16] }, 1, cold_hdr.clone(), [250, 1], mut obj_cache) { off, len =>
+            range_calls += 1
+            range_bytes += len
+            run_bytes.slice(off, off + len)
+        }?.is_none()
+        assert range_calls == 0 && range_bytes == 0 && obj_cache.len() == 0
+
+        // 2. Present inline key in the tail block fetches ONLY that single block (<= 32 KiB),
+        // and a repeated lookup hits BlockCache with zero fetches.
+        let k_tail: Vec<u8> = [(2200u64 / 128).to_u8(), ((2200u64 % 128) * 2).to_u8()]
+        let obj_hit = get_cold_run(.{ bytes: [0; 16] }, 1, cold_hdr.clone(), k_tail, mut obj_cache) { off, len =>
+            range_calls += 1
+            range_bytes += len
+            run_bytes.slice(off, off + len)
+        }?
+        assert obj_hit == .Some((1, .Some(Vec.filled(64, 77u8))))
+        assert range_calls == 1 && range_bytes <= 32768 && obj_cache.len() == 1
+        range_calls = 0
+        assert get_cold_run(.{ bytes: [0; 16] }, 1, cold_hdr, k_tail, mut obj_cache) { off, len =>
+            range_calls += 1
+            run_bytes.slice(off, off + len)
+        }? == .Some((1, .Some(Vec.filled(64, 77u8))))
+        assert range_calls == 0
+
+        db.clear_block_cache()
+        let reader = db.acquire(90000, .Branch { id: 0, at: .Head })?
+        assert db.get_cold(reader, [250, 1])?.is_none()
+        assert db.cached_blocks() == 0
+        assert db.get_cold(reader, k_tail)? == .Some(Vec.filled(64, 77u8))
+        assert db.cached_blocks() == 1
+
+        // 3. Corrupting 1 byte inside block 0 on disk does NOT break a cold read of the tail block,
+        // while probing block 0 fails Error.Corrupt before caching and succeeds once repaired.
+        db.clear_block_cache()
+        let dir_len = std.bytes.load_u32_le(run_bytes, 20).to_u64()
+        let damaged = run_bytes.clone()
+        damaged[28 + dir_len + 16] ^= 0xff
+        std.sys.Fs.write(run_path, damaged)?
+        assert db.get_cold(reader, k_tail)? == .Some(Vec.filled(64, 77u8))
+        assert db.cached_blocks() == 1
+        let k_head: Vec<u8> = [0, (10u64 * 2).to_u8()]
+        assert (try db.get_cold(reader, k_head)) is .Err(Error.Corrupt)
+        assert db.cached_blocks() == 1
+        std.sys.Fs.write(run_path, run_bytes)?
+        assert db.get_cold(reader, k_head)? == .Some(Vec.filled(1024, 91u8))
+        assert db.cached_blocks() == 2
+
+        // 4. Cold range scan over a narrow 4-key tail window matches Database.scan while caching only 1 block.
+        db.clear_block_cache()
+        let hi_tail: Vec<u8> = [(2204u64 / 128).to_u8(), ((2204u64 % 128) * 2).to_u8()]
+        assert db.scan_cold(reader, k_tail, .Some(hi_tail.clone()))? ==
+            db.scan(reader, k_tail, .Some(hi_tail))?
+        assert db.cached_blocks() == 1
+        db.finish(reader)?
+    }
 }

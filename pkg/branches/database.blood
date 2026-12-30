@@ -27,6 +27,8 @@ pub linear struct Database {
     priv deadlines: Deadlines,
     priv instance: u64,
     priv live_generation: u64 = 0,
+    priv block_cache: storage.BlockCache,
+    priv cold_headers: Map<(u64, u64), ColdRun> = Map.new(),
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
@@ -47,7 +49,7 @@ pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, co
 }
 
 priv fn restored(database: types.DatabaseId, move journal: Journal, move catalog: Catalog, observed: u64) -> Database {
-    Database { database, observed, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    Database { database, observed, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1, block_cache: storage.BlockCache.new() }
 }
 
 // A clock or execution time frame advances the WAL without advancing the database.
@@ -280,6 +282,11 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
         if !admit_rotation(db.journal, blocks, deadline_wal(db.deadlines)) { fail Error.Capacity }
         db.ready = false
         db.journal.rotate(blocks)?
+        let live_runs = db.journal.live_runs()?
+        db.block_cache.retain_runs(live_runs)
+        db.cold_headers.retain { k, _ =>
+            for pair in live_runs { if pair == k { break true } } else { false }
+        }
         db.deadlines = deadlines(next, now)
         db.catalog = move next
         db.observed = now
@@ -396,6 +403,144 @@ pub fn Database.cut(db: Database, reader: u64) -> u64 fails { Error } {
 
 pub fn Database.get(db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
     get(db.catalog, db.cut(reader)?, key)
+}
+
+pub fn Database.clear_block_cache(mut db: Database) {
+    db.block_cache.clear()
+    db.cold_headers.clear()
+}
+
+pub fn Database.cached_blocks(db: Database) -> u64 { db.block_cache.len() }
+
+priv fn fetch_local_run_range(db: Database, run_id: u64, offset: u64, length: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error } {
+    try { db.journal.read_run_range(run_id, offset, length)? } catch {
+        commit.Error.Corrupt => fail Error.Corrupt,
+        commit.Error.Invalid => fail Error.Invalid,
+        _ => fail Error.Unavailable,
+    }
+}
+
+priv fn load_local_cold_header(mut db: Database, run_id: u64) -> Option<(u64, ColdRun)>
+    needs { std.sys.Fs } fails { Error } {
+    let meta = try { db.journal.run_meta(run_id)? } catch {
+        commit.Error.Corrupt => fail Error.Corrupt,
+        commit.Error.Invalid => fail Error.Invalid,
+        _ => fail Error.Unavailable,
+    }
+    let .Some((origin, total_len)) = meta else { return .None }
+    if db.cold_headers.get_cloned((origin, run_id)) is .Some(cached) {
+        return .Some((origin, move cached))
+    }
+    let opened = open_cold_run(run_id, total_len) { off, len =>
+        fetch_local_run_range(db, run_id, off, len)?
+    }?
+    db.cold_headers.insert((origin, run_id), opened.clone())
+    .Some((origin, move opened))
+}
+
+// Resolve a point read at a pinned cut by reading and CRC32C-verifying at most
+// one 32 KiB block per candidate immutable run file via pread + BlockCache.
+pub fn Database.get_cold(mut db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { Error } {
+    let cut = db.cut(reader)?
+    let at = cut
+    while at != 0 {
+        let branch = db.catalog.nodes[node_index(db.catalog, at)].branch
+        let .Some(line) = db.catalog.index.branches.get_view(branch) else { return .None }
+        if line.slots.get_cloned(key) is .Some(slot) {
+            let history = line.histories[slot]
+            let end = revision_end(db.catalog, history, at)
+            if end > 0 {
+                let hit = history[end - 1]
+                return row_value(db.catalog.nodes[hit.node], hit.row)
+            }
+        }
+        let i = line.frozen.len()
+        while i > 0 {
+            i -= 1
+            let node_slot = line.frozen[i].node
+            let node_id = db.catalog.nodes[node_slot].id
+            if node_id > at { continue }
+            if load_local_cold_header(mut db, node_id)? is .Some((origin, cold)) {
+                let db_id = db.database
+                let cache = std.mem.replace(mut db.block_cache, storage.BlockCache.new())
+                defer { db.block_cache = move cache }
+                let found = get_cold_run(db_id, origin, cold, key, mut cache) { off, len =>
+                    fetch_local_run_range(db, node_id, off, len)?
+                }?
+                if move found is .Some((ver, val)) && ver <= at { return move val }
+            } else if line.frozen[i].index.find(db.catalog.nodes[node_slot].changes, key) is .Some(row) {
+                return row_value(db.catalog.nodes[node_slot], row)
+            }
+        }
+        at = parent_cut(db.catalog, branch)
+    }
+    .None
+}
+
+// Resolve a range scan at a pinned cut by fetching and verifying only the
+// overlapping 32 KiB blocks of immutable checkpoint run files on demand.
+pub fn Database.scan_cold(mut db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
+    -> Vec<types.Change> needs { std.sys.Fs } fails { Error } {
+    let cut = db.cut(reader)?
+    let latest: std.BTreeMap<Vec<u8>, Option<Vec<u8>>> = std.BTreeMap.new()
+    let lo = std.Bound.Included(lower.clone())
+    let hi: std.Bound<Vec<u8>> = match upper {
+        .Some(key) => .Excluded(key.clone()),
+        .None => .Unbounded,
+    }
+    let at = cut
+    while at != 0 {
+        let branch = db.catalog.nodes[node_index(db.catalog, at)].branch
+        let .Some(line) = db.catalog.index.branches.get_view(branch) else { break }
+        line.slots.for_each_range(lo, hi) { key, slot =>
+            let history = line.histories[slot]
+            let end = revision_end(db.catalog, history, at)
+            if end > 0 && !latest.contains(key) {
+                let hit = history[end - 1]
+                latest.insert(key.clone(), row_value(db.catalog.nodes[hit.node], hit.row))
+            }
+        }
+        let i = line.frozen.len()
+        while i > 0 {
+            i -= 1
+            let node_slot = line.frozen[i].node
+            let node_id = db.catalog.nodes[node_slot].id
+            if node_id > at { continue }
+            if load_local_cold_header(mut db, node_id)? is .Some((origin, cold)) {
+                let db_id = db.database
+                let cache = std.mem.replace(mut db.block_cache, storage.BlockCache.new())
+                defer { db.block_cache = move cache }
+                let entries = scan_cold_run(db_id, origin, cold, lower, upper, mut cache) { off, len =>
+                    fetch_local_run_range(db, node_id, off, len)?
+                }?
+                for (ver, change) in move entries {
+                    if ver <= at && !latest.contains(change.key) {
+                        latest.insert(change.key, move change.value)
+                    }
+                }
+            } else {
+                let rows = db.catalog.nodes[node_slot].changes
+                if !(upper is .Some(end) && std.bytes.cmp(rows[0].key, end) != .Less) {
+                    let start = line.frozen[i].index.lower_bound(rows, lower)
+                    for j in start..rows.len() {
+                        let key = rows[j].key
+                        if upper is .Some(end) && std.bytes.cmp(key, end) != .Less { break }
+                        if !latest.contains(key) {
+                            latest.insert(key.clone(), row_value(db.catalog.nodes[node_slot], j))
+                        }
+                    }
+                }
+            }
+        }
+        at = parent_cut(db.catalog, branch)
+    }
+    let out: Vec<types.Change> = []
+    latest.for_each { key, val =>
+        if val.is_some() { out.push(.{ key: key.clone(), value: val.clone() }) }
+    }
+    move out
 }
 
 pub fn Database.scan(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)

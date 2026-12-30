@@ -1,8 +1,9 @@
 namespace branches
 
-// Both forms have an identity, kind, branch, and trailing CRC32C. A tiny
-// inline leaf fits in 256 bytes and derives its directory on open. Larger
-// runs store the directory before the sorted blocks, then a payload arena.
+// ZBS0 encodes tiny inline runs (<= 256 B, no authors/versions/external values)
+// in one frame. ZBS1 prefixes sorted 32 KiB blocks and the external value arena
+// with an independently sealed directory of block key bounds, byte ranges,
+// per-block CRC32Cs and a 64-bit blocked Bloom filter for partial range reads.
 priv fn small_run(node: Node, index: storage.RunIndex) -> bool {
     node.authors.is_empty() && node.versions.is_empty() && index.key_bytes <= 256 && index.value_bytes == 0
 }
@@ -17,121 +18,393 @@ priv fn run_directory(node: Node, index: storage.RunIndex) -> Vec<u8> fails { Er
     out.push_u64_le(node.versions.len())
     for version in node.versions { out.push_u64_le(version) }
     let n = node.changes.len()
-    if n == 0 || n > std.u32.MAX.to_u64() { fail .Invalid }
+    if n == 0 || n > std.u32.MAX.to_u64() || index.blocks.len() > std.u32.MAX.to_u64() { fail .Invalid }
     out.push_u32_le(n.to_u32())
     out.push_u32_le(index.blocks.len().to_u32())
-    for i in [0u64, n - 1] {
-        let key = node.changes[i].key
-        out.push_u32_le(key.len().to_u32())
-        out.push_bytes(key)
-    }
+    out.push_u64_le(index.key_bytes)
+    out.push_u64_le(index.value_bytes)
     for block in index.blocks {
+        if block.row > std.u32.MAX.to_u64() || block.rows == 0 || block.rows > std.u32.MAX.to_u64() ||
+            block.length == 0 || block.length > std.u32.MAX.to_u64() ||
+            block.first.len() > std.u32.MAX.to_u64() || block.last.len() > std.u32.MAX.to_u64() {
+            fail .Invalid
+        }
         out.push_u32_le(block.row.to_u32())
+        out.push_u32_le(block.rows.to_u32())
         out.push_u64_le(block.offset)
+        out.push_u32_le(block.length.to_u32())
+        out.push_u32_le(block.crc)
+        out.push_u32_le(block.first.len().to_u32())
+        out.push_bytes(block.first)
+        out.push_u32_le(block.last.len().to_u32())
+        out.push_bytes(block.last)
     }
     for word in index.words { out.push_u64_le(word) }
     move out
+}
+
+priv fn external_slice(node: Node, i: u64) -> [u8] fails { Error } {
+    if node.changes[i].value is .Some(v) { return v.view_of() }
+    if node.payload.ends.is_empty() { fail .Invalid }
+    let lo = node.payload.ends[i]
+    let hi = node.payload.ends[i + 1]
+    node.payload.bytes.view_of()[lo..hi]
 }
 
 priv fn encode_run(node: Node) -> Vec<u8> fails { Error } {
     let rows = node.changes
     let index = storage.RunIndex.build(rows, node.payload)
     let small = small_run(node, index)
-    let directory: Vec<u8> = if small { [] } else { run_directory(node, index)? }
-    let length = 24 + directory.len() + index.key_bytes + index.value_bytes
-    if length > std.sys.MAX_FILE_LEN { fail .Invalid }
-    let out = Vec.with_capacity_u8(length)
-    out.push_u64_le(node.id)
-    out.push_str(if small { "ZBS0" } else { "ZBS1" })
-    out.push_u64_le(node.branch)
-    out.push_bytes(directory)
+    if small {
+        let length = 24 + index.key_bytes
+        if length > std.sys.MAX_FILE_LEN { fail .Invalid }
+        let out = Vec.with_capacity_u8(length)
+        out.push_u64_le(node.id)
+        out.push_str("ZBS0")
+        out.push_u64_le(node.branch)
+        for i in 0..rows.len() {
+            let row = rows[i]
+            if i > 0 && std.bytes.cmp(rows[i - 1].key, row.key) != .Less { fail .Invalid }
+            let size = if row.value is .Some(v) { v.len() } else { 0u64 }
+            if size > storage.INLINE_LIMIT || 8 + row.key.len() + size > commit.MAX_ENTRY_SIZE { fail .Invalid }
+            out.push_u32_le(row.key.len().to_u32())
+            out.push_u32_le(if has_value(node, i) { size.to_u32() } else { DELETE })
+            out.push_bytes(row.key)
+            if row.value is .Some(v) { out.push_bytes(v) }
+        }
+        let crc = std.hash.crc32c(out.view_of())
+        out.push_u32_le(crc)
+        return move out
+    }
+
+    let data_bytes = Vec.with_capacity_u8(index.key_bytes)
+    let copy_payload = node.payload.ends.is_empty() && index.value_bytes > 0
+    let payload_bytes = if copy_payload { Vec.with_capacity_u8(index.value_bytes) } else { [] }
     let offset = 0u64
     for i in 0..rows.len() {
         let row = rows[i]
         if i > 0 && std.bytes.cmp(rows[i - 1].key, row.key) != .Less { fail .Invalid }
         let size = if row.value is .Some(v) { v.len() } else { node.payload.length(i) }
         if 8 + row.key.len() + size > commit.MAX_ENTRY_SIZE { fail .Invalid }
-        out.push_u32_le(row.key.len().to_u32())
-        out.push_u32_le(if has_value(node, i) { size.to_u32() } else { DELETE })
-        out.push_bytes(row.key)
+        data_bytes.push_u32_le(row.key.len().to_u32())
+        data_bytes.push_u32_le(if has_value(node, i) { size.to_u32() } else { DELETE })
+        data_bytes.push_bytes(row.key)
         if size > storage.INLINE_LIMIT {
-            out.push_u64_le(offset)
+            let ext = external_slice(node, i)?
+            if ext.len() != size { fail .Invalid }
+            data_bytes.push_u64_le(offset)
+            data_bytes.push_u32_le(std.hash.crc32c(ext))
+            if copy_payload { payload_bytes.push_bytes(ext) }
             offset += size
-        } else if row.value is .Some(v) { out.push_bytes(v) }
+        } else if row.value is .Some(v) { data_bytes.push_bytes(v) }
     }
+    if data_bytes.len() != index.key_bytes || offset != index.value_bytes { fail .Invalid }
+    for b in 0..index.blocks.len() {
+        let blk = index.blocks[b]
+        index.blocks[b].crc = std.hash.crc32c(data_bytes.view_of()[blk.offset .. blk.offset + blk.length])
+    }
+    let directory = run_directory(node, index)?
+    let dir_len = directory.len() + 4
+    if dir_len > std.u32.MAX.to_u64() { fail .Invalid }
+    let length = 36 + directory.len() + index.key_bytes + index.value_bytes
+    if length > std.sys.MAX_FILE_LEN { fail .Invalid }
+    let out = Vec.with_capacity_u8(length)
+    out.push_u64_le(node.id)
+    out.push_str("ZBS1")
+    out.push_u64_le(node.branch)
+    out.push_u32_le(dir_len.to_u32())
+    let preamble_crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(preamble_crc)
+    out.push_bytes(directory)
+    let dir_crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(dir_crc)
+    out.push_bytes(data_bytes)
     if !node.payload.ends.is_empty() { out.push_bytes(node.payload.bytes) }
-    else if offset > 0 {
-        for row in rows {
-            if row.value is .Some(data) && data.len() > storage.INLINE_LIMIT { out.push_bytes(data) }
-        }
-    }
+    else if copy_payload { out.push_bytes(payload_bytes) }
     let crc = std.hash.crc32c(out.view_of())
     out.push_u32_le(crc)
     move out
 }
 
-priv fn read_run(bytes: [u8], id: u64, prior: u64) -> Option<(Node, Option<storage.RunIndex>)> {
-    if bytes.len() < 24 { return .None }
+pub struct ColdIndexedRun {
+    id: u64,
+    branch: u64,
+    authors: Vec<SqlWrite> = [],
+    versions: Vec<u64> = [],
+    row_count: u64,
+    data_base: u64,
+    payload_base: u64,
+    index: storage.RunIndex,
+}
+
+pub enum ColdRun {
+    Inline(Node),
+    Indexed(ColdIndexedRun),
+}
+
+priv fn parse_zbs1_directory(preamble: [u8], dir_with_crc: [u8], id: u64, total_len: u64) -> Option<ColdIndexedRun> {
+    if preamble.len() != 28 || dir_with_crc.len() < 4 || total_len < 36 { return .None }
+    if std.bytes.load_u64_le(preamble, 0) != id || !std.bytes.eq(preamble[8..12], "ZBS1") { return .None }
+    if std.hash.crc32c(preamble[..24]) != std.bytes.load_u32_le(preamble, 24) { return .None }
+    let dir_len = std.bytes.load_u32_le(preamble, 20).to_u64()
+    if dir_len != dir_with_crc.len() || dir_len > total_len - 32 { return .None }
+    let dir_body_len = dir_len - 4
+    let dir_crc = std.hash.crc32c_from(std.hash.crc32c(preamble), dir_with_crc[..dir_body_len])
+    if dir_crc != std.bytes.load_u32_le(dir_with_crc, dir_body_len) { return .None }
+
+    let branch = std.bytes.load_u64_le(preamble, 12)
+    let r = std.bytes.Reader.new(dir_with_crc[..dir_body_len])
+    let author_count = r.u64_le()?
+    if author_count > r.remaining() / 8 { return .None }
+    let authors: Vec<SqlWrite> = Vec.with_capacity(author_count)
+    for _ in 0..author_count {
+        authors.push(.{ version: r.u64_le()?, branch, actor: read_actor(mut r)? })
+    }
+    let version_count = r.u64_le()?
+    if version_count > r.remaining() / 8 { return .None }
+    let versions: Vec<u64> = Vec.with_capacity(version_count)
+    for _ in 0..version_count { versions.push(r.u64_le()?) }
+    let count = r.u32_le()?.to_u64()
+    let block_count = r.u32_le()?.to_u64()
+    let data_len = r.u64_le()?
+    let payload_len = r.u64_le()?
+    if count == 0 || block_count == 0 || block_count > count || (version_count != 0 && version_count != count) {
+        return .None
+    }
+    let data_base = 28 + dir_len
+    if data_len > total_len - 4 - data_base { return .None }
+    let payload_base = data_base + data_len
+    if payload_len != total_len - 4 - payload_base { return .None }
+    if block_count > r.remaining() / 32 { return .None }
+    let blocks: Vec<storage.Block> = Vec.with_capacity(block_count)
+    for b in 0..block_count {
+        let row = r.u32_le()?.to_u64()
+        let rows = r.u32_le()?.to_u64()
+        let offset = r.u64_le()?
+        let length = r.u32_le()?.to_u64()
+        let crc = r.u32_le()?
+        let first_len = r.u32_le()?.to_u64()
+        let first = r.take(first_len)?.to_vec()
+        let last_len = r.u32_le()?.to_u64()
+        let last = r.take(last_len)?.to_vec()
+        if rows == 0 || length == 0 { return .None }
+        let ord = std.bytes.cmp(first, last)
+        if ord == .Greater || (rows == 1 && ord != .Equal) || (rows > 1 && ord != .Less) { return .None }
+        if b == 0 {
+            if row != 0 || offset != 0 { return .None }
+        } else {
+            let prev = blocks[b - 1]
+            if row != prev.row + prev.rows || offset != prev.offset + prev.length ||
+                std.bytes.cmp(prev.last, first) != .Less { return .None }
+        }
+        blocks.push(.{ row, rows, offset, length, crc, first: move first, last: move last })
+    }
+    let last_b = blocks[block_count - 1]
+    if last_b.row + last_b.rows != count || last_b.offset + last_b.length != data_len { return .None }
+    let word_count = (count + 4) / 5
+    if r.remaining() != word_count * 8 { return .None }
+    let words: Vec<u64> = Vec.with_capacity(word_count)
+    for _ in 0..word_count { words.push(r.u64_le()?) }
+    if !r.is_empty() { return .None }
+    .Some(ColdIndexedRun {
+        id, branch, authors: move authors, versions: move versions, row_count: count,
+        data_base, payload_base,
+        index: .{ blocks: move blocks, words: move words, key_bytes: data_len, value_bytes: payload_len },
+    })
+}
+
+priv fn read_zbs0(bytes: [u8], id: u64, prior: u64) -> Option<Node> {
+    if bytes.len() < 24 || bytes.len() > 280 { return .None }
     let end = bytes.len() - 4
     if std.hash.crc32c(bytes[..end]) != std.bytes.load_u32_le(bytes, end) { return .None }
     let r = std.bytes.Reader.new(bytes[..end])
-    if r.u64_le()? != id { return .None }
-    let kind = r.take(4)?
-    let small = std.bytes.eq(kind, "ZBS0")
-    if !small && !std.bytes.eq(kind, "ZBS1") { return .None }
+    if r.u64_le()? != id || !std.bytes.eq(r.take(4)?, "ZBS0") { return .None }
     let branch = r.u64_le()?
+    if r.remaining() > 256 { return .None }
     let node = Node { id, prior, branch, changes: [] }
-    let count = 0u64
-    if small {
-        if r.remaining() > 256 { return .None }
-    } else {
-        let authors = r.u64_le()?
-        if authors > r.remaining() / 8 { return .None }
-        for _ in 0..authors {
-            node.authors.push(.{ version: r.u64_le()?, branch, actor: read_actor(mut r)? })
-        }
-        let versions = r.u64_le()?
-        if versions > r.remaining() / 16 { return .None }
-        for _ in 0..versions { node.versions.push(r.u64_le()?) }
-        count = r.u32_le()?.to_u64()
-        let blocks = r.u32_le()?.to_u64()
-        if count == 0 || blocks == 0 || blocks > count || (versions != 0 && versions != count) { return .None }
-        for _ in 0..2 {
-            let len = r.u32_le()?.to_u64()
-            r.skip(len)?
-        }
-        r.skip(blocks * 12 + ((count + 4) / 5) * 8)?
-        if count > r.remaining() / 8 { return .None }
-    }
-    let data = r.pos()
-    let offset = 0u64
-    while (small && !r.is_empty()) || node.changes.len() < count {
+    while !r.is_empty() {
         let i = node.changes.len()
         let n = r.u32_le()?.to_u64()
         let m = r.u32_le()?
         let size = if m == DELETE { 0u64 } else { m.to_u64() }
-        if 8 + n + size > commit.MAX_ENTRY_SIZE { return .None }
+        if size > storage.INLINE_LIMIT || 8 + n + size > commit.MAX_ENTRY_SIZE { return .None }
         let key = r.take(n)?.to_vec()
         if i > 0 && std.bytes.cmp(node.changes[i - 1].key, key) != .Less { return .None }
-        let value: Option<Vec<u8>> = .None
-        if size > storage.INLINE_LIMIT {
-            if small || r.u64_le()? != offset || size > r.remaining() || offset > r.remaining() - size { return .None }
-            if node.payload.ends.is_empty() { node.payload.ends = Vec.filled(i + 1, 0u64) }
-            offset += size
-        } else if m != DELETE { value = .Some(r.take(size)?.to_vec()) }
-        if !node.payload.ends.is_empty() { node.payload.ends.push(offset) }
+        let value: Option<Vec<u8>> = if m == DELETE { .None } else { .Some(r.take(size)?.to_vec()) }
         node.changes.push(.{ key: move key, value: move value })
     }
-    if r.remaining() != offset { return .None }
-    let built: Option<storage.RunIndex> = if !small {
-        // Recompute the canonical fences, zone and filter from keys only.
-        // A corrupt negative hint must never be able to hide a committed row.
-        let index = storage.RunIndex.build(node.changes, node.payload)
-        if small_run(node, index) { return .None }
-        let .Ok(directory) = try run_directory(node, index) else { return .None }
-        if !std.bytes.eq(bytes[20..data], directory) { return .None }
-        .Some(move index)
-    } else { .None }
-    node.payload.bytes = r.take(offset)?.to_vec()
-    .Some((move node, move built))
+    .Some(move node)
+}
+
+priv fn read_run(bytes: [u8], id: u64, prior: u64) -> Option<(Node, Option<storage.RunIndex>)> {
+    if bytes.len() < 24 { return .None }
+    if std.bytes.eq(bytes[8..12], "ZBS0") {
+        let node = read_zbs0(bytes, id, prior)?
+        return .Some((move node, .None))
+    }
+    if bytes.len() < 36 || !std.bytes.eq(bytes[8..12], "ZBS1") { return .None }
+    let end = bytes.len() - 4
+    if std.hash.crc32c(bytes[..end]) != std.bytes.load_u32_le(bytes, end) { return .None }
+    let dir_len = std.bytes.load_u32_le(bytes, 20).to_u64()
+    if dir_len < 4 || 28 + dir_len > end { return .None }
+    let parsed = parse_zbs1_directory(bytes[..28], bytes[28 .. 28 + dir_len], id, bytes.len())?
+    let node = Node {
+        id, prior, branch: parsed.branch, changes: Vec.with_capacity(parsed.row_count),
+        authors: parsed.authors, versions: parsed.versions,
+    }
+    let offset = 0u64
+    for b in 0..parsed.index.blocks.len() {
+        let blk = parsed.index.blocks[b]
+        let raw_blk = bytes[parsed.data_base + blk.offset .. parsed.data_base + blk.offset + blk.length]
+        let decoded = storage.decode_verified_block(raw_blk, blk, parsed.index.value_bytes, commit.MAX_ENTRY_SIZE)?
+        for item in move decoded {
+            let i = node.changes.len()
+            let value: Option<Vec<u8>> = match move item.value {
+                .Deleted => .None,
+                .Inline(v) => .Some(move v),
+                .External { offset: ext_off, length: size, crc: ext_crc } => {
+                    if ext_off != offset { return .None }
+                    let slice = bytes[parsed.payload_base + ext_off .. parsed.payload_base + ext_off + size]
+                    if std.hash.crc32c(slice) != ext_crc { return .None }
+                    if node.payload.ends.is_empty() { node.payload.ends = Vec.filled(i + 1, 0u64) }
+                    offset += size
+                    .None
+                },
+            }
+            if !node.payload.ends.is_empty() { node.payload.ends.push(offset) }
+            node.changes.push(.{ key: move item.key, value: move value })
+        }
+    }
+    if node.changes.len() != parsed.row_count || offset != parsed.index.value_bytes { return .None }
+    node.payload.bytes = bytes[parsed.payload_base..end].to_vec()
+    // Recompute the canonical block splits, fences and Bloom filter from keys
+    // so a corrupt negative hint can never hide a committed row.
+    let canonical = storage.RunIndex.build(node.changes, node.payload)
+    if small_run(node, canonical) || canonical.blocks.len() != parsed.index.blocks.len() { return .None }
+    for b in 0..canonical.blocks.len() {
+        canonical.blocks[b].crc = parsed.index.blocks[b].crc
+    }
+    if canonical != parsed.index { return .None }
+    let .Ok(canonical_dir) = try run_directory(node, canonical) else { return .None }
+    if !std.bytes.eq(bytes[28 .. 28 + dir_len - 4], canonical_dir) { return .None }
+    .Some((move node, .Some(move canonical)))
+}
+
+// Open a cold run by fetching only its fixed preamble and sealed directory
+// (or the single <= 280 B inline leaf for ZBS0), leaving data blocks unread.
+pub fn open_cold_run(id: u64, total_len: u64, fetch: |u64, u64| -> Vec<u8> fails E)
+    -> ColdRun fails { Error, E } {
+    if total_len < 24 { fail Error.Corrupt }
+    let head_len = std.num.min(total_len, 28)
+    let head = fetch(0, head_len)?
+    if head.len() != head_len { fail Error.Corrupt }
+    if std.bytes.eq(head[8..12], "ZBS0") {
+        if total_len > 280 { fail Error.Corrupt }
+        let full = if total_len == head_len { move head } else { fetch(0, total_len)? }
+        if full.len() != total_len { fail Error.Corrupt }
+        let node = read_zbs0(full, id, 0) ?? fail Error.Corrupt
+        return .Inline(move node)
+    }
+    if head_len != 28 || total_len < 36 || !std.bytes.eq(head[8..12], "ZBS1") { fail Error.Corrupt }
+    if std.hash.crc32c(head[..24]) != std.bytes.load_u32_le(head, 24) { fail Error.Corrupt }
+    let dir_len = std.bytes.load_u32_le(head, 20).to_u64()
+    if dir_len < 4 || dir_len > total_len - 32 { fail Error.Corrupt }
+    let dir_bytes = fetch(28, dir_len)?
+    if dir_bytes.len() != dir_len { fail Error.Corrupt }
+    let parsed = parse_zbs1_directory(head, dir_bytes, id, total_len) ?? fail Error.Corrupt
+    .Indexed(move parsed)
+}
+
+priv fn fetch_verified_external(payload_base: u64, offset: u64, length: u64, crc: u32,
+    fetch: |u64, u64| -> Vec<u8> fails E) -> Vec<u8> fails { Error, E } {
+    let raw = fetch(payload_base + offset, length)?
+    if raw.len() != length || std.hash.crc32c(raw) != crc { fail Error.Corrupt }
+    move raw
+}
+
+// Resolve a single key from a cold run by probing at most one 32 KiB block
+// (and at most one external value range), verifying CRC32C before caching.
+pub fn get_cold_run(database: types.DatabaseId, origin: u64, run: ColdRun, key: Vec<u8>,
+    mut cache: storage.BlockCache, fetch: |u64, u64| -> Vec<u8> fails E)
+    -> Option<(u64, Option<Vec<u8>>)> fails { Error, E } {
+    match run {
+        .Inline(node) => {
+            let pos = node.changes.view_of().partition_point { row => std.bytes.cmp(row.key, key) == .Less }
+            if pos < node.changes.len() && std.bytes.eq(node.changes[pos].key, key) {
+                return .Some((node.id, node.changes[pos].value.clone()))
+            }
+            .None
+        },
+        .Indexed(indexed_run) => {
+            let .Some(b) = indexed_run.index.block_for(key) else { return .None }
+            let blk = indexed_run.index.blocks[b]
+            let cache_key = storage.BlockCacheKey {
+                database: database.bytes.to_vec(), origin, run_id: indexed_run.id,
+                offset: blk.offset, length: blk.length,
+            }
+            let decoded = cache.load_block(
+                cache_key, blk, indexed_run.index.value_bytes, commit.MAX_ENTRY_SIZE
+            ) { off, len => fetch(indexed_run.data_base + off, len)? }? ?? fail Error.Corrupt
+            let pos = decoded.view_of().partition_point { row => std.bytes.cmp(row.key, key) == .Less }
+            if pos >= decoded.len() || !std.bytes.eq(decoded[pos].key, key) { return .None }
+            let row_idx = blk.row + pos
+            let ver = if indexed_run.versions.is_empty() { indexed_run.id } else { indexed_run.versions[row_idx] }
+            let val: Option<Vec<u8>> = match decoded[pos].value {
+                .Deleted => .None,
+                .Inline(v) => .Some(v.clone()),
+                .External { offset, length, crc } => .Some(
+                    fetch_verified_external(indexed_run.payload_base, offset, length, crc, fetch)?
+                ),
+            }
+            .Some((ver, move val))
+        },
+    }
+}
+
+// Scan [lower, upper) from a cold run by fetching and caching only the
+// overlapping 32 KiB blocks and materializing external payloads on match.
+pub fn scan_cold_run(database: types.DatabaseId, origin: u64, run: ColdRun,
+    lower: Vec<u8>, upper: Option<Vec<u8>>, mut cache: storage.BlockCache,
+    fetch: |u64, u64| -> Vec<u8> fails E) -> Vec<(u64, types.Change)> fails { Error, E } {
+    let out: Vec<(u64, types.Change)> = []
+    match run {
+        .Inline(node) => {
+            let start = node.changes.view_of().partition_point { row => std.bytes.cmp(row.key, lower) == .Less }
+            for i in start..node.changes.len() {
+                let row = node.changes[i]
+                if upper is .Some(hi) && std.bytes.cmp(row.key, hi) != .Less { break }
+                out.push((node.id, row.clone()))
+            }
+        },
+        .Indexed(indexed_run) => {
+            let (b_start, b_end) = indexed_run.index.blocks_overlapping(lower, upper)
+            for b in b_start..b_end {
+                let blk = indexed_run.index.blocks[b]
+                let cache_key = storage.BlockCacheKey {
+                    database: database.bytes.to_vec(), origin, run_id: indexed_run.id,
+                    offset: blk.offset, length: blk.length,
+                }
+                let decoded = cache.load_block(
+                    cache_key, blk, indexed_run.index.value_bytes, commit.MAX_ENTRY_SIZE
+                ) { off, len => fetch(indexed_run.data_base + off, len)? }? ?? fail Error.Corrupt
+                let start = if b == b_start && !lower.is_empty() {
+                    decoded.view_of().partition_point { row => std.bytes.cmp(row.key, lower) == .Less }
+                } else { 0u64 }
+                for pos in start..decoded.len() {
+                    if upper is .Some(hi) && std.bytes.cmp(decoded[pos].key, hi) != .Less { return move out }
+                    let row_idx = blk.row + pos
+                    let ver = if indexed_run.versions.is_empty() { indexed_run.id } else { indexed_run.versions[row_idx] }
+                    let val: Option<Vec<u8>> = match decoded[pos].value {
+                        .Deleted => .None,
+                        .Inline(v) => .Some(v.clone()),
+                        .External { offset, length, crc } => .Some(
+                            fetch_verified_external(indexed_run.payload_base, offset, length, crc, fetch)?
+                        ),
+                    }
+                    out.push((ver, .{ key: decoded[pos].key.clone(), value: move val }))
+                }
+            }
+        },
+    }
+    move out
 }

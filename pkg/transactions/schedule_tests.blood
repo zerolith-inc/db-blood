@@ -77,7 +77,7 @@ test "commit_batch withholds visibility until one durable WAL sync and recovers 
             e.abort(probe_reader)?
             let before_syncs = state.with { s => s.syncs.load(.Acquire) }
             let base_rev = e.schedule_revision(10)?
-            let outcomes = e.commit_batch(10, items)?
+            let outcomes = commit_batch(mut e, 10, items)?
             assert (state.with { s => s.syncs.load(.Acquire) }) == before_syncs + 1
             assert outcomes == [
                 .Ok(.Published(1)),
@@ -98,7 +98,7 @@ test "commit_batch withholds visibility until one durable WAL sync and recovers 
             }
             state.with { s => s.fail_before.store(true, .Release) }
             let failed = try {
-                let _ = e.commit_batch(10, doomed)?
+                let _ = commit_batch(mut e, 10, doomed)?
                 false
             } catch {
                 std.sys.IoError { .. } => true,
@@ -146,7 +146,7 @@ test "commit_batch preserves lower locator advance when higher reverse-order com
 
             // Allow a small single-row commit (~2063 4 KiB blocks) while refusing the 128 KiB payload (+96 blocks).
             state.with { s => s.block_cap.store(2070, .Release) }
-            let outcomes = e.commit_batch(10, [.{ id: tx_high }, .{ id: tx_low }])?
+            let outcomes = commit_batch(mut e, 10, [.{ id: tx_high }, .{ id: tx_low }])?
             assert outcomes == [.Err(.Branch(.Capacity)), .Ok(.Published(1))]
             state.with { s => s.block_cap.store(0, .Release) }
 
@@ -170,7 +170,7 @@ test "commit_batch preserves lower locator advance when higher reverse-order com
             e.end_statement(tx_pure_high)?
 
             state.with { s => s.block_cap.store(2070, .Release) }
-            let pure_outcomes = e.commit_batch(11, [.{ id: tx_pure_high }, .{ id: tx_pure_low }])?
+            let pure_outcomes = commit_batch(mut e, 11, [.{ id: tx_pure_high }, .{ id: tx_pure_low }])?
             assert pure_outcomes == [.Err(.Branch(.Capacity)), .Ok(.Published(2))]
             state.with { s => s.block_cap.store(0, .Release) }
 
@@ -207,7 +207,7 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             e.start_at(dup, 10)?
             put(mut e, dup, 50, 5)?
             e.end_statement(dup)?
-            let dup_res = e.commit_batch(10, [.{ id: dup }, .{ id: dup }])?
+            let dup_res = commit_batch(mut e, 10, [.{ id: dup }, .{ id: dup }])?
             assert dup_res == [.Ok(.Published(1)), .Err(.Tx(.Invalid))]
 
             // 2. Chronological WAL versions and single-sync counter+row coalescing: A's shared
@@ -322,7 +322,7 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             e.enqueue_commit(tx_rev_b, 12, .Some(actor_b.clone()))?
             let before_rev = e.version()?
             let before_rev_syncs = state.with { s => s.syncs.load(.Acquire) }
-            let rev_outcomes = e.commit_batch(12, [.{ id: tx_rev_b }, .{ id: tx_rev_a }])?
+            let rev_outcomes = commit_batch(mut e, 12, [.{ id: tx_rev_b }, .{ id: tx_rev_a }])?
             assert (state.with { s => s.syncs.load(.Acquire) }) == before_rev_syncs + 1
             let v_a = before_rev + 1
             let v_b = before_rev + 2
@@ -357,7 +357,7 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             e.end_statement(tx_exp_c)?
             e.enqueue_commit(tx_exp_c, 12, .Some(actor_a.clone()))?
             let before_exp = e.version()?
-            assert e.commit_batch(12, [.{ id: tx_exp_a }, .{ id: tx_exp_b }, .{ id: tx_exp_c }])? ==
+            assert commit_batch(mut e, 12, [.{ id: tx_exp_a }, .{ id: tx_exp_b }, .{ id: tx_exp_c }])? ==
                 [.Ok(.Published(before_exp + 1)), .Err(.CredentialExpired), .Ok(.Published(before_exp + 2))]
 
             // 7. A valid transaction grouped with an invalid neighbor in commit_batch commits
@@ -371,7 +371,7 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             put(mut e, tx_neighbor_bad, 77, 99)?
             e.end_statement(tx_neighbor_bad)?
             let before_nb = e.version()?
-            assert e.commit_batch(12, [
+            assert commit_batch(mut e, 12, [
                 .{ id: tx_neighbor_ok, actor: .Some(actor_a.clone()) },
                 .{ id: tx_neighbor_bad, actor: .Some(.{ principal: "" }) },
             ])? == [.Ok(.Published(before_nb + 1)), .Err(.Branch(.Invalid))]
@@ -438,6 +438,111 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
         assert e.get(tx, [79])? == .Some([88])
         assert e.get(tx, [80])?.is_none()
         assert e.get(tx, [81])?.is_none()
+        e.abort(tx)?
+    }
+}
+
+priv fn request_ok(mut e: Engine, now: u64, actor: branches.Actor, id: str, action: branches.Action)
+    -> branches.Receipt needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, Error } {
+    try { e.request(now, actor, id, action)? } catch {
+        ClockBehind {} => fail Error.Invalid,
+        _ => ?,
+    }
+}
+
+@tag("native")
+test "deferred SERIAL commits preserve consumed IDs across disconnect and credential expiry while retire_due rejects overdue writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+
+            // 1. Disconnecting / aborting a queued transaction with a staged shared SERIAL
+            // counter aborts its uncommitted rows while preserving its consumed sequence advance.
+            let tx_disc = e.with_deferred_commit_staging(true) { mut e =>
+                let tx = e.begin_at(0, .ReadCommitted, false, 10)?
+                e.batch_allocations { mut e =>
+                    e.start_at(tx, 10)?
+                    assert e.reserve_shared(tx, 10, [77], 1, 1000, 0)? == .Some(0)
+                    put(mut e, tx, 84, 95)?
+                    e.end_statement(tx)?
+                }?
+                e.enqueue_commit(tx, 10)?
+                tx
+            }?
+            assert !e.cancel_queued_commit(tx_disc)
+            e.abort(tx_disc)?
+            let tx_after_disc = e.with_deferred_commit_staging(true) { mut e =>
+                let tx = e.begin_at(0, .ReadCommitted, false, 10)?
+                e.batch_allocations { mut e =>
+                    e.start_at(tx, 10)?
+                    assert e.reserve_shared(tx, 10, [77], 1, 1000, 0)? == .Some(1)
+                    put(mut e, tx, 85, 96)?
+                    e.end_statement(tx)?
+                }?
+                e.enqueue_commit(tx, 10)?
+                tx
+            }?
+            let disc_outcomes = e.finish_queued_commits(10, [tx_disc, tx_after_disc])?
+            assert disc_outcomes[0] == .Err(.Tx(.Invalid))
+            assert disc_outcomes[1] is .Ok(.Published(_))
+
+            // 2. If a credential expires between staging a SERIAL insert (t=12, ttl=3) and
+            // flushing at t=20, the row write fails CredentialExpired while the consumed SERIAL
+            // advance still persists at t=20 so the next writer receives the next monotonic ID.
+            let admin = branches.Actor { principal: "admin" }
+            let grant1 = request_ok(mut e, 12, admin, "g_exp1", .Grant(.{
+                principal: "worker1", role: "writer", target: .Branch(0),
+                rights: branches.CONNECT | branches.READ | branches.WRITE,
+            }))?
+            let cred1 = request_ok(mut e, 12, admin, "c_exp1", .Issue(.{
+                grant_id: grant1.version, ttl: 3, run: .None, verifier: "v1",
+            }))?
+            let tx_cred_serial = e.with_deferred_commit_staging(true) { mut e =>
+                let tx = e.begin_at(0, .ReadCommitted, false, 12)?
+                e.batch_allocations { mut e =>
+                    e.start_at(tx, 12)?
+                    assert e.reserve_shared(tx, 12, [77], 1, 1000, 0)? == .Some(2)
+                    put(mut e, tx, 86, 97)?
+                    e.end_statement(tx)?
+                }?
+                e.enqueue_commit(tx, 12, .Some(.{ principal: "worker1" }), .Some(cred1.version))?
+                tx
+            }?
+            assert e.finish_queued_commits(20, [tx_cred_serial])? == [.Err(.CredentialExpired)]
+            let tx_next_serial = e.begin_at(0, .ReadCommitted, false, 20)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_next_serial, 20)?
+                assert e.reserve_shared(tx_next_serial, 20, [77], 1, 1000, 0)? == .Some(3)
+                e.end_statement(tx_next_serial)?
+            }?
+            e.abort(tx_next_serial)?
+
+            // 3. An overdue queued write enqueued at t=20 (credential ttl=3 -> expires at 23)
+            // is validated at t=25 when retire_due(25) drains the queue, rejecting it as expired.
+            let cred2 = request_ok(mut e, 20, admin, "c_exp2", .Issue(.{
+                grant_id: grant1.version, ttl: 3, run: .None, verifier: "v2",
+            }))?
+            let tx_overdue = e.begin_at(0, .ReadCommitted, false, 20)?
+            e.start_at(tx_overdue, 20)?
+            put(mut e, tx_overdue, 87, 98)?
+            e.end_statement(tx_overdue)?
+            e.enqueue_commit(tx_overdue, 20, .Some(.{ principal: "worker1" }), .Some(cred2.version))?
+            e.retire_due(25)?
+            assert e.finish_queued_commits(25, [tx_overdue])? == [.Err(.CredentialExpired)]
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        let tx = e.begin_at(0, .ReadCommitted, true, 26)?
+        e.start_at(tx, 26)?
+        assert e.get(tx, [77])? == .Some([0, 0, 0, 0, 0, 0, 0, 4])
+        assert e.get(tx, [84])?.is_none()
+        assert e.get(tx, [85])? == .Some([96])
+        assert e.get(tx, [86])?.is_none()
+        assert e.get(tx, [87])?.is_none()
         e.abort(tx)?
     }
 }

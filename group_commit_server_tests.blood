@@ -739,8 +739,9 @@ test "grouped two-row indexed SQL commits recover ordered whole prefixes across 
         httpwire.Http, tls.OpenSsl,
         parser.PgQuery, executor.Pglz, runtime.ArchiveWorker
     } {
-        // 1: before write, 2: written (complete records), 3: wal_synced, 4: published (lost reply).
-        for cut_code in [1u64, 2, 3, 4] {
+        // 1: before write, 2: written (0, 1, and 2 surviving frames before sync),
+        // 3: wal_synced, 4: published (lost reply).
+        for (cut_code, surviving) in [(1u64, 0u64), (2, 0), (2, 1), (2, 2), (3, 2), (4, 2)] {
             let tmp = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root = tmp.join("db")?
@@ -791,6 +792,21 @@ test "grouped two-row indexed SQL commits recover ordered whole prefixes across 
                 }
             }
 
+            // Before fdatasync returns (cut_code == 2), exercise empty, A-only, and full surviving tails.
+            if cut_code == 2 && surviving < 2 {
+                let head_bytes = std.sys.Fs.read("$root/db.v2/log2-0/head.v2")?
+                let head_end = std.bytes.load_u64_le(head_bytes, 44)
+                let wal_path = "$root/db.v2/log2-0/wal.v2"
+                let wal_bytes = std.sys.Fs.read(wal_path)?
+                assert wal_bytes.len() > head_end
+                let keep_len = if surviving == 0 {
+                    head_end
+                } else {
+                    head_end + (wal_bytes.len() - head_end) / 2 + 12
+                }
+                std.sys.Fs.write(wal_path, wal_bytes.slice(0, keep_len))?
+            }
+
             // Verify both rows and both secondary index entries across two consecutive restarts.
             for _ in 0..2 {
                 provide { commit.Silent } {
@@ -804,8 +820,15 @@ test "grouped two-row indexed SQL commits recover ordered whole prefixes across 
                     let .Rows { rows: a_rows, .. } = idx_a.results[0] else { assert false; return }
                     let idx_b = s.query(mut recovered.engine, now, "SELECT id FROM items WHERE label = 'b' ORDER BY id")?
                     let .Rows { rows: b_rows, .. } = idx_b.results[0] else { assert false; return }
-                    if cut_code == 1 {
+                    if surviving == 0 {
                         assert heap_rows.is_empty() && a_rows.is_empty() && b_rows.is_empty()
+                    } else if surviving == 1 {
+                        assert heap_rows == [
+                            [.Some("1"), .Some("a")],
+                            [.Some("2"), .Some("a")],
+                        ]
+                        assert a_rows == [[.Some("1")], [.Some("2")]]
+                        assert b_rows.is_empty()
                     } else {
                         assert heap_rows == [
                             [.Some("1"), .Some("a")],
@@ -1138,6 +1161,34 @@ test "flush_deferred_commits preserves completed prefix messages before FATAL 57
         let rows_out = check.query(mut e, 30, "SELECT id FROM t ORDER BY id")?
         let .Rows { rows, .. } = rows_out.results[0] else { assert false; return }
         assert rows == [[.Some("1")]]
+
+        // Disconnecting a session with a deferred SERIAL insert aborts its uncommitted
+        // rows and indexes while preserving its consumed SERIAL ID for later writers.
+        let _ = check.query(mut e, 30, "CREATE TABLE s_disc(id SERIAL PRIMARY KEY, label text); CREATE INDEX s_disc_label_idx ON s_disc(label)")?
+        let disc_sess = executor.Session.new(0)
+        disc_sess.set_defer_commit(true)
+        let disc_held = disc_sess.query(mut e, 31, "INSERT INTO s_disc(label) VALUES ('aborted_on_disconnect')")?
+        disc_sess.set_defer_commit(false)
+        assert disc_held.results.is_empty()
+        let .Some((_, disc_tx)) = disc_sess.deferred_commit_item() else { assert false; return }
+        disc_sess.disconnect(mut e)?
+        let keep_sess = executor.Session.new(0)
+        keep_sess.set_defer_commit(true)
+        let keep_held = keep_sess.query(mut e, 31, "INSERT INTO s_disc(label) VALUES ('kept_after_disconnect')")?
+        keep_sess.set_defer_commit(false)
+        assert keep_held.results.is_empty()
+        let .Some((_, keep_tx)) = keep_sess.deferred_commit_item() else { assert false; return }
+        let mixed_outcomes = e.finish_queued_commits(31, [disc_tx, keep_tx])?
+        assert mixed_outcomes[0] == .Err(.Tx(.Invalid))
+        let .Ok(keep_res) = mixed_outcomes[1] else { assert false; return }
+        let _ = keep_sess.complete_deferred_commit(keep_res)?
+        keep_sess.disconnect(mut e)?
+        let s_out = check.query(mut e, 31, "SELECT id, label FROM s_disc ORDER BY id")?
+        let .Rows { rows: s_rows, .. } = s_out.results[0] else { assert false; return }
+        assert s_rows == [[.Some("2"), .Some("kept_after_disconnect")]]
+        let s_idx = check.query(mut e, 31, "SELECT id FROM s_disc WHERE label = 'aborted_on_disconnect'")?
+        let .Rows { rows: s_idx_rows, .. } = s_idx.results[0] else { assert false; return }
+        assert s_idx_rows.is_empty()
         check.disconnect(mut e)?
     }
 }
