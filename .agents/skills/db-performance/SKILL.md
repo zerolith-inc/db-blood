@@ -30,14 +30,17 @@ same number of commits. Tracing covers startup, setup, warmup and shutdown too.
 Check `strace` for `unavailable` on restricted hosts. Time separate untraced runs.
 
 The default report is `target/evidence/perf-profile.json`. Inspect p50/p95, QPS,
-VmHWM/VmRSS and `server_rusage.ru_maxrss_KiB`, context switches and I/O. One
-iteration is one query, one full portal drain, one update across eight clients,
-or one execution of a repeatable `--workload sql-file --sql-file PATH` script in
-an initially empty database. Pass `--blood-profile [ENTRY]` to capture `blood
-profile --release --alloc` (and `--sample` when `perf` is available) directly in
-`perf-profile.json`, or run `blood profile --release --sample` / `--alloc` on a
-bounded Blood reproducer. Locate the expensive function and explain the
-cumulative work before editing.
+VmHWM/VmRSS, `server_rusage.ru_maxrss_KiB` (recorded on untraced runs; `--strace`
+records tracer-inclusive accounting separately under `traced_tree_rusage`),
+context switches and I/O. One iteration is one query, one full portal drain, one
+update across eight clients, or one execution of a repeatable `--workload
+sql-file --sql-file PATH` script in an initially empty database. Pass `--perf`
+to attach `perf record -p <server_pid>` strictly around the measured server
+iterations when Linux `perf` is available, or run a separate self-terminating
+reproducer entry via `tools/perf-profile --workload blood-entry --blood-entry
+ENTRY --iterations N` (wrapping `blood profile --release --alloc` and
+`--sample`). Locate the expensive function and explain the cumulative work
+before editing.
 
 ## Compare under identical conditions
 

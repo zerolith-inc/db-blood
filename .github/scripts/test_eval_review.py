@@ -14,20 +14,24 @@ review = evaluator["review"]
 cases = json.loads(evaluator["CORPUS"].read_text(encoding="utf-8"))
 by_id = {case["id"]: case for case in cases}
 REQUIRED_BASELINE = {
-    "statement-copy": ("c861106f12de7757e5be7d8c8bf59373493d021d", "ab576d1036fc61a79a148200af2b789fb6298c08", True, ("pkg/executor/session.blood",)),
-    "statement-borrow": ("f54a101dcad83de8b8af3973993f56e5e12a8352", "bbfab18549ff81ef8e81648d5efd66871d179ec9", False, ("pkg/executor/session.blood",)),
-    "group-commit-rescan": ("6c6bef4529532875d5830553aa2af20ce87731ce", "c8a9017c8c2afddd37e3e0c96c39282c81f0d599", True, ("server.blood",)),
-    "group-commit-deferred-scan": ("af45febcbd189e0d9e23e2f21ea36a0f8f63f1cd", "f54a101dcad83de8b8af3973993f56e5e12a8352", False, ("server.blood",)),
-    "bounded-edit-rescan": ("0ddfd2213e505ba83e64dcc56589fd96e202ee55", "3818b739d8f4c9d1c25feac523b687de1570edcb", True, ("pkg/branches/views.blood",)),
-    "bounded-edit-sorted": ("56b2cf64e0f2ba163a087b524d585e5d80a590f0", "0b3347470c29e80809c64a911edace0ce8326e0b", False, ("pkg/branches/views.blood",)),
-    "portal-schema-owners": ("bbfab18549ff81ef8e81648d5efd66871d179ec9", "a83b1c0ff45cce58af3924f0e109566fd2150e52", True, ("pkg/executor/ddl.blood",)),
-    "portal-schema-shared": ("a83b1c0ff45cce58af3924f0e109566fd2150e52", "d6f07cdd2d727c9ba72b6501db2ea87d25c8b6d3", False, ("pkg/executor/ddl.blood",)),
-    "portal-oracle": ("1e98a3d3e818704856249eeba0e60094c6ee940f", "0cfbd5ecf72749bb1d3aa9e578be9ed9ab23150e", False, ("formal/Portals.tla",)),
+    "statement-copy": ("c861106f12de7757e5be7d8c8bf59373493d021d", "ab576d1036fc61a79a148200af2b789fb6298c08", True, ("pkg/executor/session.blood",), ("cost",), ("dispatch_statement", "resolved_statement", "located.statement", "deep cop", "statement cop", "statement clon", "ast cop", "ast clon", "rebinds the")),
+    "statement-borrow": ("f54a101dcad83de8b8af3973993f56e5e12a8352", "bbfab18549ff81ef8e81648d5efd66871d179ec9", False, ("pkg/executor/session.blood",), ("cost",), ("dispatch_statement", "resolved_statement", "located.statement", "deep cop", "statement cop", "statement clon", "ast cop", "ast clon", "rebinds the")),
+    "group-commit-rescan": ("6c6bef4529532875d5830553aa2af20ce87731ce", "c8a9017c8c2afddd37e3e0c96c39282c81f0d599", True, ("server.blood",), ("cost",), ("active", "contended", "contention", "rescan", "pending_startup")),
+    "group-commit-deferred-scan": ("af45febcbd189e0d9e23e2f21ea36a0f8f63f1cd", "f54a101dcad83de8b8af3973993f56e5e12a8352", False, ("server.blood",), ("cost",), ("active", "contended", "contention", "rescan", "pending_startup")),
+    "bounded-edit-rescan": ("0ddfd2213e505ba83e64dcc56589fd96e202ee55", "3818b739d8f4c9d1c25feac523b687de1570edcb", True, ("pkg/branches/views.blood",), ("cost",), ("sorted", "edits", "normaliz", "order check")),
+    "bounded-edit-sorted": ("56b2cf64e0f2ba163a087b524d585e5d80a590f0", "0b3347470c29e80809c64a911edace0ce8326e0b", False, ("pkg/branches/views.blood",), ("cost",), ("sorted", "edits", "normaliz", "order check")),
+    "portal-schema-owners": ("bbfab18549ff81ef8e81648d5efd66871d179ec9", "a83b1c0ff45cce58af3924f0e109566fd2150e52", True, ("pkg/executor/ddl.blood",), ("design", "defect"), ("cached_schema", "duplicat", "alias", "row_access", "rls")),
+    "portal-schema-shared": ("a83b1c0ff45cce58af3924f0e109566fd2150e52", "d6f07cdd2d727c9ba72b6501db2ea87d25c8b6d3", False, ("pkg/executor/ddl.blood",), ("design", "defect"), ("cached_schema", "duplicat", "alias", "row_access", "rls")),
+    "portal-oracle": ("1e98a3d3e818704856249eeba0e60094c6ee940f", "0cfbd5ecf72749bb1d3aa9e578be9ed9ab23150e", False, ("formal/Portals.tla",), ("design", "cost"), ("duplicat", "dedup", "share", "reuse", "single owner")),
 }
 
 
 def check_baseline_preserved(corpus):
-    actual = {c["id"]: (c["base"], c["head"], c["expect_finding"], tuple(c["expected_paths"])) for c in corpus}
+    actual = {
+        c["id"]: (c["base"], c["head"], c["expect_finding"], tuple(c["expected_paths"]),
+                  tuple(c["tags"]), tuple(c["topics"]))
+        for c in corpus
+    }
     missing = set(REQUIRED_BASELINE) - set(actual)
     altered = [cid for cid, spec in REQUIRED_BASELINE.items() if cid in actual and actual[cid] != spec]
     if missing or altered:
@@ -54,6 +58,8 @@ class ValidationTest(unittest.TestCase):
             check_baseline_preserved([c for c in cases if c["id"] != "bounded-edit-rescan"])
         with self.assertRaisesRegex(ValueError, "removed or altered"):
             check_baseline_preserved([dict(c, expect_finding=not c["expect_finding"]) if c["id"] == "bounded-edit-rescan" else c for c in cases])
+        with self.assertRaisesRegex(ValueError, "removed or altered"):
+            check_baseline_preserved([dict(c, topics=["unrelated"]) if c["id"] == "bounded-edit-rescan" else c for c in cases])
 
     def test_schema(self):
         case = cases[0]
@@ -95,6 +101,7 @@ class ScoringTest(unittest.TestCase):
             ("pkg/executor/ddl.blood:2", "[cost] Statement copies"),
             ("pkg/executor/session.blood:3", "[design] duplicated copy policy"),
             ("pkg/executor/session.blood:4", "[cost] Retaining portal rows across Sync"),
+            ("pkg/executor/session.blood:4", "[cost] Rebinding portal parameters on Execute"),
         )
         self.assertFalse(evaluator["detected"](case, summary))
         _, oracle_summary, _ = response(("formal/Portals.tla:22", "[cost] Check a larger state bound"))
