@@ -180,28 +180,30 @@ def exercise(args, case, conn, pg, timings):
 def run_case(args, root, case, pg_dsn, timings):
     # A fresh store makes committed cases independent of all prior choices.
     port = local.free_port()
-    env = {"ZEROLITH_ADMIN_SOCKET": str(root / "admin.sock"), "ZEROLITH_STATE_DIR": str(root / "state")}
     (root / "state").mkdir(mode=0o700)
-    with local.running(args.bin, root / "db", port, **env) as (proc, main), ExitStack() as stack:
-        pg = stack.enter_context(closing(psycopg.connect(pg_dsn, autocommit=True))) if pg_dsn else None
-        for sql in case.setup:
-            main.execute(sql)
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-sock.") as sock_dir:
+        env = {"ZEROLITH_ADMIN_SOCKET": str(Path(sock_dir) / "admin.sock"),
+               "ZEROLITH_STATE_DIR": str(root / "state")}
+        with local.running(args.bin, root / "db", port, **env) as (proc, main), ExitStack() as stack:
+            pg = stack.enter_context(closing(psycopg.connect(pg_dsn, autocommit=True))) if pg_dsn else None
+            for sql in case.setup:
+                main.execute(sql)
+                if pg is not None:
+                    pg.execute(sql)
+            conn = main
+            if case.shape == "branch":
+                original = main.execute(PARENT_ROWS).fetchall()
+                subprocess.run([args.bin, *FORK],
+                               env=local.server_env() | env, check=True, timeout=10, stdout=subprocess.DEVNULL)
+                dsn = local_dsn(local.HOST, port, dbname="trial")
+                conn = stack.enter_context(closing(psycopg.connect(dsn, autocommit=True)))
+            exercise(args, case, conn, pg, timings)
+            if conn is not main:
+                conn.close()
+                check_rows(main.execute(PARENT_ROWS).fetchall(), original, ordered=True)
             if pg is not None:
-                pg.execute(sql)
-        conn = main
-        if case.shape == "branch":
-            original = main.execute(PARENT_ROWS).fetchall()
-            subprocess.run([args.bin, *FORK],
-                           env=local.server_env() | env, check=True, timeout=10, stdout=subprocess.DEVNULL)
-            dsn = local_dsn(local.HOST, port, dbname="trial")
-            conn = stack.enter_context(closing(psycopg.connect(dsn, autocommit=True)))
-        exercise(args, case, conn, pg, timings)
-        if conn is not main:
-            conn.close()
-            check_rows(main.execute(PARENT_ROWS).fetchall(), original, ordered=True)
-        if pg is not None:
-            pg.execute("DROP TABLE items")
-        local.stop(proc, main, signal.SIGTERM)
+                pg.execute("DROP TABLE items")
+            local.stop(proc, main, signal.SIGTERM)
 
 
 def arguments(argv):

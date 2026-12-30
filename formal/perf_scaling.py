@@ -180,33 +180,36 @@ def workloads(stack, branch, api, port, size, portal_rows):
 def measure(executable, root, report):
     state = root / "state"
     state.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "admin.sock"), ZEROLITH_STATE_DIR=str(state))
     workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
     branch = partial(workspace["cli"], "branch", executable=executable)
     port = local.free_port()
     metrics = report["metrics"]
     ratios = report["ratios"]
-    with (local.configured(root), local.running(executable, root / "data", port) as (proc, _),
-          ExitStack() as stack):
-        _, small = workloads(stack, branch, workspace["api"], port, 250, 200)
-        conn, large = workloads(stack, branch, workspace["api"], port, 1000, 800)
-        for name, ceiling in [("portal", 9), ("indexed_limit", 3), ("branch_lookup", 3),
-                              ("branch_diff", 3), ("branch_fork", 3)]:
-            a, b = abba(small[name], large[name])
-            metrics[f"{name}_small_ms"] = a
-            metrics[f"{name}_large_ms"] = b
-            ratios[name] = check_scaling(a, b, ceiling)
+    with (tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-sock.") as sock_dir,
+          local.configured(root)):
+        os.environ.update(ZEROLITH_ADMIN_SOCKET=str(Path(sock_dir) / "admin.sock"),
+                          ZEROLITH_STATE_DIR=str(state))
+        with (local.running(executable, root / "data", port) as (proc, _),
+              ExitStack() as stack):
+            _, small = workloads(stack, branch, workspace["api"], port, 250, 200)
+            conn, large = workloads(stack, branch, workspace["api"], port, 1000, 800)
+            for name, ceiling in [("portal", 9), ("indexed_limit", 3), ("branch_lookup", 3),
+                                  ("branch_diff", 3), ("branch_fork", 3)]:
+                a, b = abba(small[name], large[name])
+                metrics[f"{name}_small_ms"] = a
+                metrics[f"{name}_large_ms"] = b
+                ratios[name] = check_scaling(a, b, ceiling)
 
-        point = b"SELECT v FROM t WHERE k = 500"
-        expected = [b"1000"]
-        simple, rows = sql_trial(conn, point, expected)
-        for name, sql in [("range", b"SELECT v FROM t WHERE k >= 500 AND k <= 500"), ("prepared", point)]:
-            variant, other_rows = sql_trial(conn, sql, expected, prepared=name == "prepared")
-            a, b = abba(simple, variant)
-            metrics[f"simple_vs_{name}_ms"] = a
-            metrics[f"{name}_ms"] = b
-            ratios[name] = check_parity(rows(), other_rows(), a, b)
-        metrics.update(memory(proc.pid))
+            point = b"SELECT v FROM t WHERE k = 500"
+            expected = [b"1000"]
+            simple, rows = sql_trial(conn, point, expected)
+            for name, sql in [("range", b"SELECT v FROM t WHERE k >= 500 AND k <= 500"), ("prepared", point)]:
+                variant, other_rows = sql_trial(conn, sql, expected, prepared=name == "prepared")
+                a, b = abba(simple, variant)
+                metrics[f"simple_vs_{name}_ms"] = a
+                metrics[f"{name}_ms"] = b
+                ratios[name] = check_parity(rows(), other_rows(), a, b)
+            metrics.update(memory(proc.pid))
 
 
 def main():
@@ -218,15 +221,18 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.max_regression_ratio) or args.max_regression_ratio <= 0:
         parser.error("--max-regression-ratio must be finite and positive")
+    baseline = None
+    if args.compare_baseline:
+        baseline = json.loads(args.compare_baseline.read_text())
+        if (baseline.get("passed") is not True or baseline.get("repeats_per_trial") != REPEATS
+                or not isinstance(baseline.get("metrics"), dict)):
+            raise ValueError("expected a passing baseline with the same trial sizes")
     report = {"repeats_per_trial": REPEATS, "metrics": {}, "ratios": {}, "passed": False}
     EVIDENCE.parent.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory() as directory:
             measure(args.bin.resolve(), Path(directory), report)
-        if args.compare_baseline:
-            baseline = json.loads(args.compare_baseline.read_text())
-            if baseline.get("passed") is not True or baseline.get("repeats_per_trial") != REPEATS:
-                raise ValueError("expected a passing baseline with the same trial sizes")
+        if baseline is not None:
             check_baseline(report["metrics"], baseline["metrics"], args.max_regression_ratio)
         report["passed"] = True
     except Exception as exc:

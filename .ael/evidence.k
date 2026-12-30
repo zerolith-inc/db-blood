@@ -116,7 +116,9 @@ impl.Bind(ref.component("evidence")) {
         impl.glob("formal/local_activity.py"), impl.glob("formal/protected_admission.py"), impl.glob("formal/admission_send.c"),
         impl.glob("formal/agent_work_process.py"), impl.glob("formal/workspace_protection_process.py"),
         impl.glob("formal/local_process.py"), impl.glob("formal/local_workspace.py"), impl.glob("formal/tls_process.py"), impl.glob("formal/local_portable.py"), impl.glob("formal/portable_publish.c"), impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/branch_scope.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**"),
-        impl.glob(".github/scripts/pg_reuse.py"), impl.glob(".github/scripts/ci_plan.py"), impl.glob(".github/scripts/test_ci_plan.py")]
+        impl.glob(".github/scripts/pg_reuse.py"), impl.glob(".github/scripts/ci_plan.py"), impl.glob(".github/scripts/test_ci_plan.py"),
+        impl.glob("formal/perf_scaling.py"), impl.glob("formal/test_perf_scaling.py"),
+        impl.glob("formal/perf_fuzz.py"), impl.glob("formal/test_perf_fuzz.py")]
 }
 
 ael.Component("pr_review") {
@@ -131,6 +133,9 @@ impl.Bind(ref.component("pr_review")) {
         impl.glob(".github/scripts/review.py"),
         impl.glob(".github/scripts/test_review.py"),
         impl.glob(".github/scripts/triage.py"),
-        impl.glob(".github/scripts/test_triage.py")
+        impl.glob(".github/scripts/test_triage.py"),
+        impl.glob(".github/scripts/eval_review.py"),
+        impl.glob(".github/scripts/test_eval_review.py"),
+        impl.glob(".github/scripts/review_corpus.json")
     ]
 }
