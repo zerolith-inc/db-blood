@@ -1,0 +1,87 @@
+namespace transactions
+
+priv fn release_observation(move flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.release_atomic(move flag)
+}
+
+// The local encoder checks width only after it finds two large writes.
+// Forward scheduling to the pool and observe that the queue reached it.
+priv layer FramePool(move observed: std.sync.Shared<std.sync.Atomic<bool>>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    defer release_observation(move observed)
+    fn width() -> u64 {
+        observed.with { called => called.store(true, .Release) }
+        2
+    }
+    ..
+}
+
+@tag("native")
+test "an uncertain parallel predecessor fences and refunds its private successor" {
+    for survives in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let limits = WorkLimits { rows: .Some(1), write_bytes: .Some(10) }
+            {
+                let e = open_store(.Create)?
+                defer Engine.close(move e)
+                let work = e.set_work_budget("next", limits)?
+                for group in 0..2u64 {
+                    let id = e.begin_at(0, .ReadCommitted, false, 1)?
+                    e.start_at(id, 1)?
+                    for i in 0..64u64 {
+                        let key = (group*64 + 63-i).to_u8()
+                        put(mut e, id, key, key+1)?
+                    }
+                    e.end_statement(id)?
+                    e.enqueue_commit(id, 1)?
+                }
+                let called = std.sync.Shared.new_atomic(false)
+                defer std.sync.Shared.release_atomic(move called)
+                let prepared = provide { FramePool(move called.share()) } {
+                    e.prepare_queued_with_tasks(1, true)?
+                }
+                let .Some((log, frames)) = move prepared else { fail NotFound {} }
+                let staged: Option<bool> = try {
+                    let next = e.begin_work_at(0, work, 1)?
+                    e.start_at(next, 1)?
+                    let hidden = e.get(next, [0])?.is_none() && e.get(next, [127])?.is_none()
+                    e.record_row(next, 10)?
+                    put(mut e, next, 128, 129)?
+                    let denied = (try e.record_row(next, 1)) is .Err(Error.BudgetExceeded)
+                    e.end_statement(next)?
+                    e.enqueue_commit(next, 1)?
+                    let waiter = e.begin_at(0, .ReadCommitted, false, 1)?
+                    e.start_at(waiter, 1)?
+                    let blocked = e.lock(waiter, [0], .Wait)? is .Waiting
+                    e.abort(waiter)?
+                    hidden && denied && blocked && e.staged_update(next) &&
+                        e.work_usage(work)?.reserved == LogicalCost { rows: 1, write_bytes: 10 }
+                }
+                let append: Option<Vec<types.Version>> = if survives { try log.append_batch(frames) } else { .None }
+                let lost = try { e.publish_queued(move log, .Err(.Unknown))?; false } catch {
+                    commit.Error.Unknown => true, _ => ?
+                }
+                assert called.with { flag => flag.load(.Acquire) }
+                assert frames.len() == 2 && staged == .Some(true) && lost
+                if survives { assert append is .Some(ids) && ids.len() == 2 && ids[0].value == 1 && ids[1].value == 2 }
+                assert e.successors.is_empty() && e.active.is_empty()
+                assert e.work_usage(work)? == WorkUsage { limits }
+                assert (try e.version()) is .Err(branches.Error.Unavailable)
+            }
+            std.sim.Disk.crash(29)
+            for _ in 0..2 {
+                let e = open_store(.Recover)?
+                defer Engine.close(move e)
+                assert e.version()? == (if survives { 2u64 } else { 0u64 })
+                for i in 0..128u64 {
+                    let row = e.db.latest(0, [i.to_u8()])?
+                    if survives { assert row == .Some([(i+1).to_u8()]) }
+                    else { assert row.is_none() }
+                }
+                assert e.db.latest(0, [128])? == .None
+                let work = e.set_work_budget("next", limits)?
+                assert e.work_usage(work)? == WorkUsage { limits }
+            }
+        }
+    }
+}

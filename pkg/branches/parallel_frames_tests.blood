@@ -52,11 +52,11 @@ test "a rejected frame discards the whole prepared group" {
         let c = initial()
         for pos in [0u64, 3, 7] {
             let held = std.mem.replace(mut writes[pos].changes, [])
-            assert (try local_frames(c, writes, 17, 9)) is .Err(Error.Invalid)
+            assert (try local_frames(c, writes, 17, 9, LocalEncoder {})) is .Err(Error.Invalid)
             writes[pos].changes = move held
         }
         let (_, reference) = serial_frames(c, writes, 17, 9)?
-        let (_, frames) = local_frames(c, writes, 17, 9)?
+        let (_, frames) = local_frames(c, writes, 17, 9, LocalEncoder {})?
         assert frames == reference
     }
 }
@@ -93,6 +93,61 @@ test "parallel wide replacements reference the same published base through repla
             let expected = Vec.filled(4096, 65u8)
             expected[128] = i.to_u8()
             assert db.latest(0, [i.to_u8(), 0])? == .Some(expected)
+        }
+    }
+}
+
+// Exercise parallel admission even on a single-CPU test runner. Parked
+// tasks lend their pool token while the other builder runs.
+priv layer TwoFrameLanes: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 2 }
+    ..
+}
+
+priv struct GatedEncoder {
+    entered: std.sync.Latch = std.sync.Latch.new(2),
+    second: std.sync.Latch = std.sync.Latch.new(1),
+    reject: bool = false,
+}
+
+impl FrameBuilder for GatedEncoder {
+    fn build(g: GatedEncoder, c: Catalog, w: BatchWrite, version: u64, now: u64) -> Result<(Edit, Vec<u8>), Error> {
+        if version <= 2 {
+            g.entered.count_down()
+            if !g.entered.wait_timeout(std.time.seconds(5)) { return .Err(.Invalid) }
+        }
+        if version == 1 && !g.second.wait_timeout(std.time.seconds(5)) { return .Err(.Invalid) }
+        let result = try build_frame(c, w, version, now)
+        if version == 2 { g.second.count_down() }
+        if version == 1 && g.reject { return .Err(.Invalid) }
+        move result
+    }
+}
+
+@tag("native")
+test "independent builders overlap and join in input order after a failed group" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = Database.open("data", .Create, .{ bytes: [2; 16] })?
+        defer Database.close(move db)
+        let writes = independent_writes()
+        let (_, reference) = serial_frames(db.catalog, writes, 0, 1)?
+        provide { TwoFrameLanes } {
+            let rejected = GatedEncoder { reject: true }
+            let failed = try {
+                let (plan, log, _) = prepare_local_with(mut db, 1, writes, rejected)?
+                let _ = try db.finish_local(move plan, move log, .Err(.Unknown))
+                false
+            } catch { Error.Invalid => true, _ => ? }
+            assert failed && rejected.entered.try_wait() && rejected.second.try_wait()
+            assert db.version()? == 0 && db.latest(0, [0,0])? == .None
+            let gate = GatedEncoder {}
+            let (plan, log, frames) = prepare_local_with(mut db, 1, writes, gate)?
+            let same = frames == reference
+            let synced: Option<Vec<types.Version>> = try log.append_batch(frames)
+            let versions = db.finish_local(move plan, move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+            assert gate.entered.try_wait() && gate.second.try_wait()
+            assert same && versions == [1,2,3,4,5,6,7,8]
         }
     }
 }
