@@ -324,11 +324,8 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
         }
         let changes = modifying_ctes(mut e,s,now,query,phase,mut params,mut refs,mut command_started)?
-        let (result, bound_indexes) = if projects_notify(query) {
-            notify_projection(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
-                phase is .Bind(_) && s.target is .Live(_))?
-        } else { catalog_bound_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
-            phase is .Bind(_) && s.target is .Live(_), phase == .Parse)? }
+        let (result, bound_indexes) = catalog_bound_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
+            phase is .Bind(_) && s.target is .Live(_), phase == .Parse)?
         if binding is .Reads(bound) {
             let names = bound.clone()
             for idx in move bound_indexes { if !names.contains(idx) { names.push(move idx) } }
@@ -702,9 +699,11 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         for row in rows { for value in row { write_subquery(mut e,s,value,analyzing(phase),mut params)? } }
         if temporary && !rows.is_empty() { e.use_temporary(tx, true)? }
     } else if stmt is .Update { value, extra, .. } {
+        // Analyze assignment subqueries for type and arity checks first.
+        // Only a qualifying target row executes the subquery at runtime.
         if temporary { e.use_temporary(tx, false)? }
-        write_subquery(mut e,s,value,analyzing(phase),mut params)?
-        for (_,cell,_,_) in extra { write_subquery(mut e,s,cell,analyzing(phase),mut params)? }
+        write_subquery(mut e,s,value,true,mut params)?
+        for (_,cell,_,_) in extra { write_subquery(mut e,s,cell,true,mut params)? }
         if temporary { e.use_temporary(tx, true)? }
     }
     let selected: Option<Vec<Vec<parser.Literal>>> = .None
@@ -719,7 +718,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             let _ = write_expression(schema, at.condition, at.target_alias, mut params, false, true)?
         }
         if phase is .Bind(_) && s.target is .Live(_) {
-            binding = bind_plan(mut e, tx, schema, stmt, filter, mut params)?
+            binding = bind_plan(mut e, s, tx, schema, stmt, filter, mut params)?
             if projection.width != 0 && !(stmt is .Select { .. }) {
                 fetch.bound_returning = .Some(projection.clone())
             }
@@ -736,8 +735,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     // ADD COLUMN can change the width of a bound row type.
     // Writes still maintain the indexes visible at execution.
     if binding is .Insert(width) && width != schema.columns.len() { fail Diagnostic { code: "42804" } }
+    let allow_index = index_scans_enabled(s)
     let plan: Plan = match binding {
-        .Scan { path: selected, .. } => .{ path: selected.clone(), writes: [] },
+        .Scan { path: selected, .. } => .{ path: selected.clone(), forced: path.is_some() || !allow_index, writes: [] },
         .NoRows => {
             if stmt is .Select { targets, predicate, order, descending, page, count, .. } {
                 return select_rows(mut e, tx, schema, access, targets, predicate, true, order, descending, page, count,
@@ -749,7 +749,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             fetch.command = command
             return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
         },
-        _ => plan_statement(mut e, tx, schema, stmt, path, binding, mut params.decoded)?,
+        _ => plan_statement(mut e, tx, schema, stmt, path, binding, mut params.decoded, allow_index)?,
     }
     match stmt {
         .AddReference { rule, .. } => {
@@ -883,8 +883,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 at, origins, mut params, mut fetch, mut command_started, mut refs)?
         },
         .Update { column: field, value, predicate, excluded, returning, extra, .. } =>
-            modify(mut e, tx, now, schema, access, joined, plan, predicate, excluded, .Some(.{ column: field.clone(), value: value.clone() }), extra, returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
-        .Delete { predicate, excluded, returning, .. } => modify(mut e, tx, now, schema, access, joined, plan, predicate, excluded, .None, [], returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
+            modify(mut e, s, tx, now, schema, temporary, access, joined, plan, predicate, excluded, .Some(.{ column: field.clone(), value: value.clone() }), extra, returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
+        .Delete { predicate, excluded, returning, .. } => modify(mut e, s, tx, now, schema, temporary, access, joined, plan, predicate, excluded, .None, [], returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
         _ => fail Diagnostic { code: "0A000" },
     }
 }
@@ -1004,4 +1004,100 @@ priv fn maintain(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.M
     }
     e.end_statement(tx)?
     .Command(if cmd.vacuum { "VACUUM" } else { "ANALYZE" })
+}
+
+priv fn clear_index_range(mut e: transactions.Engine, tx: u64, group: keys.Group)
+    fails { transactions.Error, branches.Error } {
+    for entry in e.scan(tx, group.lower, group.upper)? {
+        if entry.value.is_some() { put(mut e, tx, entry.key, .None)? }
+    }
+}
+
+// Rebuild every primary and secondary index on a table from its live heap
+// tuples and refresh the stored relation and index tuple/page estimates.
+priv fn reindex_table(mut e: transactions.Engine, s: Session, now: u64, schema_name: str, table_name: str, concurrently: bool, multi: bool)
+    -> Output needs { Pglz, std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let tx = s.tx
+    if concurrently && (s.state != .Idle || multi) {
+        fail Diagnostic { code: "25001", message: "REINDEX CONCURRENTLY cannot run inside a transaction block" }
+    }
+    if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
+    if !e.resume_write(tx)? { e.start_at(tx, now)? }
+    let state = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
+    let user = current_user(s)
+    e.use_temporary(tx, false)?
+    let (name, temporary) = utility_name(mut e, s, schema_name, table_name)?
+    if !temporary && (s.read_only || s.target is .Historical(_, _)) { fail Diagnostic { code: "25006" } }
+    if s.credential.is_some() && (s.rights & branches.SCHEMA) == 0 && !(temporary && (s.rights & branches.WRITE) != 0) {
+        fail Diagnostic { code: "42501" }
+    }
+    let (space, _) = relation_parts(name)
+    if !temporary {
+        if (schema_name.is_empty() || space == "pg_catalog") && catalog.system_relation(table_name).is_some() {
+            fail Diagnostic { code: "0A000" }
+        }
+        if !schema_exists(mut e, tx, space)? { fail Diagnostic { code: "3F000" } }
+        if !catalog.allowed(state, user, true, space, "usage") {
+            fail Diagnostic { code: if schema_name.is_empty() { "42P01" } else { "42501" } }
+        }
+    }
+    let key = catalog.table_key(name)?
+    e.use_temporary(tx, temporary)?
+    if !e.relation_exists(tx, key)? { fail Diagnostic { code: "42P01" } }
+    if !temporary {
+        e.reference_lock(tx, key, if concurrently { .TableShareUpdateExclusive } else { .TableShare })?
+    }
+    let .Some(bytes) = if temporary { e.get(tx, key)? } else { e.reference_value(tx, key)? }
+        else { fail Diagnostic { code: "42P01" } }
+    if bytes.is_empty() {
+        fail Diagnostic { code: "42809", message: "\"${local_name(name)}\" is not a table or materialized view" }
+    }
+    let table = catalog.decode(bytes)?
+    if !table.view.is_empty() {
+        fail Diagnostic { code: "42809", message: "\"${local_name(name)}\" is not a table or materialized view" }
+    }
+    if !temporary && !catalog.allowed(state, user, false, name, "maintain") {
+        fail Diagnostic { code: "42501" }
+    }
+    let indexes = table_indexes(mut e, tx, table, !temporary)?
+    clear_index_range(mut e, tx, catalog.primary_group(table.name)?)?
+    for item in indexes {
+        if item.primary { continue }
+        clear_index_range(mut e, tx, catalog.postings(table.name, item.index.name, table.columns[item.index.column].kind)?)?
+        if item.index.unique { clear_index_range(mut e, tx, catalog.primary_group(item.index.name)?)? }
+    }
+    let rows = records(mut e, tx, table, .All, .Heap)?
+    let heap_size = RelationSize {}
+    let index_sizes: Vec<RelationSize> = Vec.filled(indexes.len(), RelationSize {})
+    let seen_unique: Vec<Set<Vec<u8>>> = []
+    for _ in 0..indexes.len() { seen_unique.push(Set.new()) }
+    let bound = StoredExpressions {}
+    for row in rows {
+        check_time(e.deadline())?
+        add_heap_tuple(mut heap_size, row.values)?
+        for idx_pos in 0..indexes.len() {
+            let item = indexes[idx_pos]
+            if uniqueness_key(table, item, row, mut bound)? is .Some(ukey) && !seen_unique[idx_pos].insert(ukey) {
+                let (rel_space, rel_local) = relation_parts(table.name)
+                fail Diagnostic { code: "23505", schema: rel_space, table: rel_local, constraint: local_name(item.index.name) }
+            }
+            if !item.primary && index_member(table, item.index, row, mut bound)? {
+                let values = key_values(row.values, item.index.column, item.index.tail)
+                values[0] = index_value(table, item.index, row)?
+                for pos in item.index.include { values.push(row.values[pos].clone()) }
+                pack_tuple(mut index_sizes[idx_pos], values, true)?
+            }
+        }
+        index_row(mut e, tx, table, indexes, row, true, mut bound)?
+    }
+    for idx_pos in 0..indexes.len() {
+        if !indexes[idx_pos].primary {
+            save_index_size(mut e, tx, indexes[idx_pos].oid, index_sizes[idx_pos])?
+        }
+    }
+    if heap_size.tuples != 0 { record_size(mut e, s, now, table, key, heap_size)? }
+    if temporary { e.use_temporary(tx, false)? }
+    e.end_statement(tx)?
+    .Command("REINDEX")
 }

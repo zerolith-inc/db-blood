@@ -558,8 +558,14 @@ and the same SCRAM login on loopback without TLS on PostgreSQL 18.7 and Blood.
 It keeps the driver's UTF8, `DateStyle=ISO, MDY`, UTC and `extra_float_digits=2`
 startup settings. The local server accepts `extra_float_digits` from `-15` to `3`, selecting
 shortest round-trip output for positive values and reduced decimal precision
-for zero and negative values as in PostgreSQL 18.7. This SQLx check covers
-bigint and bytea, with no float queries or precision changes.
+for zero and negative values as in PostgreSQL 18.7, and accepts
+`enable_seqscan`, `enable_indexscan` and `enable_bitmapscan` to control
+secondary B-tree, Hash and GiST index selection. For `money`, text and
+`numeric` inputs follow PostgreSQL 18.7 `cash_in` / `numeric_cash`
+half-away-from-zero cent rounding (including overflow at
+`±92233720368547758.085`), while floating-point `money` multiplication and
+division use `rint` half-to-even rounding. This SQLx check covers bigint and
+bytea, with no float queries or precision changes.
 After a duplicate key error and a failed follow-up insert, the client rolls
 back and reads back binary rows on the same physical connection and again
 after reconnecting. This covers `main`. Repeating the workflow on a fork

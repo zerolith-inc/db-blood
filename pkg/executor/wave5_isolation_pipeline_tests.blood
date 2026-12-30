@@ -110,5 +110,97 @@ test "scalar write subqueries see prior writes and enforce cardinality" {
         assert s.query(mut e,4,"SELECT * FROM dst")?.results[0] is .Rows { rows, .. } && rows == [[.Some("9")]]
         assert s.query(mut e,5,"INSERT INTO src VALUES(10)")?.results == [.Command("INSERT 0 1")]
         assert s.query(mut e,6,"INSERT INTO dst VALUES((SELECT i FROM src))")?.results[0] is .Failure(Diagnostic { code: "21000", .. })
+        assert s.query(mut e,7,"UPDATE dst SET i=(SELECT i FROM src) WHERE i=999")?.results == [.Command("UPDATE 0")]
+        assert s.query(mut e,8,"CREATE TABLE empty_dst(i int); UPDATE empty_dst SET i=(SELECT i FROM src)")?.results ==
+            [.Command("CREATE TABLE"), .Command("UPDATE 0")]
+        assert s.query(mut e,9,"UPDATE dst SET i=(SELECT i FROM src) WHERE i=9")?.results[0] is .Failure(Diagnostic { code: "21000", .. })
+    }
+}
+
+@tag("native")
+test "NOT VALID and VALIDATE foreign key locks, sequence DDL locks, portal nextval and REINDEX" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        // Portal Execute(limit=1) draws only one sequence value and streams partial rows on MAXVALUE.
+        assert a.query_live(mut e,"CREATE SEQUENCE seq MAXVALUE 3")?.results == [.Command("CREATE SEQUENCE")]
+        assert a.query_live(mut e,"ALTER SEQUENCE seq RESTART WITH 1 MAXVALUE 2")?.results == [.Command("ALTER SEQUENCE")]
+        assert a.parse_live(mut e,"SELECT nextval('seq') FROM generate_series(1, 3)")?.results[0] is .Rows { rows: d1, .. } && d1.is_empty()
+        assert a.resolve_live(mut e,.Some(0))?.results[0] is .Rows { rows: d2, .. } && d2.is_empty()
+        let p1 = a.execute_live(mut e,1)?
+        assert p1.suspended && p1.results[0] is .Rows { rows: p1_rows, .. } && p1_rows == [[.Some("1")]]
+        assert a.close_live(mut e,true)?.results == [.Empty]
+        assert a.sync_reply(mut e)?.state == .Idle
+        assert a.query_live(mut e,"SELECT nextval('seq')")?.results[0] is .Rows { rows: after_close, .. } && after_close == [[.Some("2")]]
+        assert a.query_live(mut e,"ALTER SEQUENCE seq RESTART WITH 2 MAXVALUE 2")?.results == [.Command("ALTER SEQUENCE")]
+        assert a.parse_live(mut e,"SELECT nextval('seq') FROM generate_series(1, 3)")?.results[0] is .Rows { rows: d3, .. } && d3.is_empty()
+        assert a.resolve_live(mut e,.Some(0))?.results[0] is .Rows { rows: d4, .. } && d4.is_empty()
+        let p_err = a.execute_live(mut e,2)?
+        assert p_err.results[0] is .Failure(Diagnostic { code: "2200H", .. }) &&
+            p_err.prefix is .Some(pref) && pref.rows == [[.Some("2")]]
+        assert a.sync_reply(mut e)?.state == .Idle
+        assert a.query_live(mut e,"ALTER SEQUENCE seq RESTART WITH 1 MAXVALUE 3")?.results == [.Command("ALTER SEQUENCE")]
+        assert a.query_live(mut e,"CREATE TABLE bp(p point); INSERT INTO bp VALUES('1,2'); CREATE INDEX bp_g ON bp USING gist(p)")?.results.len() == 3
+        assert a.query_live(mut e,"SET enable_indexscan = off; SET enable_bitmapscan = off; BEGIN")?.results.len() == 3
+        assert a.parse_live(mut e,"SELECT p FROM bp WHERE p <@ box '(0,0),(5,5)'",[],"g")?.results[0] is .Rows { .. }
+        assert a.resolve_live(mut e,.Some(0),.{},"g","gp")?.results[0] is .Rows { .. }
+        assert a.sync_reply(mut e)?.state == .InTrans
+        assert a.query_live(mut e,"RESET enable_indexscan; RESET enable_bitmapscan; DROP INDEX bp_g")?.results ==
+            [.Command("RESET"),.Command("RESET"),.Command("DROP INDEX")]
+        assert a.execute_live(mut e,0,"gp")?.results[0] is .Rows { rows: bound_heap, .. } && bound_heap == [[.Some("(1,2)")]]
+        assert a.sync_reply(mut e)?.state == .InTrans
+        assert a.query_live(mut e,"COMMIT")?.state == .Idle
+
+        assert a.query(mut e,1,"CREATE TABLE p(k int PRIMARY KEY); INSERT INTO p VALUES(1); CREATE TABLE ch(k int); INSERT INTO ch VALUES(1)")?.results ==
+            [.Command("CREATE TABLE"),.Command("INSERT 0 1"),.Command("CREATE TABLE"),.Command("INSERT 0 1")]
+        // ShareRowExclusiveLock on NOT VALID FK is compatible with FOR KEY SHARE (RowShareLock)
+        // while blocking concurrent RowExclusiveLock writes until commit.
+        assert b.query(mut e,2,"BEGIN; SELECT k FROM p WHERE k=1 FOR KEY SHARE; SELECT k FROM ch WHERE k=1 FOR KEY SHARE")?.state == .InTrans
+        assert a.query(mut e,3,"BEGIN; ALTER TABLE ch ADD CONSTRAINT ch_fk FOREIGN KEY(k) REFERENCES p(k) NOT VALID")?.results ==
+            [.Command("BEGIN"),.Command("ALTER TABLE")]
+        assert c.query(mut e,4,"INSERT INTO ch VALUES(1)")?.waiting
+        assert a.query(mut e,5,"COMMIT")?.state == .Idle
+        assert c.resume(mut e,6)?.results == [.Command("INSERT 0 1")]
+        assert b.query(mut e,7,"COMMIT")?.state == .Idle
+        // ShareUpdateExclusiveLock on VALIDATE CONSTRAINT allows concurrent reads and writes.
+        assert a.query(mut e,8,"BEGIN; ALTER TABLE ch VALIDATE CONSTRAINT ch_fk")?.results == [.Command("BEGIN"),.Command("ALTER TABLE")]
+        assert b.query(mut e,9,"SELECT count(*) FROM ch")?.results[0] is .Rows { rows, .. } && rows == [[.Some("2")]]
+        assert c.query(mut e,10,"INSERT INTO ch VALUES(1)")?.results == [.Command("INSERT 0 1")]
+        assert a.query(mut e,11,"COMMIT")?.state == .Idle
+
+        // Sequence DDL ShareRowExclusiveLock blocks concurrent nextval across rollback and commit.
+        assert a.query(mut e,13,"BEGIN; ALTER SEQUENCE seq MAXVALUE 2")?.results == [.Command("BEGIN"),.Command("ALTER SEQUENCE")]
+        assert b.query(mut e,14,"SELECT nextval('seq')")?.waiting
+        assert a.query(mut e,15,"ROLLBACK")?.state == .Idle
+        assert b.resume(mut e,16)?.results[0] is .Rows { rows: seq_r1, .. } && seq_r1 == [[.Some("1")]]
+        assert b.query(mut e,17,"SELECT nextval('seq')")?.results[0] is .Rows { rows: seq_r2, .. } && seq_r2 == [[.Some("2")]]
+        assert b.query(mut e,18,"SELECT nextval('seq')")?.results[0] is .Rows { rows: seq_r3, .. } && seq_r3 == [[.Some("3")]]
+
+        // REINDEX TABLE CONCURRENTLY rebuilds corrupted secondary index postings.
+        assert a.query(mut e,20,"CREATE TABLE ri(k int PRIMARY KEY, v int); CREATE INDEX ri_v ON ri(v); INSERT INTO ri VALUES(1, 10); CREATE VIEW ri_view AS SELECT * FROM ri")?.results ==
+            [.Command("CREATE TABLE"),.Command("CREATE INDEX"),.Command("INSERT 0 1"),.Command("CREATE VIEW")]
+        let raw_tx = e.begin(0,.ReadCommitted,false)?
+        e.start_at(raw_tx,21)?
+        let post_group = catalog.postings("ri", "ri_v", .Int4)?
+        let erased = 0u64
+        for entry in e.scan(raw_tx, post_group.lower, post_group.upper)? {
+            let _ = e.lock(raw_tx, entry.key, .Wait)?
+            e.stage(raw_tx, .{ key: entry.key.clone(), value: .None })?
+            erased += 1
+        }
+        assert erased == 1
+        e.end_statement(raw_tx)?
+        let _ = e.commit_tx(raw_tx,21)?
+        assert a.query(mut e,22,"SELECT k FROM ri WHERE v = 10")?.results[0] is .Rows { rows: missing_idx, .. } && missing_idx.is_empty()
+        assert a.query(mut e,23,"SET enable_indexscan = off; SET enable_bitmapscan = off; SELECT k FROM ri WHERE v = 10; RESET enable_indexscan; RESET enable_bitmapscan")?.results[2] is .Rows { rows: heap_hit, .. } && heap_hit == [[.Some("1")]]
+        assert a.query(mut e,24,"BEGIN; REINDEX TABLE CONCURRENTLY ri")?.results[1] is .Failure(Diagnostic { code: "25001", .. })
+        assert a.query(mut e,25,"ROLLBACK")?.state == .Idle
+        assert a.query(mut e,26,"REINDEX TABLE ri_view")?.results[0] is .Failure(Diagnostic { code: "42809", .. })
+        assert a.query(mut e,27,"REINDEX TABLE CONCURRENTLY ri")?.results == [.Command("REINDEX")]
+        assert a.query(mut e,28,"SELECT k FROM ri WHERE v = 10")?.results[0] is .Rows { rows: rebuilt_hit, .. } && rebuilt_hit == [[.Some("1")]]
     }
 }
