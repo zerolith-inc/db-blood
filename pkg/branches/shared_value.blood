@@ -4,15 +4,19 @@ namespace branches
 // slot holds only the intervening bytes (including an empty put). Slot
 // addresses are valid until compaction, while the journal names the run ID.
 priv const SHARED: u32 = 0xffff_fffe
-// If both ends change, borrow the interior and store two equal-sized
-// edge literals. The shared length occupies the suffix field.
-priv const SHARED_BODY: u32 = 0xffff_fffd
-priv const EDGE: u64 = storage.INLINE_LIMIT / 2
+// Two separated changes in an equal-length row can borrow the range
+// between two fixed-size literals as well as the outer prefix and suffix.
+priv const SHARED_PAIR: u32 = 0xffff_fffd
+priv const WINDOW: u64 = storage.INLINE_LIMIT / 2
 priv const MIN_SHARED: u64 = 2048
 
 @derive(Copy, Eq, Show)
 priv struct Span {
-    row: u64, id: u64, source: Revision, prefix: u64, suffix: u64, crc: u32, body: bool = false,
+    row: u64, id: u64, source: Revision, prefix: u64, suffix: u64, crc: u32, middle: u64 = 0,
+}
+
+priv fn shared_bytes(s: Span) -> u64 {
+    s.prefix + s.middle + s.suffix
 }
 
 priv fn shared_span(node: Node, row: u64) -> Option<Span> {
@@ -24,8 +28,7 @@ priv fn shared_span(node: Node, row: u64) -> Option<Span> {
 
 // Accept only a small replacement. Compare the long suffix in one slice
 // operation, then extend backwards through at most INLINE_LIMIT more bytes.
-priv fn shared_ends(old: [u8], data: [u8]) -> Option<(u64, u64)> {
-    let prefix = std.bytes.common_prefix_len(old, data)
+priv fn shared_suffix(old: [u8], data: [u8], prefix: u64) -> Option<u64> {
     let n = std.num.min(old.len(), data.len()) - prefix
     let suffix = std.u64.saturating_sub(data.len() - prefix, storage.INLINE_LIMIT)
     if suffix > n || !std.bytes.eq(old[old.len() - suffix..], data[data.len() - suffix..]) { return .None }
@@ -33,7 +36,7 @@ priv fn shared_ends(old: [u8], data: [u8]) -> Option<(u64, u64)> {
         suffix += 1
     }
     if prefix + suffix < MIN_SHARED { return .None }
-    .Some((prefix, suffix))
+    .Some(suffix)
 }
 
 priv fn share_values(c: Catalog, branch: u64, mut changes: Vec<types.Change>) -> Vec<Span> fails { Error } {
@@ -49,20 +52,27 @@ priv fn share_values(c: Catalog, branch: u64, mut changes: Vec<types.Change>) ->
         // Checkpoints externalize every wide value. Start a fresh literal
         // in this WAL generation, never depend on an unchecked cold run.
         let .Some(old) = node.changes[source.row].value else { continue }
-        let span = Span { row: i, id: node.id, source, prefix: 0, suffix: 0, crc: 0 }
-        let literal = if shared_ends(old, data) is .Some((prefix, suffix)) {
-            span.prefix = prefix
+        let prefix = std.bytes.common_prefix_len(old, data)
+        let span = Span { row: i, id: node.id, source, prefix, suffix: 0, crc: 0 }
+        let literal = if shared_suffix(old, data, prefix) is .Some(suffix) {
             span.suffix = suffix
             data.view_of()[prefix..data.len() - suffix].to_vec()
         } else {
-            if old.len() != data.len() || data.len() < MIN_SHARED + 2 * EDGE ||
-                !std.bytes.eq(old.view_of()[EDGE..old.len() - EDGE], data.view_of()[EDGE..data.len() - EDGE]) { continue }
-            span.body = true
-            span.suffix = data.len() - 2 * EDGE
-            let ends = Vec.with_capacity_u8(2 * EDGE)
-            ends.push_bytes(data.view_of()[..EDGE])
-            ends.push_bytes(data.view_of()[data.len() - EDGE..])
-            move ends
+            // Place each window at the first uncovered difference. Slide
+            // the second back if fewer than WINDOW bytes remain.
+            if old.len() != data.len() || data.len() < MIN_SHARED + 2 * WINDOW ||
+                data.len() - prefix <= 2 * WINDOW { continue }
+            let start = prefix + WINDOW
+            let gap = std.bytes.common_prefix_len(old.view_of()[start..], data.view_of()[start..])
+            let second = std.num.min(start + gap, data.len() - WINDOW)
+            let end = second + WINDOW
+            if second == start || !std.bytes.eq(old.view_of()[end..], data.view_of()[end..]) { continue }
+            span.middle = second - start
+            span.suffix = data.len() - end
+            let pair = Vec.with_capacity_u8(2 * WINDOW)
+            pair.push_bytes(data.view_of()[prefix..start])
+            pair.push_bytes(data.view_of()[second..end])
+            move pair
         }
         span.crc = if prior is .Some(s) { s.crc } else { std.hash.crc32c(old) }
         spans.push(span)
@@ -73,10 +83,12 @@ priv fn share_values(c: Catalog, branch: u64, mut changes: Vec<types.Change>) ->
 
 // A group may have multiple writes to one key prepared against the same
 // published base. Resolve the exact ancestor, never the latest prior frame.
-priv fn read_span(c: Catalog, branch: u64, key: Vec<u8>, row: u64, body: bool, mut r: std.bytes.Reader) -> Option<Span> {
+priv fn read_span(c: Catalog, branch: u64, key: Vec<u8>, row: u64, paired: bool, mut r: std.bytes.Reader) -> Option<Span> {
     let id = r.u64_le()?
     let prefix = r.u32_le()?.to_u64()
     let suffix = r.u32_le()?.to_u64()
+    let middle = if paired { r.u32_le()?.to_u64() } else { 0u64 }
+    if paired && middle == 0 { return .None }
     let crc = r.u32_le()?
     let root = c.index.live.get_cloned(branch)?
     let cut = c.live[root].cut
@@ -88,19 +100,19 @@ priv fn read_span(c: Catalog, branch: u64, key: Vec<u8>, row: u64, body: bool, m
     if revision(c, cut, key) is .Some(hit) &&
         shared_span(c.nodes[hit.node], hit.row) is .Some(prev) && prev.id == id {
         let .Some(old) = node.changes[prev.source.row].value else { return .None }
-        if crc != prev.crc || !valid_span(old.len(), prefix, suffix, body) { return .None }
-        return .Some(.{ row, id, source: prev.source, prefix, suffix, crc, body })
+        if crc != prev.crc || !valid_span(old.len(), prefix, suffix, middle) { return .None }
+        return .Some(.{ row, id, source: prev.source, prefix, suffix, crc, middle })
     }
     if common_base(c, cut, id) != id { return .None }
     let pos = node.changes.view_of().partition_point { item => std.bytes.cmp(item.key, key) == .Less }
     if pos == node.changes.len() || node.changes[pos].key != key || shared_span(node, pos).is_some() { return .None }
     let .Some(old) = node.changes[pos].value else { return .None }
-    if !valid_span(old.len(), prefix, suffix, body) || std.hash.crc32c(old) != crc { return .None }
-    .Some(.{ row, id, source: .{ node: slot, row: pos }, prefix, suffix, crc, body })
+    if !valid_span(old.len(), prefix, suffix, middle) || std.hash.crc32c(old) != crc { return .None }
+    .Some(.{ row, id, source: .{ node: slot, row: pos }, prefix, suffix, crc, middle })
 }
 
-priv fn valid_span(size: u64, prefix: u64, suffix: u64, body: bool) -> bool {
-    if body { return prefix == 0 && suffix >= MIN_SHARED && suffix + 2 * EDGE == size }
+priv fn valid_span(size: u64, prefix: u64, suffix: u64, middle: u64) -> bool {
+    if middle > 0 { return size >= MIN_SHARED + 2 * WINDOW && prefix + middle + suffix + 2 * WINDOW == size }
     prefix + suffix >= MIN_SHARED && prefix + suffix <= size
 }
 
@@ -108,16 +120,17 @@ priv fn expand_span(source: Node, s: Span, literal: [u8]) -> Option<Vec<u8>> {
     // The writer and replay both admit only full WAL literals.
     let .Some(value) = source.changes[s.source.row].value else { return .None }
     let old = value.view_of()
-    let out = Vec.with_capacity_u8(s.prefix + literal.len + s.suffix)
-    if s.body {
-        out.push_bytes(literal[..EDGE])
-        out.push_bytes(old[EDGE..old.len() - EDGE])
-        out.push_bytes(literal[EDGE..])
+    let out = Vec.with_capacity_u8(shared_bytes(s) + literal.len)
+    out.push_bytes(old[..s.prefix])
+    if s.middle > 0 {
+        let start = s.prefix + WINDOW
+        out.push_bytes(literal[..WINDOW])
+        out.push_bytes(old[start..start + s.middle])
+        out.push_bytes(literal[WINDOW..])
     } else {
-        out.push_bytes(old[..s.prefix])
         out.push_bytes(literal)
-        out.push_bytes(old[old.len() - s.suffix..])
     }
+    out.push_bytes(old[old.len() - s.suffix..])
     .Some(move out)
 }
 
