@@ -175,9 +175,38 @@ priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filte
     rows
 }
 
+priv fn policy_columns(expr: Scalar, mut needed: Vec<bool>) {
+    // A nested query has its own slot numbering and can consume outer
+    // inputs through its stored syntax. Keep the full row in that case.
+    if expr.op is .Subquery(_,_) || expr.op is .Exists(_) || expr.op is .Membership(_) {
+        for i in 0..needed.len() { needed[i] = true }
+        return
+    }
+    if expr.op is .Input(pos) && pos < needed.len() { needed[pos] = true }
+    for arg in expr.args { policy_columns(arg, mut needed) }
+}
+
+priv fn select_columns(table: catalog.Table, sources: [u64], scan: RowFilter, sort: SortKey, access: RowAccess, count: bool) -> Vec<bool> {
+    if count && scan is .All && !access.enabled { return [] }
+    let needed = Vec.filled(table.columns.len(), false)
+    if !count {
+        for pos in sources { needed[pos] = true }
+        if sort is .Column(pos) { needed[pos] = true }
+    }
+    match scan {
+        .Any(pos,_,_,_) | .NullTest(pos,_) | .Column(pos,_,_,_) => needed[pos] = true,
+        _ => {},
+    }
+    for rule in access.rules {
+        if rule.command == "select" || rule.command == "all" { policy_columns(rule.predicate, mut needed) }
+    }
+    while !needed.is_empty() && !needed[needed.len()-1] { let _ = needed.pop() ?? break }
+    needed
+}
+
 priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path,
     order: SortKey, access: RowAccess, command: str, move candidates: Option<Candidates> = .None,
-    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false, forced_heap: bool = false)
+    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false, forced_heap: bool = false, projection: Option<[bool]> = .None)
     -> (Vec<Record>, u64) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if filter is .Never { return ([],0) }
     if !table.view.is_empty() {
@@ -196,7 +225,8 @@ priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
         let data = if input.kind is .Heap { std.mem.replace(mut entry.value, .None) }
             else { e.get(tx, catalog.heap(table.name, id)?)? }
         let .Some(bytes) = data else { fail catalog.Error.Corrupt }
-        let values = catalog.decode_row(table, bytes)?
+        let values = if projection is .Some(needed) { catalog.decode_projected(table, bytes, needed)? }
+            else { catalog.decode_row(table, bytes)? }
         if !accepts(filter, values)? || !permits_row(access, values, command)? { continue }
         count += 1
         if !counting { out.push(.{ id, values: move values }) }
@@ -212,6 +242,12 @@ priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table
             let cache = SchemaCache {}
             if filter is .Column(pos, _, value, op) && table.columns[pos].primary {
                 if value is .Null { return .{} }
+                if table.primary_tail.is_empty() {
+                    if op is .Equal { return point_candidate(mut e, tx, catalog.primary(table.name, table.columns[pos].kind, value)?)? }
+                    let lower = catalog.primary(table.name, table.columns[pos].kind, value)?
+                    let upper = catalog.primary(table.name, table.columns[pos].kind, .Null)?
+                    return .{ kind: .Mapping, entries: e.scan(tx, lower, .Some(upper))? }
+                }
                 let terms = [BoundTerm { slot: pos, op: if op is .Equal { "=" } else { ">=" }, values: [value.clone()] }]
                 return scan_candidates(mut e, tx, table, terms, mut cache)? ?? fail catalog.Error.Corrupt
             }
@@ -228,7 +264,15 @@ priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table
     let idx = catalog.read_index(table, key, bytes)?
     if filter is .Column(pos, _, target, op) && pos == idx.column {
         if target is .Null { return .{} }
-        let terms = [BoundTerm { slot: pos, op: if op is .Equal { "=" } else { ">=" }, values: [target.clone()] }]
+        if op is .Equal {
+            let kind = table.columns[pos].kind
+            if idx.unique && !idx.deferrable && idx.tail.is_empty() && !idx.lower && idx.predicate.is_empty() {
+                return point_candidate(mut e, tx, catalog.primary(name, kind, target)?)?
+            }
+            let group = catalog.index_group(table.name, name, kind, target)?
+            return .{ kind: .Posting, entries: e.scan(tx, group.lower, group.upper)? }
+        }
+        let terms = [BoundTerm { slot: pos, op: ">=", values: [target.clone()] }]
         return bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
     }
     if filter is .Any(pos, _, values, _) && pos == idx.column {
@@ -245,6 +289,43 @@ priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table
 }
 
 priv struct Tuple { key: Vec<u8>, index: u64 }
+
+// Zero selects a full sort. Retain a max heap only for small prefixes.
+// The input position reproduces stable sorting even across the cutoff.
+priv fn sort_bound(slice: Slice, size: u64) -> u64 {
+    if slice.limit == 0 || slice.limit > size / 4 || slice.offset > size / 4 - slice.limit { return 0 }
+    slice.limit + slice.offset
+}
+
+priv fn tuple_order(a: Tuple, b: Tuple) -> std.Ordering {
+    let cmp = a.key.cmp(b.key)
+    if cmp is .Equal { a.index.cmp(b.index) } else { cmp }
+}
+
+priv fn add_tuple(mut heap: Vec<Tuple>, move item: Tuple, bound: u64) {
+    if bound == 0 { heap.push(move item); return }
+    if heap.len() < bound {
+        let i = heap.len()
+        heap.push(move item)
+        while i > 0 {
+            let parent = (i-1)/2
+            if !(tuple_order(heap[i], heap[parent]) is .Greater) { break }
+            heap.swap(i, parent)
+            i = parent
+        }
+        return
+    }
+    if !(tuple_order(item, heap[0]) is .Less) { return }
+    heap[0] = move item
+    let i = 0u64
+    while 2*i + 1 < bound {
+        let child = 2*i + 1
+        if child+1 < bound && tuple_order(heap[child+1], heap[child]) is .Greater { child += 1 }
+        if !(tuple_order(heap[child], heap[i]) is .Greater) { break }
+        heap.swap(i, child)
+        i = child
+    }
+}
 
 // Engine.scan returns a vector at the Bind cut. Retain the decoded
 // records and only the sort permutation, never a second set of row values.
@@ -350,7 +431,9 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
             (path is .Index(_) || (!forced_heap && table.columns[pos].primary)))))
     let early = !count && at.update_lock.is_none() && (ordered || sort is .Constant) && slice.limit != std.u64.MAX
     let stop = if early { slice.offset + slice.limit } else { std.u64.MAX }
-    let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending, forced_heap)?
+    let needed = select_columns(table, sources, scan, sort, access, count)
+    let projection: Option<[bool]> = if sort is .WholeRow { .None } else { .Some(needed) }
+    let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending, forced_heap, projection)?
     if count { return count_rows(mut fetch, total, path, at.count_name)? }
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
@@ -364,6 +447,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
     fetch = .{ until: fetch.until, time_zone: fetch.time_zone.clone(), limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
         sources: move sources, data: move data, path: path.clone() }
     if !columns.is_empty() {
+        let bound = if at.update_lock.is_none() { sort_bound(slice, fetch.data.len()) } else { 0u64 }
         let tuples: Vec<Tuple> = []
         for i in 0..fetch.data.len() {
             check_time(fetch.until)?
@@ -371,9 +455,9 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
             for pos in first..first + columns.len() { cells.push(key_cell(table.columns[pos], fetch.data[i].values[pos])?) }
             let .Ok(key) = try keys.encode(columns, cells)
                 else { fail catalog.Error.Corrupt }
-            tuples.push(.{ key, index: i })
+            add_tuple(mut tuples, .{ key, index: i }, bound)
         }
-        tuples.sort_by { a, b => a.key.cmp(b.key) }
+        tuples.sort_by { a, b => tuple_order(a,b) }
         for tuple in tuples { fetch.order.push(tuple.index) }
     } else {
         // An ordered index traversal already has ascending NULLS LAST order.
