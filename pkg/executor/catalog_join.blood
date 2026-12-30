@@ -141,10 +141,14 @@ priv fn catalog_join_with(mut effects: ScalarEffects, data: CatalogData, left: C
     let width = result.columns.len()
     let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
     let index = JoinCandidates { pairs: using_pairs.clone() }
-    let terms = if predicate.is_some() { predicate.clone() } else { where_terms.clone() }
-    if terms is .Some(expr) {
+    if predicate is .Some(expr) {
         join_equalities(expr, split, width, mut index.pairs)
         right_filter(expr, split, width, mut tests)
+    } else if where_terms is .Some(expr) {
+        join_equalities(expr, split, width, mut index.pairs)
+    }
+    if where_terms is .Some(wexpr) {
+        right_filter(wexpr, split, width, mut tests)
     }
     // Equality uses the same canonical cell representation as catalog_test.
     // Preserve duplicate matches and input order, and never index NULLs.
@@ -152,7 +156,7 @@ priv fn catalog_join_with(mut effects: ScalarEffects, data: CatalogData, left: C
         heap.rows[..]
     } else { right.rows[..] }
     if !outer && !preserve_right && left.rows.is_empty() { return result }
-    let reusable = !index.pairs.is_empty() && tests.args.is_empty() && static_loc.is_some()
+    let reusable = !preserve_right && !index.pairs.is_empty() && static_loc.is_some()
     let hash_left = !outer && !preserve_right && !reusable && !index.pairs.is_empty() && left.rows.len() < right_rows.len
     if hash_left {
         for l in 0..left.rows.len() {
@@ -233,7 +237,7 @@ priv fn catalog_join_with(mut effects: ScalarEffects, data: CatalogData, left: C
 }
 
 priv fn catalog_join_left_static(mut effects: ScalarEffects, data: CatalogData, left: CatalogRows, right: CatalogRows,
-    on: Option<std.json.Value>, loc: i32) -> CatalogRows fails { NotFound, Diagnostic } {
+    on: Option<std.json.Value>, loc: i32, extra_left_tests: Option<Scalar> = .None) -> CatalogRows fails { NotFound, Diagnostic } {
     let result = CatalogRows { columns: left.columns.clone() }
     for col in right.columns { result.columns.push(col.clone()) }
     let predicate: Option<Scalar> = .None
@@ -248,9 +252,12 @@ priv fn catalog_join_left_static(mut effects: ScalarEffects, data: CatalogData, 
         join_equalities(expr, split, width, mut index.pairs)
         left_filter(expr, split, mut tests)
     }
+    if extra_left_tests is .Some(lt) {
+        for arg in lt.args { tests.args.push(arg.clone()) }
+    }
     let left_rows = if data.heaps.get_view(loc) is .Some(heap) { heap.rows[..] } else { left.rows[..] }
     if left_rows.is_empty() { return result }
-    let reusable = !index.pairs.is_empty() && tests.args.is_empty()
+    let reusable = !index.pairs.is_empty()
     let reused = false
     if reusable && effects.static_joins.remove(loc) is .Some(saved) {
         if !saved.hashed_right && same_left_pairs(saved.pairs, index.pairs) {
@@ -493,16 +500,13 @@ priv fn join_range(mut effects: ScalarEffects, data: CatalogData, join: std.json
         !((try rhs.get("RangeVar")) is .Ok(rvar) && data.heaps.contains(parser.value_location(rvar))) &&
         !((try rhs.get("RangeFunction")) is .Ok(rf) && (try rf.get("ordinality")) is .Ok(_)) &&
         !((try rhs.get("RangeSubselect")) is .Ok(rs) && (try rs.get("lateral")) is .Ok(_)) {
-        let trial_aliases = aliases.clone()
-        let left_desc = catalog_range_with(mut effects, data, larg, mut trial_aliases, implicit, outer, row, std.json.Value.Null, .Some(0))?
+        let left_desc = catalog_range_with(mut effects, data, larg, mut aliases, implicit, outer, row, std.json.Value.Null, .Some(0))?
         let local_tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
         if !(restriction is .Null) { scan_terms(data, left_desc.columns, restriction, mut local_tests) }
-        if local_tests.args.is_empty() {
-            aliases = move trial_aliases
-            let right = catalog_range_with(mut effects, data, rhs, mut aliases, implicit, outer, row, restriction, child_demand)?
-            let condition: Option<std.json.Value> = try join.get("quals")
-            return catalog_join_left_static(mut effects, data, left_desc, right, condition, parser.value_location(lvar))?
-        }
+        let right = catalog_range_with(mut effects, data, rhs, mut aliases, implicit, outer, row, restriction, child_demand)?
+        let condition: Option<std.json.Value> = try join.get("quals")
+        let extra: Option<Scalar> = if local_tests.args.is_empty() { .None } else { .Some(move local_tests) }
+        return catalog_join_left_static(mut effects, data, left_desc, right, condition, parser.value_location(lvar), extra)?
     }
     let left = catalog_range_with(mut effects, data, larg, mut aliases, implicit, outer, row,
         if keep_right { std.json.Value.Null } else { restriction.clone() }, child_demand)?
@@ -526,7 +530,15 @@ priv fn join_range(mut effects: ScalarEffects, data: CatalogData, join: std.json
         (try rhs.get("RangeVar")) is .Ok(var) && (try join.get("usingClause")) is .Err(_) &&
         data.heaps.contains(parser.value_location(var)) {
         let right = catalog_range_with(mut effects,data,rhs,mut aliases,implicit,outer,row,std.json.Value.Null,.Some(0))?
-        return catalog_join_with(mut effects,data,left,right,condition,keep_left,.None,keep_right,[],.Some(parser.value_location(var)))?
+        let extra_where: Option<Scalar> = if !keep_left && !(restriction is .Null) {
+            let local_tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
+            scan_terms(data, right.columns, restriction, mut local_tests)
+            if local_tests.args.is_empty() { .None } else {
+                shift_inputs(mut local_tests, left.columns.len())
+                .Some(move local_tests)
+            }
+        } else { .None }
+        return catalog_join_with(mut effects,data,left,right,condition,keep_left,extra_where,keep_right,[],.Some(parser.value_location(var)))?
     }
     let right = catalog_range_with(mut effects, data, join.get("rarg")?, mut aliases, implicit, outer, row,
         if keep_left { std.json.Value.Null } else { restriction.clone() }, child_demand)?
@@ -701,19 +713,13 @@ priv fn collect_inner_node(mut effects: ScalarEffects, data: CatalogData, node: 
     if (try node.get("RangeVar")) is .Ok(var) {
         let loc = parser.value_location(var)
         if effects.recursive_depth > 0 && outer.is_empty() && data.heaps.contains(loc) {
-            let trial_aliases = aliases.clone()
-            let empty_src = catalog_range_with(mut effects, data, node, mut trial_aliases, implicit, outer, row, std.json.Value.Null, .Some(0))?
-            let local_tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
-            if !(restriction is .Null) { scan_terms(data, empty_src.columns, restriction, mut local_tests) }
-            if local_tests.args.is_empty() {
-                aliases = move trial_aliases
-                let start = columns.len()
-                for col in empty_src.columns { columns.push(col.clone()) }
-                let end = columns.len()
-                leaves.push(move empty_src)
-                leaf_locs.push(.Some(loc))
-                return (start, end)
-            }
+            let empty_src = catalog_range_with(mut effects, data, node, mut aliases, implicit, outer, row, std.json.Value.Null, .Some(0))?
+            let start = columns.len()
+            for col in empty_src.columns { columns.push(col.clone()) }
+            let end = columns.len()
+            leaves.push(move empty_src)
+            leaf_locs.push(.Some(loc))
+            return (start, end)
         }
         let source = catalog_range_with(mut effects, data, node, mut aliases, implicit, outer, row, restriction)?
         let start = columns.len()

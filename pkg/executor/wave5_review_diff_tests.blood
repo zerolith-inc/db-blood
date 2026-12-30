@@ -13,6 +13,27 @@ priv fn stage_fork_review(
     }?
 }
 
+priv fn open_review_fork(dir: str, ddl: str, tag: u8 = 1) -> (transactions.Engine, Session, u64, Session)
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    std.sys.Fs.make_dir_all(dir)?
+    let e = open_engine(dir, .Create)?
+    let main = Session.new(0)
+    if !ddl.is_empty() {
+        let ok_ddl: Option<()> = try diff_query(mut e, mut main, 1, ddl)
+        if ok_ddl.is_none() {
+            transactions.Engine.close(move e)
+            fail branches.Error.Corrupt
+        }
+    }
+    let maybe_fork: Option<u64> = try e.manage(2, .Fork { branch: 0, at: .Head, name: [tag] })
+    let .Some(fork) = maybe_fork else {
+        transactions.Engine.close(move e)
+        fail branches.Error.Corrupt
+    }
+    (move e, move main, fork, Session.new(fork))
+}
+
 @tag("native")
 test "wave5 review applies hundreds of moves and deletes in heap order through a cascade chain" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
@@ -202,18 +223,13 @@ test "wave5 masking indexes every rule and regenerates each row in deterministic
 @tag("native")
 test "wave5 review follows swapped numeric keys once and keeps alternate NO ACTION parents" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
-        std.sys.Fs.create_dir("data")?
-        let e = open_engine("data", .Create)?
-        defer transactions.Engine.close(move e)
-        let main = Session.new(0)
-        diff_query(mut e, mut main, 1, """
+        let (e, main, fork, work) = open_review_fork("data", """
             CREATE TABLE p(id int PRIMARY KEY, v numeric UNIQUE);
             CREATE TABLE c(id int PRIMARY KEY, ref numeric REFERENCES p(v) ON UPDATE CASCADE);
             CREATE TABLE d(id int PRIMARY KEY, ref numeric REFERENCES p(v) ON UPDATE NO ACTION);
             INSERT INTO p VALUES (1, 1.0), (2, 2.00)
             """)?
-        let fork = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
-        let work = Session.new(fork)
+        defer transactions.Engine.close(move e)
         diff_query(mut e, mut main, 3, "INSERT INTO c VALUES (1,1.00),(2,2); INSERT INTO d VALUES (1,1),(2,2)")?
         diff_query(mut e, mut work, 4, "UPDATE p SET v=3 WHERE id=1; UPDATE p SET v=1 WHERE id=2; UPDATE p SET v=2 WHERE id=1")?
         let p = stage_fork_review(mut e, 5, fork, [])?
@@ -228,21 +244,14 @@ test "wave5 review follows swapped numeric keys once and keeps alternate NO ACTI
 @tag("native")
 test "wave5 review reports ambiguous keys once in base order when ancestry lost the locators" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
-        std.sys.Fs.create_dir("data")?
-        let e = open_engine("data", .Create)?
-        defer transactions.Engine.close(move e)
-        let main = Session.new(0)
-        diff_query(mut e, mut main, 1, """
+        let (e, main, fork, work) = open_review_fork("data", """
             CREATE TABLE p(id int PRIMARY KEY);
             CREATE TABLE c(id int PRIMARY KEY, pid int REFERENCES p(id) ON DELETE CASCADE);
             INSERT INTO p VALUES (20),(10),(30)
             """)?
-        let fork = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
-        let work = Session.new(fork)
+        defer transactions.Engine.close(move e)
         diff_query(mut e, mut main, 3, "INSERT INTO c VALUES (1,10),(2,20),(3,20),(4,30)")?
         diff_query(mut e, mut work, 4, "DELETE FROM p WHERE id<30; INSERT INTO p VALUES (40)")?
-        // Feed the real pinned images through the untraced merge path.
-        // An approved common view cannot identify a row by its locator.
         let p = e.with_comparison(5, .Branch { id: fork, at: .Head }, .Branch { id: 0, at: .Head }) { db, readers =>
             let base = images(db, readers.base)?.0
             let source = images(db, readers.left)?.0
@@ -253,8 +262,7 @@ test "wave5 review reports ambiguous keys once in base order when ancestry lost 
             follow_references(mut proposal, mut target, Set.new())?
             proposal
         }?
-        assert p.status == "blocked" && p.actions.is_empty()
-        assert p.conflicts.len() == 2 && p.conflicts[0].reason == "ambiguous_key_change"
+        assert p.status == "blocked" && p.actions.is_empty() && p.conflicts.len() == 2 && p.conflicts[0].reason == "ambiguous_key_change"
         assert std.json.encode(p.conflicts[0].key) == "[20]" && std.json.encode(p.conflicts[1].key) == "[10]"
     }
 }
@@ -262,25 +270,19 @@ test "wave5 review reports ambiguous keys once in base order when ancestry lost 
 @tag("native")
 test "wave5 review propagates multi-level cascading key swaps to grandchildren" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
-        std.sys.Fs.create_dir("data")?
-        let e = open_engine("data", .Create)?
-        defer transactions.Engine.close(move e)
-        let main = Session.new(0)
-        diff_query(mut e, mut main, 1, """
+        let (e, main, fork, work) = open_review_fork("data", """
             CREATE TABLE p(id int PRIMARY KEY, code int UNIQUE);
             CREATE TABLE c(id int PRIMARY KEY, pid int UNIQUE REFERENCES p(code) ON UPDATE CASCADE);
             CREATE TABLE g(id int PRIMARY KEY, cid int REFERENCES c(pid) ON UPDATE CASCADE);
             INSERT INTO p VALUES (1,1),(2,2)
             """)?
-        let fork = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
-        let work = Session.new(fork)
+        defer transactions.Engine.close(move e)
         diff_query(mut e, mut main, 3, "INSERT INTO c VALUES (10,1),(11,2); INSERT INTO g VALUES (20,1)")?
         diff_query(mut e, mut work, 4, "UPDATE p SET code=3 WHERE id=1; UPDATE p SET code=1 WHERE id=2; UPDATE p SET code=2 WHERE id=1")?
         let p = stage_fork_review(mut e, 5, fork, [])?
         let grand = find_table(p.candidate, "g") ?? fail NotFound {}
         assert p.candidate[grand].rows == [[.Int4(20), .Int4(2)]]
-        assert p.actions.len() == 2 && p.actions[0].table == "c" && p.actions[0].rows == 2 &&
-            p.actions[1].table == "g" && p.actions[1].rows == 1
+        assert p.actions.len() == 2 && p.actions[0].table == "c" && p.actions[0].rows == 2 && p.actions[1].table == "g" && p.actions[1].rows == 1
         p.validate()
         assert p.status == "ready"
     }
@@ -289,46 +291,34 @@ test "wave5 review propagates multi-level cascading key swaps to grandchildren" 
 @tag("native")
 test "wave5 stage_review skips loading unchanged target tables unless referenced by checks" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
-        std.sys.Fs.make_dir_all("data")?
-        let e = open_engine("data", .Create)?
-        defer transactions.Engine.close(move e)
-        let main = Session.new(0)
-        diff_query(mut e, mut main, 1, """
+        let (e, main, fork, work) = open_review_fork("data", """
             CREATE TABLE big_unchanged(id int PRIMARY KEY, payload text);
             INSERT INTO big_unchanged SELECT n, 'row-' || n::text FROM generate_series(1, 500) g(n);
             CREATE TABLE unchanged_parent(id int PRIMARY KEY);
             CREATE TABLE unchanged_child(id int PRIMARY KEY, pid int REFERENCES unchanged_parent(id));
-            INSERT INTO unchanged_parent VALUES (1);
-            INSERT INTO unchanged_child VALUES (10, 1);
-            CREATE TABLE small_changed(id int PRIMARY KEY, v text);
-            INSERT INTO small_changed VALUES (1, 'before')
-            """)?
-        let fork = e.manage(2, .Fork { branch: 0, at: .Head, name: [2] })?
-        let work = Session.new(fork)
+            INSERT INTO unchanged_parent VALUES (1); INSERT INTO unchanged_child VALUES (10, 1);
+            CREATE TABLE small_changed(id int PRIMARY KEY, v text); INSERT INTO small_changed VALUES (1, 'before')
+            """, 2)?
+        defer transactions.Engine.close(move e)
         diff_query(mut e, mut work, 3, "UPDATE small_changed SET v = 'after' WHERE id = 1")?
 
         let p = stage_fork_review(mut e, 4, fork, [])?
-        let big_idx = find_table(p.candidate, "big_unchanged") ?? fail NotFound {}
-        let small_idx = find_table(p.candidate, "small_changed") ?? fail NotFound {}
-        assert p.candidate[big_idx].rows.is_empty() && p.candidate[small_idx].rows == [[.Int4(1), .Text("after")]]
+        assert p.candidate[find_table(p.candidate, "big_unchanged") ?? fail NotFound {}].rows.is_empty()
+        assert p.candidate[find_table(p.candidate, "small_changed") ?? fail NotFound {}].rows == [[.Int4(1), .Text("after")]]
         p.validate()
         assert p.status == "ready"
 
         let fk_checked = stage_fork_review(mut e, 5, fork, [parser.review_check("SELECT EXISTS (SELECT 1 FROM unchanged_child WHERE id = 10)")])?
-        let big_fk_idx = find_table(fk_checked.candidate, "big_unchanged") ?? fail NotFound {}
-        let parent_fk_idx = find_table(fk_checked.candidate, "unchanged_parent") ?? fail NotFound {}
-        assert fk_checked.candidate[big_fk_idx].rows.is_empty() && fk_checked.candidate[parent_fk_idx].rows == [[.Int4(1)]]
-        assert fk_checked.checks == [true]
+        assert fk_checked.candidate[find_table(fk_checked.candidate, "big_unchanged") ?? fail NotFound {}].rows.is_empty()
+        assert fk_checked.candidate[find_table(fk_checked.candidate, "unchanged_parent") ?? fail NotFound {}].rows == [[.Int4(1)]] && fk_checked.checks == [true]
         fk_checked.validate()
         assert fk_checked.status == "ready"
 
         let checked = stage_fork_review(mut e, 6, fork, [parser.review_check("SELECT EXISTS (SELECT 1 FROM big_unchanged WHERE id = 500)")])?
-        let big_checked_idx = find_table(checked.candidate, "big_unchanged") ?? fail NotFound {}
-        assert checked.candidate[big_checked_idx].rows.len() == 500 && checked.checks == [true]
+        assert checked.candidate[find_table(checked.candidate, "big_unchanged") ?? fail NotFound {}].rows.len() == 500 && checked.checks == [true]
         checked.validate()
         assert checked.status == "ready"
 
-        // Sparse locator gap followed by a dense oversized region aborts export_bounded after bounded 64-row pages.
         diff_query(mut e, mut main, 7, "CREATE TABLE sparse_big(id int PRIMARY KEY, body text); INSERT INTO sparse_big VALUES (1, 'head')")?
         {
             let tx = e.begin(0, .ReadCommitted, false)?

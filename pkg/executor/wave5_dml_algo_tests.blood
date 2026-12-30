@@ -36,13 +36,8 @@ test "wave5 joined writes and one-row locking Execute visit a source snapshot on
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
         let (e, s) = open_dml_engine()?
         defer transactions.Engine.close(move e)
-        let _ = s.query_live(mut e, """
-            CREATE TABLE t(id int PRIMARY KEY, v int);
-            CREATE TABLE u(id int, v int);
-            INSERT INTO t SELECT g, 0 FROM generate_series(1, 600) g;
-            INSERT INTO u SELECT g, g * 2 FROM generate_series(1, 600) g
-            """)?
-        assert s.query_live(mut e, "UPDATE t SET v=u.id FROM u WHERE t.id=u.id")?.results == [.Command("UPDATE 600")]
+        let _ = s.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, v int); CREATE TABLE u(id int, v int); INSERT INTO t SELECT g, 0 FROM generate_series(1, 600) g; INSERT INTO u SELECT g, g * 2 FROM generate_series(1, 600) g")?
+        assert_cmd_live(mut s, mut e, "UPDATE t SET v=u.id FROM u WHERE t.id=u.id", "UPDATE 600")?
         for lock in ["UPDATE", "SHARE SKIP LOCKED"] {
             let _ = s.query_live(mut e, "BEGIN")?
             let _ = s.parse_live(mut e, "SELECT v FROM t ORDER BY id FOR $lock")?
@@ -52,16 +47,10 @@ test "wave5 joined writes and one-row locking Execute visit a source snapshot on
                 let page = s.execute_live(mut e, 1)?
                 assert page.suspended && page.results[0] is .Rows { rows, .. } && rows == [[.Some("$i")]]
                 if i < 600 {
-                    assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) &&
-                        pend.fetch.candidates.len() == 600 && pend.fetch.locked_emitted == i
-                } else {
-                    assert s.portals.get_view("") is .Some(p) && p.execution is .Finished
-                }
+                    assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) && pend.fetch.candidates.len() == 600 && pend.fetch.locked_emitted == i
+                } else { assert s.portals.get_view("") is .Some(p) && p.execution is .Finished }
             }
-            let done = s.execute_live(mut e, 1)?
-            assert !done.suspended
-            assert e.take_scans().len() == 1
-            assert s.sync_live(mut e)? == .InTrans
+            assert !s.execute_live(mut e, 1)?.suspended && e.take_scans().len() == 1 && s.sync_live(mut e)? == .InTrans
             let _ = s.query_live(mut e, "COMMIT")?
         }
         let _ = s.query_live(mut e, "BEGIN")?
@@ -71,17 +60,12 @@ test "wave5 joined writes and one-row locking Execute visit a source snapshot on
             let page = s.execute_live(mut e, 1)?
             assert page.suspended && page.results[0] is .Rows { rows, .. } && rows == [[.Some("$i")]]
             if i < 600 {
-                assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) &&
-                    pend.fetch.candidates.len() == 600 && pend.fetch.join_right_ids.len() == 600 && pend.fetch.locked_emitted == i
-            } else {
-                assert s.portals.get_view("") is .Some(p) && p.execution is .Finished
-            }
+                assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) && pend.fetch.candidates.len() == 600 && pend.fetch.join_right_ids.len() == 600 && pend.fetch.locked_emitted == i
+            } else { assert s.portals.get_view("") is .Some(p) && p.execution is .Finished }
         }
-        let join_done = s.execute_live(mut e, 1)?
-        assert !join_done.suspended
-        assert s.sync_live(mut e)? == .InTrans
+        assert !s.execute_live(mut e, 1)?.suspended && s.sync_live(mut e)? == .InTrans
         let _ = s.query_live(mut e, "COMMIT")?
-        assert s.query_live(mut e, "DELETE FROM t USING u WHERE t.id=u.id")?.results == [.Command("DELETE 600")]
+        assert_cmd_live(mut s, mut e, "DELETE FROM t USING u WHERE t.id=u.id", "DELETE 600")?
     }
 }
 
@@ -310,17 +294,12 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         let (e, s) = open_dml_engine()?
         defer transactions.Engine.close(move e)
 
-        // 1. Streaming NO SCROLL cursor with WHERE predicate and high > 100,000 streams on demand.
-        let _ = s.query_live(mut e, """
-            CREATE TABLE cur_stream(k int PRIMARY KEY, v text);
-            INSERT INTO cur_stream SELECT n, 'item-' || n::text FROM generate_series(1, 500) g(n)
-            """)?
+        let _ = s.query_live(mut e, "CREATE TABLE cur_stream(k int PRIMARY KEY, v text); INSERT INTO cur_stream SELECT n, 'item-' || n::text FROM generate_series(1, 500) g(n)")?
         let bump_tx = e.begin(0, .ReadCommitted, false)?
         e.start(bump_tx, 0)?
-        let oid = object_id(mut e, bump_tx, "cur_stream")?
         let high_bytes: Vec<u8> = []
         high_bytes.push_u64_be(150000)
-        put(mut e, bump_tx, catalog.counter(oid), .Some(high_bytes))?
+        put(mut e, bump_tx, catalog.counter(object_id(mut e, bump_tx, "cur_stream")?), .Some(high_bytes))?
         e.end_statement(bump_tx)?
         let _ = e.commit_tx(bump_tx, 0)?
 
@@ -333,6 +312,17 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         }]
         assert e.take_scans().len() <= 2
         let _ = s.query_live(mut e, "CLOSE c_where; COMMIT")?
+
+        let _ = s.query_live(mut e, "DELETE FROM cur_stream; INSERT INTO cur_stream VALUES (999999, 'tail')")?
+        e.trace_scans()
+        assert s.query_live(mut e, "BEGIN; DECLARE c_sparse NO SCROLL CURSOR FOR SELECT v FROM cur_stream")?.results ==
+            [.Command("BEGIN"), .Command("DECLARE CURSOR")]
+        assert s.query_live(mut e, "FETCH 1 FROM c_sparse")?.results == [.Rows {
+            tag: "FETCH 1", fields: [.{ name: "v", oid: 25 }], rows: [[.Some("tail")]], path: .Heap,
+        }]
+        assert e.take_scans().len() == 1
+        let _ = s.query_live(mut e, "CLOSE c_sparse; COMMIT")?
+        let _ = s.query_live(mut e, "DELETE FROM cur_stream; INSERT INTO cur_stream SELECT n, 'item-' || n::text FROM generate_series(1, 500) g(n)")?
 
         let _ = s.query_live(mut e, "BEGIN; DECLARE c_any NO SCROLL CURSOR FOR SELECT k FROM cur_stream WHERE k = ANY(ARRAY[3, 5, 7, 9, 11, 13, 15, 17, 19])")?
         assert s.query_live(mut e, "FETCH 2 FROM c_any")?.results == [.Rows {
@@ -350,7 +340,6 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         assert failures(s.query_live(mut e, "FETCH 1 FROM c_err")?) == ["55000"]
         let _ = s.query_live(mut e, "ROLLBACK")?
 
-        // 2. O(1) explicit parameter cast index across many explicitly cast parameters.
         let _ = s.query_live(mut e, "CREATE TABLE cast_target(id int PRIMARY KEY, a int, b varchar(16), c int, d varchar(16))")?
         let _ = s.parse_live(mut e, r"INSERT INTO cast_target VALUES ($1::int4, $2::int4, $3::varchar, $4::int4, $5::varchar)", [], "many_casts")?
         let inputs: Vec<pgcodec.Input> = [
@@ -362,7 +351,6 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         assert s.execute_live(mut e, 0, "p_casts")?.results == [.Command("INSERT 0 1")]
         let _ = s.sync_live(mut e)?
 
-        // 3. Per-revision authorization cache across multi-table join and live REVOKE invalidation.
         let _ = s.query_live(mut e, """
             CREATE ROLE parent_r; CREATE ROLE child_r; GRANT parent_r TO child_r;
             CREATE TABLE a1(id int PRIMARY KEY); CREATE TABLE a2(id int PRIMARY KEY); CREATE TABLE a3(id int PRIMARY KEY);
@@ -376,7 +364,6 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         assert failures(s.query_live(mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id")?) == ["42501"]
         let _ = s.query_live(mut e, "RESET ROLE")?
 
-        // 4. Multi-row composite DEFERRABLE UNIQUE insert sharing one leading key runs linearly without heap scans.
         let _ = s.query_live(mut e, "CREATE TABLE def_comp(tenant int, id int, UNIQUE(tenant, id) DEFERRABLE INITIALLY DEFERRED)")?
         let comp_heap = catalog.heap_group("def_comp")?
         e.trace_scans()
@@ -388,11 +375,9 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         assert s.settings.refs.pending.len() == 1
         assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
 
-        // 5. DEFERRABLE PRIMARY KEY postings and O(1) pending unique deduplication alongside deferred FK checks.
         let _ = s.query_live(mut e, """
             CREATE TABLE def_pk_scale(k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, v int);
-            CREATE TABLE def_fk_p(id int PRIMARY KEY);
-            INSERT INTO def_fk_p SELECT g FROM generate_series(1, 40) g;
+            CREATE TABLE def_fk_p(id int PRIMARY KEY); INSERT INTO def_fk_p SELECT g FROM generate_series(1, 40) g;
             CREATE TABLE def_fk_c(id int PRIMARY KEY, pid int REFERENCES def_fk_p(id) DEFERRABLE INITIALLY DEFERRED)
             """)?
         let pk_heap = catalog.heap_group("def_pk_scale")?
@@ -422,7 +407,6 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         assert count_group_scans(mut e, pk_heap, pk_post_32) >= 1
         let _ = s.query_live(mut e, "ROLLBACK")?
 
-        // 6. Composite DEFERRABLE PRIMARY KEY (tenant, id) probes exact composite key prefixes.
         let _ = s.query_live(mut e, "CREATE TABLE def_tenant_pk(tenant int, id int, v int, PRIMARY KEY (tenant, id) DEFERRABLE INITIALLY DEFERRED)")?
         let tenant_heap = catalog.heap_group("def_tenant_pk")?
         let tenant_lead = catalog.index_group("def_tenant_pk", "def_tenant_pk_pkey", .Int4, .Int4(1))?
@@ -450,16 +434,13 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
         let _ = s.query_live(mut e, "ROLLBACK")?
 
-        // 7. UPDATE / DELETE with PK equality plus >= / <= residual predicates selects PK lookup instead of a heap scan.
         let _ = s.query_live(mut e, "CREATE TABLE ge_pk_dml(id int PRIMARY KEY, version int, v int); INSERT INTO ge_pk_dml SELECT g, g % 5, g FROM generate_series(1, 200) g")?
         e.trace_scans()
         assert_cmd_live(mut s, mut e, "UPDATE ge_pk_dml SET v = 999 WHERE id = 7 AND version >= 2", "UPDATE 1")?
         assert_no_heap_scans(mut e, catalog.heap_group("ge_pk_dml")?)
         assert e.traced_work().point_gets <= 8
 
-        // 8. UPDATE ... FROM reuses WriteJoin.effects across candidates so deterministic subqueries and IN sets build once.
-        let _ = s.query_live(mut e, "CREATE TABLE wj_src(id int PRIMARY KEY, tag int); INSERT INTO wj_src SELECT g, 1 FROM generate_series(1, 200) g")?
-        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.query_live(mut e, "CREATE TABLE wj_src(id int PRIMARY KEY, tag int); INSERT INTO wj_src SELECT g, 1 FROM generate_series(1, 200) g; BEGIN")?
         let wj_sql = "UPDATE ge_pk_dml SET v = (SELECT max(n) FROM generate_series(1, 1000) g(n)) FROM wj_src WHERE ge_pk_dml.id = wj_src.id AND wj_src.tag IN (1, 3, 5, 7)"
         let wj_doc = std.json.Value.parse(parser.parse(wj_sql)?) ?? fail NotFound {}
         let wj_node = wj_doc.get("stmts")?.at(0)?.get("stmt")?.get("UpdateStmt")?
@@ -476,7 +457,6 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         let _ = s.query_live(mut e, "COMMIT")?
         assert_cmd_live(mut s, mut e, wj_sql, "UPDATE 200")?
 
-        // 9. Repeated single-statement INSERTs of an already-queued initially deferred duplicate key skip posting rescans.
         let _ = s.query_live(mut e, "CREATE TABLE def_dup_seq(k int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int); BEGIN")?
         for seq_v in [1u64, 2] { assert_cmd_live(mut s, mut e, "INSERT INTO def_dup_seq VALUES (42, $seq_v)", "INSERT 0 1")? }
         let dup_group = keys.prefix_group(catalog.composite("def_dup_seq_k_key", [.Int4], [.Int4(42)])?)

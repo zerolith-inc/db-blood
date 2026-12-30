@@ -1381,7 +1381,6 @@ priv fn run_replicated_group_clients(
     let .Ok(setup_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "ha setup") }
     assert setup_tags == ["CREATE TABLE", "INSERT 0 1", "CREATE TABLE"]
 
-    // 1. Four concurrent Simple Query commits coalesce into one grouped HA quorum publication.
     let before_simple = probe.with { s => s.quorum_rounds.load(.Acquire) }
     probe.with { s => s.gate_arm.store(true, .Release) }
     send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
@@ -1392,15 +1391,13 @@ priv fn run_replicated_group_clients(
     send_query_frame(d.fd, "INSERT INTO ha_items VALUES (4, 'd')")?
     let _ = release_ch.send(())
     let _ = read_until_ready(mut ctl)?
-    let .Ok(a_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "ha a") }
-    let .Ok(b_tags) = try command_tags(read_until_ready(mut b)?) else { fail std.sys.io(.Invalid, "ha b") }
-    let .Ok(c_tags) = try command_tags(read_until_ready(mut c)?) else { fail std.sys.io(.Invalid, "ha c") }
-    let .Ok(d_tags) = try command_tags(read_until_ready(mut d)?) else { fail std.sys.io(.Invalid, "ha d") }
-    assert a_tags == ["INSERT 0 1"] && b_tags == ["INSERT 0 1"] && c_tags == ["INSERT 0 1"] && d_tags == ["INSERT 0 1"]
-    // 1 round for ctl_gate + 1 grouped quorum round for A+B+C+D (vs 5 rounds ungrouped).
+    for ok_tags in [try command_tags(read_until_ready(mut a)?), try command_tags(read_until_ready(mut b)?),
+        try command_tags(read_until_ready(mut c)?), try command_tags(read_until_ready(mut d)?)] {
+        let .Ok(tags) = ok_tags else { fail std.sys.io(.Invalid, "ha insert") }
+        assert tags == ["INSERT 0 1"]
+    }
     assert (probe.with { s => s.quorum_rounds.load(.Acquire) }) == before_simple + 2
 
-    // 2. Two extended-protocol Sync commits also coalesce into one grouped HA quorum publication.
     send_extended_uncommitted(mut c, "INSERT INTO ha_items VALUES (20, 'ext_c')")?
     send_extended_uncommitted(mut d, "INSERT INTO ha_items VALUES (21, 'ext_d')")?
     let before_ext = probe.with { s => s.quorum_rounds.load(.Acquire) }
@@ -1411,8 +1408,7 @@ priv fn run_replicated_group_clients(
     send_sync_frame(d.fd)?
     let _ = release_ch.send(())
     let _ = read_until_ready(mut ctl)?
-    assert read_until_ready(mut c)?.len() == 1
-    assert read_until_ready(mut d)?.len() == 1
+    assert read_until_ready(mut c)?.len() == 1 && read_until_ready(mut d)?.len() == 1
     assert (probe.with { s => s.quorum_rounds.load(.Acquire) }) == before_ext + 2
 
     send_query_frame(a.fd, "SELECT id, tag FROM ha_items ORDER BY id")?
@@ -1428,25 +1424,14 @@ priv fn run_replicated_group_clients(
         for _ in 0..cols {
             let len = std.bytes.load_u32_be(body, at).to_u64()
             at += 4
-            let .Ok(val) = try std.text.from_utf8_slice(body[at..at + len]) else {
-                fail std.sys.io(.Invalid, "bad utf8 cell")
-            }
+            let .Ok(val) = try std.text.from_utf8_slice(body[at..at + len]) else { fail std.sys.io(.Invalid, "utf8") }
             cells.push(val.clone())
             at += len
         }
         data_rows.push(move cells)
     }
-    assert data_rows == [
-        ["1", "a"],
-        ["2", "b"],
-        ["3", "c"],
-        ["4", "d"],
-        ["20", "ext_c"],
-        ["21", "ext_d"],
-    ]
+    assert data_rows == [["1", "a"], ["2", "b"], ["3", "c"], ["4", "d"], ["20", "ext_c"], ["21", "ext_d"]]
 
-    // 3. If the voter disconnects while two concurrent SQL commits are queued,
-    // serve_sql fences the sessions with 57P03 without exiting the server loop.
     probe.with { s => s.gate_arm.store(true, .Release) }
     send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
     let _ = try entered_ch.recv()
@@ -1649,27 +1634,23 @@ test "next_client refreshes remote quorum once across multiple credentialed cand
 
             let schedule = Schedule {}
             let served_expired = false
-            // Settle db.observed to wall_seconds() and measure one remote quorum refresh (vote + decide challenge + confirmation).
             let _ = e.version_at(wall_seconds())?
             stop_state.with { s => s.voter_replies.store(0, .Release) }
             let _ = e.version_at(wall_seconds())?
             let one_refresh = stop_state.with { s => s.voter_replies.swap(0, .AcqRel) }
             assert one_refresh > 0 && one_refresh <= 4
 
-            // Turn 1 evaluates 1 expired + 16 live credentials (cold schedule): must perform 1 remote quorum refresh, never 17+.
             let pick1 = next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)?
             assert pick1 == .Some((0, .None)) && served_expired
             let replies_turn1 = stop_state.with { s => s.voter_replies.load(.Acquire) }
             assert replies_turn1 > 0 && replies_turn1 <= 4
 
-            // Turn 2 evaluates the remaining 16 live credentials and selects slot 1 with 1 remote quorum refresh.
             clients[0].queued = 0
             let pick2 = next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)?
             assert pick2 == .Some((1, .Some(0))) && !served_expired
             let replies_turn2 = (stop_state.with { s => s.voter_replies.load(.Acquire) }) - replies_turn1
             assert replies_turn2 > 0 && replies_turn2 <= 4
 
-            // A lock-waiting client whose credential is revoked is still selected as expired so its locks release.
             let c1_ddl = clients[1].session.query_live(mut e, "CREATE TABLE lock_rev(id int PRIMARY KEY, v int); INSERT INTO lock_rev VALUES (1, 0), (2, 0)")?
             assert c1_ddl.results == [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
             let c1_hold = clients[1].session.query_live(mut e, "BEGIN; UPDATE lock_rev SET v = 10 WHERE id = 1")?
@@ -1677,28 +1658,20 @@ test "next_client refreshes remote quorum once across multiple credentialed cand
             clients[1].queued = 0
             let c2_first = clients[2].session.query_live(mut e, "BEGIN; UPDATE lock_rev SET v = 20 WHERE id = 2")?
             assert !c2_first.waiting && c2_first.results == [.Command("BEGIN"), .Command("UPDATE 1")]
-            let c2_wait = clients[2].session.query_live(mut e, "UPDATE lock_rev SET v = 30 WHERE id = 1")?
-            assert c2_wait.waiting
+            assert clients[2].session.query_live(mut e, "UPDATE lock_rev SET v = 30 WHERE id = 1")?.waiting
             clients[2].query = .Waiting
             clients[2].queued = 20
             assert clients[2].session.lock_blocked(e)
-            let rev_rec = e.request(wall_seconds(), admin, "withdraw_2", .RevokeCredential(cred_ids[2]))?
-            assert rev_rec.outcome == .Withdrawn
-            let pick_revoked = next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)?
-            assert pick_revoked == .Some((2, .None)) && served_expired
+            assert e.request(wall_seconds(), admin, "withdraw_2", .RevokeCredential(cred_ids[2]))?.outcome == .Withdrawn
+            assert next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)? == .Some((2, .None)) && served_expired
             clients[2].session.disconnect(mut e)?
             clients[2].queued = 0
             let c1_finish = clients[1].session.query_live(mut e, "UPDATE lock_rev SET v = 40 WHERE id = 2; COMMIT")?
             assert !c1_finish.waiting && c1_finish.results == [.Command("UPDATE 1"), .Command("COMMIT")]
 
-            // idle_delay bounds poll by operator peer, authentication, reserved cancel-slot, and TimeSlice execution budget deadlines sooner than 25 ms.
             let op_chk = Operator {
                 scope: .{ database: std.enc.hex_str(db_id.bytes), principal: "admin" },
-                peers: [.{
-                    decoder: httpwire.RequestDecoder.new(false), fd: -1,
-                    input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(),
-                    until: 1005000,
-                }],
+                peers: [.{ decoder: httpwire.RequestDecoder.new(false), fd: -1, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), until: 1005000 }],
             }
             assert idle_delay(clients, [], .None, op_chk, 1000000) == 5000
             let empty_op = Operator { scope: .{ database: std.enc.hex_str(db_id.bytes), principal: "admin" } }
