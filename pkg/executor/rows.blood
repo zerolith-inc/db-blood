@@ -307,7 +307,8 @@ priv fn select_columns(table: catalog.Table, sources: [u64], scan: RowFilter, so
 
 priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path,
     order: SortKey, access: RowAccess, command: str, move candidates: Option<Candidates> = .None,
-    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false, forced_heap: bool = false, projection: Option<[bool]> = .None)
+    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false, forced_heap: bool = false,
+    projection: Option<[bool]> = .None, bitmap_only: bool = false)
     -> (Vec<Record>, u64) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if filter is .Never { return ([],0) }
     if !table.view.is_empty() {
@@ -320,7 +321,26 @@ priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     if deferred { candidates = .None }
     let input = if candidates is .Some(rows) { move rows }
         else { row_candidates(mut e, tx, table, filter, path, order, forced_heap)? }
-    if reverse && !deferred { input.entries.reverse() }
+    let was_heap = input.kind is .Heap
+    if bitmap_only && !was_heap {
+        let ids: Vec<u64> = Vec.with_capacity(input.entries.len())
+        for entry in move input.entries {
+            let key = if input.kind is .Mapping { entry.value.clone() ?? fail catalog.Error.Corrupt } else { entry.key }
+            ids.push(catalog.locator(key)?)
+        }
+        ids.sort()
+        let bitmap_entries: Vec<types.Change> = Vec.with_capacity(ids.len())
+        let prev = 0u64
+        let has_prev = false
+        for id in ids {
+            if has_prev && id == prev { continue }
+            prev = id
+            has_prev = true
+            bitmap_entries.push(.{ key: catalog.heap(table.name, id)?, value: .None })
+        }
+        input = .{ kind: .Posting, entries: move bitmap_entries }
+    }
+    if reverse && !deferred && (!bitmap_only || was_heap) { input.entries.reverse() }
     let out: Vec<Record> = []
     let count = 0u64
     for entry in move input.entries {
@@ -457,6 +477,8 @@ priv struct Fetch {
     formats: Vec<u16> = [],
     // Preserve the Bind projection across write waits until the output is ready.
     bound_returning: Option<Projection> = .None,
+    bound_scan: bool = false,
+    bitmap_only: bool = false,
     lock_initialized: bool = false,
     lock_pre_filtered: bool = false,
     lock_has_more: bool = false,
@@ -551,20 +573,21 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         return lock_select_rows(mut e, tx, table, access, scan, sort, descending, path, forced_heap,
             policy, at, mut params, slice, move sources, fields, mut fetch)?
     }
-    let primary_order = !table.primary_deferrable && !forced_heap && scan is .All && path is .Heap && sort is .Column(slot) && table.columns[slot].primary &&
+    let bitmap_only = fetch.bitmap_only
+    let primary_order = !bitmap_only && !table.primary_deferrable && !forced_heap && scan is .All && path is .Heap && sort is .Column(slot) && table.columns[slot].primary &&
         table.view.is_empty() && slice.limit != std.u64.MAX
     let input: Option<Candidates> = if primary_order {
         let group = catalog.primary_group(table.name)?
         .Some(.{ kind: .Mapping, entries: e.scan(tx,group.lower,group.upper)? })
     } else { .None }
-    let ordered = primary_order || (sort is .Column(slot) && ((scan is .All && path is .Index(_)) ||
+    let ordered = primary_order || (!bitmap_only && sort is .Column(slot) && ((scan is .All && path is .Index(_)) ||
         (scan is .Column(pos,_,_,_) && pos == slot &&
             (path is .Index(_) || (!table.primary_deferrable && !forced_heap && table.columns[pos].primary)))))
     let early = !count && (ordered || sort is .Constant) && slice.limit != std.u64.MAX
     let stop = if early { slice.offset + slice.limit } else { std.u64.MAX }
     let needed = select_columns(table, sources, scan, sort, access, count)
     let projection: Option<[bool]> = if sort is .WholeRow { .None } else { .Some(needed) }
-    let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending, forced_heap, projection)?
+    let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending, forced_heap, projection, bitmap_only)?
     if count { return count_rows(mut fetch, total, path, at.count_name)? }
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
