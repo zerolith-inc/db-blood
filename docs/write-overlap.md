@@ -34,6 +34,14 @@ Then a pending increment of ten was cancelled on the same connection
 reopens contained only the latter increment. The failure controls cover
 both loss and survival of A.
 
+Read workers skip frames already classified as UPDATEs. To measure the
+cost of a failed grant, detach the journal, queue 4, 8 or 16 clients
+running `UPDATE t SET v=1/0 WHERE k=1`, and give the read lane a pass
+before servicing each client. Count successful frame decodes inside
+`dispatch_read`. On `a8a93fbb` the read lane decoded 10, 36 and 136
+updates respectively. With the read-only admission check the counts
+were zero. Every client still received 22012 from the executor.
+
 The following is a diagnostic for #203. All binaries used Blood 0.0.28
 release on one shared i5-12400 with local NVMe/ext4, TCP loopback and
 durability enabled. Servers ran on CPUs 0,2,4,6. PostgreSQL 18.7 used
@@ -52,7 +60,11 @@ fdatasync denotes one group. Each group also has two fsync calls.
 The one-client cases all target key zero. The initial pipeline build
 (`pipe`, SHA-256 `280f507866560329246cc2c5f597386eb9bebd015592d6842411099db035cf5b`)
 predates the classifier cache and waiter accounting revisions. The
-baseline is `f0082055`. PostgreSQL is listed as `pg`.
+baseline is `f0082055`. PostgreSQL is listed as `pg`. The separate
+[measurements on fad773cb](https://github.com/zerolith-inc/db/issues/203)
+include the revised cache, waiter accounting and capacity retry. At 8
+and 32 clients mixed throughput improved in six of seven pairs per
+population. At 32 clients hot throughput fell in six of seven pairs.
 
 | Clients | Keys | Commit | Engine | Seconds | TPS [min, max] | p95 / p99 ms | CPU ms | Updates/sync |
 |---:|---|---|---|---:|---:|---:|---:|---:|

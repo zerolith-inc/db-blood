@@ -123,6 +123,11 @@ test "WAL overlap leaves effects, complex constraints and serializable work on t
         }
         let sql = "UPDATE t SET v=v+1 WHERE k=1"
         assert !s.wal_read_sql(sql) && s.wal_update(e, sql)
+        // CREATE INDEX changes the definition range without changing the table bytes.
+        assert s.query(mut e, 0, "CREATE INDEX t_v ON t(v)")?.results == [.Command("CREATE INDEX")]
+        assert !s.wal_read_sql(sql) && !s.wal_update(e, sql)
+        assert s.query(mut e, 0, "DROP INDEX t_v")?.results == [.Command("DROP INDEX")]
+        assert !s.wal_read_sql(sql) && s.wal_update(e, sql)
         let _ = s.query(mut e, 0, "BEGIN ISOLATION LEVEL SERIALIZABLE")?
         assert !s.wal_read_sql(sql) && !s.wal_update(e, sql)
     }
@@ -230,17 +235,67 @@ test "a buffered update gets another chance when successor capacity returns" {
         let setup = executor.Session.new(0)
         let _ = setup.query(mut e, 0, "CREATE TABLE t(k int PRIMARY KEY, v int); INSERT INTO t VALUES (0,0),(1,0)")?
         let waiting = read_client(2, "UPDATE t SET v=v+1 WHERE k=1")
+        let failing = read_client(3, "UPDATE t SET v=1/0 WHERE k=1")
+        let reader = read_client(4, "SELECT v FROM t WHERE k=1")
         for open in [false, true] {
             let first = executor.Session.new(0)
             first.set_defer_commit(true)
             let _ = first.query_live(mut e, "UPDATE t SET v=v+1 WHERE k=0")?
             let .Some((_, tx)) = first.deferred_commit_item() else { fail NotFound {} }
             let .Some((log, frames)) = e.prepare_queued(0, open)? else { fail NotFound {} }
+            let read = can_dispatch_while_wal_busy(mut reader, e, 0, true)
+            let misrouted = can_dispatch_while_wal_busy(mut failing, e, 0, true)
+            let writable = can_dispatch_while_wal_busy(mut failing, e, 0)
+            let retried = can_dispatch_while_wal_busy(mut failing, e, 0, true)
             let eligible = can_dispatch_while_wal_busy(mut waiting, e, 0)
             let synced: Option<()> = try log.append(frames[0])
             e.publish_queued(move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
             let _ = e.finish_queued_commits(0, [tx])?
             assert eligible == open
+            assert !misrouted && !retried && writable == open
+            if open { assert read }
+        }
+    }
+}
+
+@tag("native")
+test "ordered updates see the published unique, foreign key and serializable conflicts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [2; 16] })?)
+        defer transactions.Engine.close(move e)
+        let first = executor.Session.new(0)
+        for sql in [
+            "CREATE TABLE u(k int PRIMARY KEY,v int UNIQUE); INSERT INTO u VALUES (0,0),(1,1)",
+            "CREATE TABLE p(k int PRIMARY KEY); INSERT INTO p VALUES (0),(1)",
+            "CREATE TABLE c(k int PRIMARY KEY,v int REFERENCES p(k)); INSERT INTO c VALUES (0,0)",
+            "CREATE TABLE t(k int PRIMARY KEY,v int); INSERT INTO t VALUES (0,0)",
+        ] {
+            assert first.query_live(mut e, sql)?.results[1] is .Command(_)
+        }
+        for (a, b, code) in [
+            ("UPDATE u SET v=2 WHERE k=0", "UPDATE u SET v=2 WHERE k=1", "23505"),
+            ("DELETE FROM p WHERE k=1", "UPDATE c SET v=1 WHERE k=0", "23503"),
+            ("UPDATE t SET v=1 WHERE k=0", "UPDATE t SET v=2 WHERE k=0", "40001"),
+        ] {
+            let other = read_client(2, b)
+            if code == "40001" {
+                let before = other.session.query_live(mut e, "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT v FROM t")?
+                assert before.results[1] is .Rows { rows, .. } && rows == [[.Some("0")]]
+            }
+            first.set_defer_commit(true)
+            let _ = first.query_live(mut e, a)?
+            let .Some((now, tx)) = first.deferred_commit_item() else { fail NotFound {} }
+            let .Some((log, frames)) = e.prepare_queued(now)? else { fail NotFound {} }
+            let held: Option<Option<bool>> = try try_service_client_frame(mut other, mut e, true)
+            let synced: Option<()> = try log.append(frames[0])
+            e.publish_queued(move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+            assert held == .Some(.None) && other.output.is_empty() && !other.input.is_empty()
+            let .Ok(.Published(version)) = e.finish_queued_commits(now, [tx])?[0] else { fail NotFound {} }
+            let _ = first.complete_deferred_commit(mut e, .Published(version))?
+            assert service_frame(mut other, mut e)?
+            assert sqlstate_of(decode_wire_frames(other.output.view_of())?) == .Some(code.clone())
+            other.session.disconnect(mut e)?
         }
     }
 }
