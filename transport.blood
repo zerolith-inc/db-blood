@@ -356,6 +356,11 @@ priv fn dispatch_read(mut lane: ReadLane, fast: std.sync.Channel<ReadWork>, scan
     true
 }
 
+priv fn worker_candidate(c: Client) -> bool {
+    c.queued != 0 && !c.closing && c.query is .Idle && c.meter.is_none() && !sending(c.output, c.stream) &&
+        c.input.len() != 0 && c.input.view_of()[0] == 'Q'
+}
+
 priv fn try_dispatch_parallel_reads(mut lane: ReadLane, fast: std.sync.Channel<ReadWork>,
     scans: std.sync.Channel<ReadWork>, wal_busy: bool, mut clients: Vec<Client>, active: Vec<u64>,
     deferred: bool, has_reserved: bool, mut last: u64, mut served_expired: bool,
@@ -363,33 +368,69 @@ priv fn try_dispatch_parallel_reads(mut lane: ReadLane, fast: std.sync.Channel<R
     mut poll: std.sys.Poller, mut turn: u64) -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events, parser.PgQuery }
     fails { std.sys.IoError, branches.Error } {
-    if !lane.enabled || wal_busy || deferred || has_reserved || lane.outstanding >= 64 { return false }
+    if !lane.enabled || deferred || has_reserved || lane.outstanding >= 64 { return false }
     let ready = 0u64
     let branch: Option<u64> = .None
+    let contested = false
+    let candidate = false
     for i in active {
         let c = clients[i]
         if c.queued == 0 || c.closing { continue }
-        // Leave contested branch scheduling to next_client.
-        if ready != 0 && branch != c.session.branch_id() { return false }
+        if ready != 0 && branch != c.session.branch_id() { contested = true }
         branch = c.session.branch_id()
+        candidate = candidate || worker_candidate(c)
         ready += 1
+    }
+    if !candidate { return false }
+    // Use the existing rotation for a contested turn. History runs on
+    // the reactor and can overtake a worker, so preserve serial delivery
+    // across history or priority boundaries.
+    let selected: Option<u64> = .None
+    if contested {
+        let expired = served_expired
+        let .Some((i, priority)) = next_client(mut clients, active, deferred, last, mut expired, mut schedule, mut e)?
+            else { return false }
+        if expired || !worker_candidate(clients[i]) { return false }
+        for j in active {
+            let peer = clients[j]
+            if peer.closing || peer.queued == 0 { continue }
+            if peer.session.version().is_some() { return false }
+            let .Some(other) = peer.session.branch_id() else { return false }
+            if schedule.live.lookup(other) != .Some(priority.is_some()) { return false }
+        }
+        selected = .Some(i)
+        branch = clients[i].session.branch_id()
     }
     let .Some(id) = branch else { return false }
     let now = wall_seconds()
-    refresh_schedule(mut schedule, mut e, now)?
+    if wal_busy && !e.can_overlap_at(now) { return false }
+    if !contested { refresh_schedule(mut schedule, mut e, now)? }
     let .Some(protected) = schedule.live.lookup(id) else { return false }
+    // A committing protected writer can still reserve capacity even when
+    // only work clients are queued. Leave this decision to next_client.
+    if wal_busy && !protected { return false }
     let dispatched = false
     for i in active {
+        if selected is .Some(chosen) && chosen != i { continue }
         let c = clients[i]
-        if c.queued == 0 || c.closing || !(c.query is .Idle) || c.meter.is_some() || sending(c.output, c.stream) ||
-            c.input.len() == 0 || c.input.view_of()[0] != 'Q' { continue }
-        if e.policy(c.principal) is .Some((_, policy)) && policy.time_limit.is_some() { continue }
-        if c.login.credential() is .Some(login) && e.login(now, login)?.is_none() { continue }
-        if dispatch_read(mut lane, fast, scans, mut clients[i], mut e, id, ready > 1 || lane.outstanding > 0) {
+        if !worker_candidate(c) { continue }
+        let concurrent = ready > 1 || lane.outstanding > 0
+        let granted = if wal_busy {
+            let wall = std.sys.Clock.wall()
+            if !can_dispatch_while_wal_busy(mut clients[i], e, (wall.ns / 1000000000).to_u64()) { continue }
+            provide { PinnedWallClock(wall) } {
+                dispatch_read(mut lane, fast, scans, mut clients[i], mut e, id, concurrent)
+            }
+        } else {
+            if e.policy(c.principal) is .Some((_, policy)) && policy.time_limit.is_some() { continue }
+            if c.login.credential() is .Some(login) && e.login(now, login)?.is_none() { continue }
+            dispatch_read(mut lane, fast, scans, mut clients[i], mut e, id, concurrent)
+        }
+        if granted {
             turn += 1
             dispatched = true
             update_watch(mut clients[i], mut poll)?
-            if lane.outstanding >= 64 { break }
+            if selected.is_some() || lane.outstanding >= 64 { break }
         }
     }
     if dispatched {
