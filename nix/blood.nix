@@ -1,9 +1,8 @@
-{ stdenv
-, fetchurl
-, patchelf
-, lib
-, version ? "0.0.28"
-, sources ? {
+{ stdenv, fetchurl, patchelf, lib }:
+
+let
+  version = "0.0.28";
+  sources = {
     x86_64-linux = {
       archive = "blood-${version}-linux-x86_64.tar.gz";
       hash = "sha256-ZyL0jsBAcBdZXAU5aCB3EyOFYHcQ8WV+N2aISmSDNls=";
@@ -16,10 +15,7 @@
       archive = "blood-${version}-macos-arm64.tar.gz";
       hash = "sha256-ZwN/SxPW6OrP2fMg2sKgL59v45MmO+0G0CuigdstnuE=";
     };
-  }
-}:
-
-let
+  };
   system = stdenv.hostPlatform.system;
   source = sources.${system} or (throw "Unsupported system for blood: ${system}");
 in
