@@ -289,6 +289,7 @@ class ReviewTest(unittest.TestCase):
             ["tools/probe.c"],
             [".github/scripts/helper.c"],
             ["formal/wake.py"],
+            ["formal/postgres/tx_probe.py"],
             ["formal/Replay.tla"],
             ["formal/BranchScope.lean"],
             ["formal/admission_send.c"],

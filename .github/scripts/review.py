@@ -90,7 +90,7 @@ def is_tooling_only_path(path):
         return True
     if p.suffix == ".md" and (len(parts) == 1 or parts[0] == "docs"):
         return True
-    if parts[:2] == ("formal", "postgres") and p.suffix == ".py":
+    if parts[:3] == ("formal", "postgres", "harness") and p.suffix == ".py":
         return True
     return False
 
