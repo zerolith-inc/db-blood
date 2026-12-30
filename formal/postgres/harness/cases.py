@@ -1,14 +1,28 @@
 """Run registered probes in fresh interpreters and report successful exits."""
+import os
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
-def run_case(line):
-    command = line.split("\t")[1]
+# These probes include cold builds, failover or real-time expiry schedules.
+# Submit them first so short SQL comparisons can fill the remaining slots.
+LONG_PROBES = {"formal/ha_server.py", "formal/single_server.py",
+               "formal/negative/blood_rules.py", "formal/negative/quorum_failure.py",
+               "formal/s3_restore.py"}
+REFERENCE_GROUPS = {"local", "focused"}
+
+
+def run_case(line, template):
+    group, command = line.split("\t")
+    env = os.environ.copy()
+    env.pop("ZDB_PROBE_TEMPLATE", None)
+    if group in REFERENCE_GROUPS:
+        env["ZDB_PROBE_TEMPLATE"] = template
     return subprocess.run([sys.executable, "-I", "-B", *command.split()],
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 
 
 def main(*groups):
@@ -30,8 +44,15 @@ def main(*groups):
     # in registry order within each group so child diagnostics never interleave.
     lines = [line for cases in selected.values() for line in cases]
     failed = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for line, result in zip(lines, pool.map(run_case, lines), strict=True):
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=3) as pool:
+        if REFERENCE_GROUPS.intersection(selected):
+            from harness.local import init_cluster
+            # A pristine, never-started cluster belongs to this invocation only.
+            init_cluster(tmp)
+        order = sorted(lines, key=lambda line: line.split()[1] not in LONG_PROBES)
+        pending = {line: pool.submit(run_case, line, tmp) for line in order}
+        for line in lines:
+            result = pending.pop(line).result()
             print(f"Python running: {line}", flush=True)
             sys.stdout.buffer.write(result.stdout)
             if result.stdout and not result.stdout.endswith(b"\n"):

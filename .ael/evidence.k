@@ -61,6 +61,9 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file("formal/postgres/harness/reference.py", purpose = "Private PostgreSQL 18.7 clusters for reference and calibration runs."),
         impl.file("formal/postgres/harness/sql.py", purpose = "Shared PostgreSQL results, assertions and client commands."),
         impl.file("formal/postgres/harness/wire.py", purpose = "PostgreSQL frontend frames and bounded response decoding."),
+        impl.file("tools/parallel-blood", purpose = "Require both unit checks and release builds before running process probes."),
+        impl.file(".github/scripts/pg_reuse.py", purpose = "Match official PR results to the tested tree and comparison base."),
+        impl.file(".github/workflows/pg-official.yml", purpose = "Run the official suites or reference matching PR evidence on an identical merge."),
         impl.file("tools/verify", purpose = "Run the declared local and CI suites, separating independent and soak checks."),
         impl.file("verification/rust/tools/verify", purpose = "Run isolated comparison tests and proofs with their original vector data."),
         impl.file("verification/rust/tools/fuzz", purpose = "Require all 10000 AddressSanitizer fuzz iterations."),
@@ -113,7 +116,7 @@ impl.Bind(ref.component("evidence")) {
         impl.glob("formal/local_activity.py"), impl.glob("formal/protected_admission.py"), impl.glob("formal/admission_send.c"),
         impl.glob("formal/agent_work_process.py"), impl.glob("formal/workspace_protection_process.py"),
         impl.glob("formal/local_process.py"), impl.glob("formal/local_workspace.py"), impl.glob("formal/tls_process.py"), impl.glob("formal/local_portable.py"), impl.glob("formal/portable_publish.c"), impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/branch_scope.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**"),
-        impl.glob(".github/scripts/ci_plan.py"), impl.glob(".github/scripts/test_ci_plan.py")]
+        impl.glob(".github/scripts/pg_reuse.py"), impl.glob(".github/scripts/ci_plan.py"), impl.glob(".github/scripts/test_ci_plan.py")]
 }
 
 ael.Component("pr_review") {
