@@ -1,33 +1,64 @@
 namespace executor
 
-priv fn references_cte(node: std.json.Value,name: str,root: bool) -> bool fails { NotFound } {
+// A nested nonrecursive WITH introduces each name after its own body.
+priv fn collect_cte_ref_counts_hidden(node: std.json.Value, root: bool, mut hidden: Set<str>, mut counts: Map<str, u64>) fails { NotFound } {
     if node.is_array() {
-        for i in 0..node.len() { if references_cte(node.at(i)?,name,false)? { return true } }
+        for i in 0..node.len() { collect_cte_ref_counts_hidden(node.at_view(i) ?? fail NotFound {}, false, mut hidden, mut counts)? }
     } else if node is .Object { keys, .. } {
         if (try node.get("RangeVar")) is .Ok(var) {
-            return (try var.get("schemaname")) is .Err(_) && attribute(var,"relname")? == name
-        }
-        if !root && (try node.get("withClause")) is .Ok(clause) {
-            let sub_rec = (try clause.get("recursive")) is .Ok(flag) && flag.as_bool() == .Some(true)
-            let sub_list = clause.get("ctes")?
-            let shadow: Option<u64> = for m in 0..sub_list.len() {
-                if attribute(sub_list.at(m)?.get("CommonTableExpr")?, "ctename")? == name { break Option.Some(m) }
-            } else { Option.None }
-            if shadow is .Some(cut) {
-                if sub_rec { return false }
-                for m in 0..(cut + 1) {
-                    if references_cte(sub_list.at(m)?.get("CommonTableExpr")?.get("ctequery")?, name, false)? { return true }
+            if (try var.get("schemaname")) is .Err(_) {
+                let name = attribute(var, "relname")?
+                if !hidden.contains(name) {
+                    let prev = counts.get_cloned(name) ?? 0
+                    counts.insert(move name, prev + 1)
                 }
-                return false
+            }
+            return
+        }
+        let added: Vec<str> = []
+        let res: Result<(), NotFound> = try {
+            if !root && (try node.get("withClause")) is .Ok(clause) {
+                let list = clause.get("ctes")?
+                let recursive = (try clause.get("recursive")) is .Ok(flag) && flag.as_bool() == .Some(true)
+                if recursive {
+                    for i in 0..list.len() {
+                        let cname = attribute(list.at(i)?.get("CommonTableExpr")?, "ctename")?
+                        if hidden.insert(cname.clone()) { added.push(move cname) }
+                    }
+                }
+                for i in 0..list.len() {
+                    let cte = list.at(i)?.get("CommonTableExpr")?
+                    collect_cte_ref_counts_hidden(cte.get("ctequery")?, false, mut hidden, mut counts)?
+                    if !recursive {
+                        let cname = attribute(cte, "ctename")?
+                        if hidden.insert(cname.clone()) { added.push(move cname) }
+                    }
+                }
+            }
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if key != "withClause" { collect_cte_ref_counts_hidden(node.get_view(key) ?? fail NotFound {}, false, mut hidden, mut counts)? }
             }
         }
-        for i in 0..keys.len() {
-            let key = keys.get(i)
-            if root && key == "withClause" { continue }
-            if references_cte(node.get(key)?,name,false)? { return true }
-        }
+        for name in added { let _ = hidden.remove(name) }
+        res?
     }
-    false
+}
+
+priv fn collect_cte_ref_counts(node: std.json.Value, root: bool) -> Map<str, u64> fails { NotFound } {
+    let hidden: Set<str> = Set.new()
+    let counts: Map<str, u64> = Map.new()
+    collect_cte_ref_counts_hidden(node, root, mut hidden, mut counts)?
+    counts
+}
+
+priv fn collect_cte_refs(node: std.json.Value, root: bool, mut refs: Set<str>) fails { NotFound } {
+    let counts = collect_cte_ref_counts(node, root)?
+    for name in counts.keys_view() { let _ = refs.insert(name.clone()) }
+}
+
+priv fn references_cte(node: std.json.Value, name: str, root: bool) -> bool fails { NotFound } {
+    collect_cte_ref_counts(node, root)?.contains(name)
 }
 
 // All CTEs use the existing statement reader. dispatch stages changes but
@@ -39,6 +70,7 @@ priv fn modifying_ctes(mut e: transactions.Engine,s: Session,now: u64,query: std
     let changes: Map<str,CatalogRows> = Map.new()
     let .Ok(clause) = try query.get("withClause") else { return changes }
     try {
+        let root_refs: Option<Set<str>> = .None
         let list = clause.get("ctes")?
         for i in 0..list.len() {
             let cte = list.at(i)?.get("CommonTableExpr")?
@@ -63,7 +95,14 @@ priv fn modifying_ctes(mut e: transactions.Engine,s: Session,now: u64,query: std
             if result is .Rows { fields,rows,.. } {
                 for field in fields { output.columns.push(.{ field: field.clone() }) }
                 output.rows = rows.clone()
-            } else if references_cte(query,label,true)? { fail Diagnostic { code: "0A000" } }
+            } else {
+                if root_refs.is_none() {
+                    let collected: Set<str> = Set.new()
+                    collect_cte_refs(query, true, mut collected)?
+                    root_refs = .Some(move collected)
+                }
+                if root_refs is .Some(collected) && collected.contains(label) { fail Diagnostic { code: "0A000" } }
+            }
             changes.insert(label,move output)
         }
     } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }

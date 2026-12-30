@@ -45,36 +45,102 @@ priv fn bind_predicate(table: catalog.Table, raw: str, viewer: Viewer = .{}) -> 
     }
 }
 
+priv struct AuthRevisionCache {
+    loaded: bool = false,
+    raw: Option<Vec<u8>> = .None,
+    state: catalog.Authorization = .{},
+    table_index: Map<str, u64> = Map.new(),
+    usage_roles: Map<str, Set<str>> = Map.new(),
+    schema_usage: Map<str, Vec<str>> = Map.new(),
+    table_grants: Map<str, Vec<(str, str)>> = Map.new(),
+}
+
+priv fn ensure_auth_cache(mut e: transactions.Engine, tx: u64, mut cache: SchemaCache)
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let raw = e.get(tx, catalog.authorization_key())?
+    if !cache.auth.is_empty() && cache.auth[0].loaded && cache.auth[0].raw == raw { return }
+    let state = catalog.authorization(raw)?
+    let table_index: Map<str, u64> = Map.new()
+    for i in 0..state.tables.len() {
+        table_index.insert(state.tables[i].table.clone(), i)
+    }
+    let schema_usage: Map<str, Vec<str>> = Map.new()
+    let table_grants: Map<str, Vec<(str, str)>> = Map.new()
+    for grant in state.grants {
+        if grant.schema {
+            if grant.action == "usage" {
+                schema_usage.push_entry(grant.object.clone(), grant.role.clone())
+            }
+        } else {
+            table_grants.push_entry(grant.object.clone(), (grant.role.clone(), grant.action.clone()))
+        }
+    }
+    cache.auth = [AuthRevisionCache {
+        loaded: true, raw, state, table_index, usage_roles: Map.new(),
+        schema_usage, table_grants,
+    }]
+}
+
+priv fn cached_authorization(mut e: transactions.Engine, tx: u64, mut cache: SchemaCache) -> catalog.Authorization
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    ensure_auth_cache(mut e, tx, mut cache)?
+    cache.auth[0].state.clone()
+}
+
 priv fn row_access(mut e: transactions.Engine, s: Session, table: catalog.Table, command: str, select: bool,
-    unqualified: bool, position: i32, update: bool = false) -> RowAccess
+    unqualified: bool, position: i32, mut cache: SchemaCache, update: bool = false) -> RowAccess
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let user = current_user(s)
     if user == "postgres" { return .{} }
-    let state = catalog.authorization(e.get(s.tx, catalog.authorization_key())?)?
+    ensure_auth_cache(mut e, s.tx, mut cache)?
+    let protection = cache.auth[0].table_index.lookup(table.name)
     // Existing work-account principals without a SQL identity keep their
     // branch grant only on objects without SQL access restrictions.
-    if !state.roles.contains(user) && user == login_name(s) {
-        for item in state.tables { if item.table == table.name { fail Diagnostic { code: "42501" } } }
+    if !cache.auth[0].state.roles.contains(user) && user == login_name(s) {
+        if protection.is_some() { fail Diagnostic { code: "42501" } }
         return .{}
     }
+    if !cache.auth[0].usage_roles.contains(user) {
+        let computed = catalog.reachable_roles(cache.auth[0].state, user, "USAGE")
+        computed.insert("public")
+        cache.auth[0].usage_roles.insert(user.clone(), move computed)
+    }
+    let .Some(roles) = cache.auth[0].usage_roles.get_view(user) else { fail catalog.Error.Corrupt }
+    let owner = protection is .Some(i) && roles.contains(cache.auth[0].state.tables[i].owner)
     let (space, _) = relation_parts(table.name)
-    if !catalog.allowed(state, user, true, space, "usage") {
+    let usage = false
+    if cache.auth[0].schema_usage.get_view(space) is .Some(grantees) {
+        for role in grantees {
+            if roles.contains(role) { usage = true; break }
+        }
+    }
+    let granted = owner
+    let reads = owner || !select
+    let writes = owner || !update
+    if cache.auth[0].table_grants.get_view(table.name) is .Some(grants) {
+        for (role, action) in grants {
+            if !roles.contains(role) { continue }
+            if action == command || command.is_empty() { granted = true }
+            if action == "select" { reads = true }
+            if action == "update" { writes = true }
+        }
+    }
+    if !usage {
         if unqualified { fail Diagnostic { code: "42P01", position } }
         fail Diagnostic { code: "42501", position }
     }
     if command == "owner" {
-        if !catalog.owns(state, user, table.name) { fail Diagnostic { code: "42501" } }
+        if !owner { fail Diagnostic { code: "42501" } }
         return .{}
     }
-    if !catalog.allowed(state, user, false, table.name, command) ||
-        (select && !catalog.allowed(state, user, false, table.name, "select")) ||
-        (update && !catalog.allowed(state, user, false, table.name, "update")) { fail Diagnostic { code: "42501" } }
-    for item in state.tables {
-        if item.table != table.name || !item.enabled || (!item.forced && catalog.owns(state, user, table.name)) { continue }
+    if !granted || !reads || !writes { fail Diagnostic { code: "42501" } }
+    if protection is .Some(i) {
+        let item = cache.auth[0].state.tables[i]
+        if !item.enabled || (!item.forced && owner) { return .{} }
         let result = RowAccess { enabled: true, select }
         for rule in item.policies {
             let applies = for role in rule.roles {
-                if catalog.member(state, user, role, "USAGE") { break true }
+                if roles.contains(role) { break true }
             } else { false }
             if !applies { continue }
             let predicate = bind_predicate(table, rule.predicate, .{ user: user.clone(), login: session_user(s) })?

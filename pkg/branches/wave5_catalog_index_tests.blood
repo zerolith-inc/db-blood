@@ -1,0 +1,384 @@
+namespace branches
+
+priv fn approve_work(mut db: Database, at: u64, by: Actor, preview_id: str, approve_id: str,
+    source: u64, target: u64, deadline: u64, changes: Vec<types.Change>)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    let w = WorkDecision { kind: "preview", source, source_version: db.head(source)?, target,
+        target_version: db.head(target)?, deadline, status: 201 }
+    w.review = db.record_work(at, by, preview_id, w, [])?.version
+    w.kind = "approve"
+    w.status = 200
+    let _ = db.record_work(at, by, approve_id, w, changes)?
+}
+
+priv fn write_byte(mut db: Database, at: u64, branch: u64, key: u8, val: u8, by: Actor) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    db.apply(at, .Write { branch, changes: [.{ key: [key], value: .Some([val]) }] }, .Some(by.clone()))?
+}
+
+priv fn fork_branch(mut db: Database, at: u64, by: Actor, req: str, parent: u64, name: str) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    db.request(at, by, req, .Fork { branch: parent, at: .Head, name: name.clone(), ttl: .None })?.version
+}
+
+@tag("native")
+test "indexed deadlines retire 128 branches in creation order and survive replay" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            for i in 1..129 {
+                let item = db.request(1, .{ principal: "owner" }, "fork-$i",
+                    .Fork { branch: 0, at: .Head, name: "b$i", ttl: .Some(130 - i) })?
+                assert item.version == i
+            }
+            assert !db.overdue(2) && db.overdue(3)
+            assert db.expire(130)? == 128
+            assert !db.overdue(130) && db.expire(130)? == 0
+            assert db.catalog.live.len() == 1 && db.catalog.index.expirations.len() == 0
+            let page = db.cached_activity(128, 128)?
+            assert page.len() == 128
+            for i in 0..128 {
+                assert page[i].operation == .Expire && page[i].target == i + 1
+                assert page[i].version == 129 + i
+            }
+        }
+        std.sim.Disk.crash(0)
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        assert db.catalog.version == 256 && db.catalog.live.len() == 1
+        assert db.cached_activity(255, 1)?[0].target == 128
+        assert db.apply(131, .Checkpoint)? == 257
+    }
+}
+
+@tag("native")
+test "credential policy and request indexes survive checkpoint and revocation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let owner = Actor { principal: "owner" }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            let grant = Grant { principal: "dev", role: "reader", target: .Branch(0), rights: CONNECT | READ }
+            assert db.request(1, owner, "grant", .Grant(grant))?.outcome == .Granted
+            assert db.request(2, owner, "issue", .Issue(.{ grant_id: 1, ttl: 500, run: .None, verifier: "v" }))?.version == 2
+            for i in 0..128 {
+                let w = WorkDecision { kind: "policy", name: "dev", rows: i, status: if i == 127 { 409 } else { 200 } }
+                let _ = db.record_work(3, owner, "p$i", w, [])?
+            }
+            assert db.credential_until(3, 2)? == .Some(502)
+            assert db.apply(4, .Checkpoint)? == 131
+        }
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        assert db.credential_until(4, 2)? == .Some(502)
+        let .Some((version, policy)) = db.latest_decision("policy", "dev") else { fail Error.Corrupt }
+        assert version == 129 && policy.rows == 126
+        assert db.catalog.index.request_index.len() == 130
+        assert db.catalog.index.credentials.get_cloned(2) == .Some(1)
+        assert db.authority(4, .{ principal: "dev" })?.len() == 1
+        assert db.request(4, owner, "revoke", .RevokeGrant(1))?.outcome == .Revoked
+        assert db.credential_until(4, 2)?.is_none()
+        assert db.authority(4, .{ principal: "dev" })?.is_empty()
+        assert db.request(4, owner, "withdraw", .RevokeCredential(2))?.outcome == .Withdrawn
+        assert db.catalog.index.withdrawn_credentials.contains(2)
+    }
+}
+
+@tag("native")
+test "batch sizing matches the encoded last write per key with attribution and charges" {
+    let c = initial()
+    publish(mut c, 1, 1, .Write { branch: 0, changes: [wide_change(4096, 1)] })?
+    let write = BatchWrite { branch: 0, actor: .Some(.{ principal: "dev", run: .Some("test") }),
+        charge: .Some(.{ principal: "dev", rows: 2, write_bytes: 99 }),
+        changes: [.{ key: [2], value: .Some([9, 8]) }, wide_change(4096, 2), .{ key: [2], value: .None }] }
+    assert batch_length(c, write)? == encode_edit(2, 2, prepare_write(c, write.branch, write.changes, write.charge, write.actor)?)?.len()
+}
+
+@tag("native")
+test "ancestry worklist discovers both incomparable bases and their retired shared source" {
+    let c = initial()
+    let shared = Position { branch: 1, cut: 1 }
+    let left = Position { branch: 2, cut: 6 }
+    let right = Position { branch: 3, cut: 7 }
+    let joins: Vec<Merge> = [
+        .{ target: 2, version: 6, source: shared }, .{ target: 3, version: 7, source: shared },
+        .{ target: 4, version: 8, source: left }, .{ target: 4, version: 9, source: right },
+        .{ target: 5, version: 10, source: right }, .{ target: 5, version: 11, source: left },
+    ]
+    let a = Position { branch: 4, cut: 9 }
+    let b = Position { branch: 5, cut: 11 }
+    let roots: Vec<Position> = []
+    for _ in 0..128 { roots.push(a); roots.push(b) }
+    let cuts = close_common(c, joins, roots)
+    assert cuts.len() == 5
+    for base in [left, right, shared] {
+        assert (for item in cuts { if item.at == base && item.foreign { break true } } else { false })
+    }
+    assert close_common(c, joins, [a]).len() == 1
+}
+
+@tag("native")
+test "nested fork chains approval chains wide siblings and donor siblings scale linearly across checkpoint" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("d1")?
+        let db = Database.open("d1", .Create, .{ bytes: [1; 16] })?
+        defer Database.close(move db)
+        let by = Actor { principal: "admin" }
+        assert write_byte(mut db, 1, 0, 1, 1, by)? == 1
+        let side = fork_branch(mut db, 2, by, "fork-side", 0, "side")?
+        let _ = write_byte(mut db, 3, side, 1, 9, by)?
+        approve_work(mut db, 4, by, "preview-side", "approve-side", side, 0, 5000, [.{ key: [1], value: .Some([9]) }])?
+        let parent = 0u64
+        for step in 0..256u64 {
+            let _ = write_byte(mut db, 5, parent, 2, step.to_u8(), by)?
+            parent = fork_branch(mut db, 5, by, "chain-$step", parent, "c$step")?
+        }
+        assert db.retention(5)?.roots.len() >= 258
+        let _ = db.apply(200000, .Checkpoint)?
+        let cmp = db.compare(200000, .Branch { id: parent, at: .Head }, .Branch { id: side, at: .Head }, true)?
+        assert db.get(cmp.base, [1])? == .Some([9])
+        db.finish_comparison(cmp)?
+
+        std.sys.Fs.make_dir_all("d2")?
+        let db2 = Database.open("d2", .Create, .{ bytes: [2; 16] })?
+        defer Database.close(move db2)
+        assert write_byte(mut db2, 1, 0, 1, 0, by)? == 1
+        let work = fork_branch(mut db2, 2, by, "fork-work", 0, "work")?
+        for step in 0..48u64 {
+            let src = if (step & 1) == 0 { work } else { 0u64 }
+            let dst = if (step & 1) == 0 { 0u64 } else { work }
+            let val = (step + 1).to_u8()
+            let _ = write_byte(mut db2, 3, src, 1, val, by)?
+            approve_work(mut db2, 3, by, "p-$step", "a-$step", src, dst, 5000, [.{ key: [1], value: .Some([val]) }])?
+        }
+        let siblings: Vec<u64> = []
+        for s in 0..120u64 {
+            let _ = write_byte(mut db2, 4, 0, 3, s.to_u8(), by)?
+            siblings.push(fork_branch(mut db2, 4, by, "sib-$s", 0, "s$s")?)
+        }
+        assert db2.retention(4)?.roots.len() >= 122
+        let _ = db2.apply(200000, .Checkpoint)?
+        let cmp2 = db2.compare(200000, .Branch { id: siblings[0], at: .Head }, .Branch { id: siblings[119], at: .Head }, true)?
+        assert db2.get(cmp2.base, [3])? == .Some([0])
+        db2.finish_comparison(cmp2)?
+        let wcmp = db2.compare(200000, .Branch { id: work, at: .Head }, .Branch { id: 0, at: .Head }, true)?
+        assert db2.get(wcmp.base, [1])? == .Some([48])
+        db2.finish_comparison(wcmp)?
+
+        std.sys.Fs.make_dir_all("d3")?
+        let db3 = Database.open("d3", .Create, .{ bytes: [3; 16] })?
+        defer Database.close(move db3)
+        assert write_byte(mut db3, 1, 0, 1, 0, by)? == 1
+        let work3 = fork_branch(mut db3, 2, by, "fork-work", 0, "work")?
+        let donor = fork_branch(mut db3, 2, by, "fork-donor", 0, "donor")?
+        let donor_sibs: Vec<u64> = []
+        for s in 0..36u64 {
+            let val = (s + 1).to_u8()
+            let _ = write_byte(mut db3, 3, work3, 8, val, by)?
+            approve_work(mut db3, 3, by, "mp-$s", "ma-$s", work3, 0, 5000, [.{ key: [8], value: .Some([val]) }])?
+            let sib = fork_branch(mut db3, 3, by, "dsib-$s", 0, "ds$s")?
+            if s == 0 { let _ = write_byte(mut db3, 3, donor, 9, 77, by)? }
+            approve_work(mut db3, 3, by, "dp-$s", "da-$s", donor, sib, 5000, [.{ key: [9], value: .Some([77]) }])?
+            donor_sibs.push(sib)
+        }
+        let _ = write_byte(mut db3, 3, donor, 9, 88, by)?
+        let rev = donor_sibs.len()
+        while rev > 0 { rev -= 1; let _ = write_byte(mut db3, 3, donor_sibs[rev], 10, rev.to_u8(), by)? }
+        assert db3.retention(4)?.roots.len() >= 39
+        let _ = db3.apply(200000, .Checkpoint)?
+        let dcmp = db3.compare(200000, .Branch { id: donor_sibs[0], at: .Head }, .Branch { id: donor_sibs[35], at: .Head }, true)?
+        assert db3.get(dcmp.base, [9])? == .Some([77])
+        db3.finish_comparison(dcmp)?
+    }
+}
+
+priv fn run_adversarial_ancestry_fixture(n: u64, check_oracle: bool) -> (u64, u64)
+    needs { std.r#test.Asserts } fails { std.sys.IoError, commit.Error, Error } {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let by = Actor { principal: "admin" }
+        assert write_byte(mut db, 1, 0, 1, 0, by)? == 1
+        let a_br = fork_branch(mut db, 2, by, "fa", 0, "a")?
+        let b_br = fork_branch(mut db, 2, by, "fb", 0, "b")?
+        let c_br = fork_branch(mut db, 2, by, "fc", 0, "c")?
+        let d_br = fork_branch(mut db, 2, by, "fd", 0, "d")?
+        let sink = fork_branch(mut db, 2, by, "fs", 0, "sink")?
+        let work = fork_branch(mut db, 2, by, "fw", 0, "work")?
+        let esibs: Vec<u64> = []
+        for s in 0..n {
+            let val = (s + 1).to_u8()
+            let _ = write_byte(mut db, 3, 0, 2, val, by)?
+            let sib = fork_branch(mut db, 3, by, "es-$s", 0, "es$s")?
+            let _ = write_byte(mut db, 3, sib, 3, val, by)?
+            approve_work(mut db, 3, by, "esp-$s", "esa-$s", sib, sink, 50000, [.{ key: [3], value: .Some([val]) }])?
+            esibs.push(sib)
+        }
+        approve_work(mut db, 4, by, "ma0-p", "ma0-a", 0, a_br, 50000, [.{ key: [2], value: .Some([n.to_u8()]) }])?
+        for r in 0..n {
+            let val = (r + 1).to_u8()
+            let _ = write_byte(mut db, 4, d_br, 4, val, by)?
+            for (hop, src, dst) in [(0u64, d_br, c_br), (1u64, c_br, b_br), (2u64, b_br, a_br)] {
+                approve_work(mut db, 4, by, "lp-$r-$hop", "la-$r-$hop", src, dst, 50000, [.{ key: [4], value: .Some([val]) }])?
+            }
+        }
+        for s in 0..n { approve_work(mut db, 5, by, "ebp-$s", "eba-$s", esibs[s], b_br, 50000, [.{ key: [3], value: .Some([(s + 1).to_u8()]) }])? }
+        let flw: Vec<u64> = []
+        for f in 0..n { flw.push(fork_branch(mut db, 6, by, "ff-$f", 0, "fl$f")?) }
+        for r in 0..n {
+            let val = (r + 1).to_u8()
+            let _ = write_byte(mut db, 6, work, 6, val, by)?
+            approve_work(mut db, 6, by, "wp-$r", "wa-$r", work, 0, 50000, [.{ key: [6], value: .Some([val]) }])?
+        }
+        for f in 0..n { approve_work(mut db, 6, by, "fp-$f", "fa-$f", 0, flw[f], 50000, [.{ key: [6], value: .Some([n.to_u8()]) }])? }
+        let csibs: Vec<u64> = []
+        for s in 0..n {
+            let val = (s + 1).to_u8()
+            let _ = write_byte(mut db, 7, 0, 7, val, by)?
+            let cs = fork_branch(mut db, 7, by, "cs-$s", 0, "cs$s")?
+            let _ = write_byte(mut db, 7, cs, 11, val, by)?
+            if s > 0 { approve_work(mut db, 7, by, "cp-$s", "ca-$s", csibs[s - 1], cs, 50000, [.{ key: [11], value: .Some([s.to_u8()]) }])? }
+            csibs.push(cs)
+        }
+        let _ = write_byte(mut db, 7, 0, 7, 255, by)?
+        let joins = merges(db.catalog)
+        let roots: Vec<Position> = []
+        for root in db.catalog.live { roots.push(.{ branch: root.id, cut: root.cut }) }
+        let (cuts, cover_checks, diamond_steps) = close_common_counted(db.catalog, joins, roots)
+        if check_oracle { assert sorted_close_common(cuts) == oracle_close_common(db.catalog, joins, roots) }
+        assert db.retention(200000)?.roots.len() >= 3 * n + 6
+        let _ = db.apply(200000, .Checkpoint)?
+        let lcmp = db.compare(200000, .Branch { id: a_br, at: .Head }, .Branch { id: d_br, at: .Head }, true)?
+        assert db.get(lcmp.base, [4])? == .Some([n.to_u8()])
+        db.finish_comparison(lcmp)?
+        (cover_checks, diamond_steps)
+    }
+}
+
+@tag("native")
+test "diamond ladder main head followers and chained siblings match oracle and scale linearly" {
+    let _ = run_adversarial_ancestry_fixture(8, true)?
+    let (c16, d16) = run_adversarial_ancestry_fixture(16, false)?
+    let (c64, d64) = run_adversarial_ancestry_fixture(64, false)?
+    assert c16 > 0 && c64 <= 5 * c16 && d64 <= 6 * std.num.max(d16, 8)
+}
+
+priv fn sort_cut_triples(move raw: Vec<(u64, u64, bool)>) -> Vec<(u64, u64, bool)> {
+    let out = move raw
+    out.sort_by { a, b =>
+        let c1 = a.0.cmp(b.0)
+        if !(c1 is .Equal) { c1 } else { a.1.cmp(b.1) }
+    }
+    move out
+}
+
+priv fn oracle_close_common(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> Vec<(u64, u64, bool)> {
+    let selected: Vec<Position> = []
+    let foreign_map: Map<(u64, u64), bool> = Map.new()
+    for r in roots {
+        if !foreign_map.contains((r.branch, r.cut)) {
+            foreign_map.insert((r.branch, r.cut), false)
+            selected.push(r)
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let closures: Vec<Map<u64, u64>> = Vec.with_capacity(selected.len())
+        for pos in selected { closures.push(known(c, joins, [pos])) }
+        let n = closures.len()
+        for i in 0..n {
+            for j in (i + 1)..n {
+                for lca in latest_common(c, joins, closures[i], closures[j]) {
+                    let key = (lca.branch, lca.cut)
+                    let is_for = selected[i].branch != lca.branch && selected[j].branch != lca.branch
+                    if foreign_map.lookup(key) is .Some(prev) {
+                        if is_for && !prev { foreign_map.insert(key, true); changed = true }
+                    } else {
+                        foreign_map.insert(key, is_for)
+                        selected.push(lca)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<(u64, u64, bool)> = Vec.with_capacity(selected.len())
+    for pos in selected { out.push((pos.branch, pos.cut, foreign_map.lookup((pos.branch, pos.cut)) ?? false)) }
+    sort_cut_triples(move out)
+}
+
+priv fn sorted_close_common(cuts: Vec<SharedCut>) -> Vec<(u64, u64, bool)> {
+    let out: Vec<(u64, u64, bool)> = Vec.with_capacity(cuts.len())
+    for item in cuts { out.push((item.at.branch, item.at.cut, item.foreign)) }
+    sort_cut_triples(move out)
+}
+
+@tag("native")
+test "ancestry closure matches pairwise latest common fixed point on diamonds donors and reverse writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let by = Actor { principal: "admin" }
+        assert write_byte(mut db, 1, 0, 1, 0, by)? == 1
+        let b_br = fork_branch(mut db, 2, by, "fb", 0, "b")?
+        let c_br = fork_branch(mut db, 2, by, "fc", 0, "c")?
+        let d_br = fork_branch(mut db, 2, by, "fd", 0, "d")?
+        let donor = fork_branch(mut db, 2, by, "fdon", 0, "donor")?
+        for r in 0..8u64 {
+            let val = (r + 1).to_u8()
+            let _ = write_byte(mut db, 3, d_br, 4, val, by)?
+            for (hop, src, dst) in [(0u64, d_br, c_br), (1u64, c_br, b_br), (2u64, b_br, 0u64)] {
+                approve_work(mut db, 3, by, "op-$r-$hop", "oa-$r-$hop", src, dst, 5000, [.{ key: [4], value: .Some([val]) }])?
+            }
+        }
+        let sibs: Vec<u64> = []
+        for s in 0..10u64 {
+            let val = (s + 1).to_u8()
+            let _ = write_byte(mut db, 4, b_br, 8, val, by)?
+            approve_work(mut db, 4, by, "omp-$s", "oma-$s", b_br, 0, 5000, [.{ key: [8], value: .Some([val]) }])?
+            let sib = fork_branch(mut db, 4, by, "osib-$s", 0, "os$s")?
+            if (s % 3) == 0 { let _ = write_byte(mut db, 4, donor, 9, val, by)? }
+            if (s & 1) == 0 { approve_work(mut db, 4, by, "odp-$s", "oda-$s", donor, sib, 5000, [.{ key: [9], value: .Some([val]) }])? }
+            sibs.push(sib)
+        }
+        let rev = sibs.len()
+        while rev > 0 { rev -= 1; let _ = write_byte(mut db, 4, sibs[rev], 10, rev.to_u8(), by)? }
+        let joins = merges(db.catalog)
+        let roots: Vec<Position> = []
+        for root in db.catalog.live { roots.push(.{ branch: root.id, cut: root.cut }) }
+        assert sorted_close_common(close_common(db.catalog, joins, roots)) == oracle_close_common(db.catalog, joins, roots)
+    }
+}
+
+@tag("native")
+test "prepare_local seals prepared edits against caller mutation across publication and recovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let live_val: Option<Vec<u8>> = .None
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            let writes: Vec<BatchWrite> = [.{ branch: 0, changes: [.{ key: [42], value: .Some([7]) }], actor: .Some(.{ principal: "admin" }) }]
+            let (publication, log, frames) = db.prepare_local(10, mut writes)?
+            assert frames.len() == 1
+            writes[0].changes = [.{ key: [42], value: .Some([99]) }]
+            let synced: Result<(), commit.Error> = try { log.append(frames[0])?; .Ok(()) } catch { _ => .Err(.Unknown) }
+            assert db.finish_local(move publication, move log, synced)? == [1]
+            let reader = db.acquire(10, .Branch { id: 0, at: .Head })?
+            live_val = db.get(reader, [42])?
+            db.finish(reader)?
+        }
+        assert live_val == .Some([7])
+        let reopened = open_db(.Recover)?
+        defer Database.close(move reopened)
+        let r2 = reopened.acquire(11, .Branch { id: 0, at: .Head })?
+        assert reopened.get(r2, [42])? == .Some([7])
+        reopened.finish(r2)?
+    }
+}

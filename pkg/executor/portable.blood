@@ -14,55 +14,75 @@ priv fn frame(mut out: Vec<u8>, bytes: Vec<u8>) {
     out.push_bytes(bytes)
 }
 
+// The checksum is part of the transported artifact. Check space before
+// copying a frame, even when a single stored value exceeds the whole cap.
+@derive(Copy)
+priv enum ExportLimit { Exceeded }
+priv struct ImageWriter { bytes: Vec<u8>, limit: u64 }
+
+priv fn ImageWriter.reserve(out: ImageWriter, size: u64) fails { ExportLimit } {
+    if out.bytes.len() > out.limit || size > out.limit - out.bytes.len() { fail .Exceeded }
+}
+
+priv fn ImageWriter.field(mut out: ImageWriter, bytes: Vec<u8>) fails { ExportLimit } {
+    out.reserve(8 + bytes.len())?
+    frame(mut out.bytes, bytes)
+}
+
+priv fn ImageWriter.number(mut out: ImageWriter, value: u64) fails { ExportLimit } {
+    out.reserve(8)?
+    out.bytes.push_u64_be(value)
+}
+
+priv fn ImageWriter.oid(mut out: ImageWriter, value: u32) fails { ExportLimit } {
+    out.reserve(4)?
+    out.bytes.push_u32_be(value)
+}
+
 priv fn mark(db: branches.Database, reader: u64, key: Vec<u8>) -> u64 fails { branches.Error } {
     let .Some(bytes) = db.get(reader, key)? else { return 0 }
     if bytes.len() != 8 { fail .Corrupt }
     std.bytes.load_u64_be(bytes, 0)
 }
 
-priv fn write_relation(mut out: Vec<u8>, db: branches.Database, reader: u64, name: str)
-    fails { branches.Error, catalog.Error } {
+priv fn write_relation(mut out: ImageWriter, db: branches.Database, reader: u64, name: str)
+    fails { branches.Error, catalog.Error, ExportLimit } {
     if db.get(reader, catalog.table_key(name)?)? != .Some([]) { fail catalog.Error.Corrupt }
-    frame(mut out, std.bytes.of_str(name))
-    out.push_u32_be(identity(db, reader, name)?.oid)
+    out.field(std.bytes.of_str(name))?
+    out.oid(identity(db, reader, name)?.oid)?
 }
 
-priv fn project_view(db: branches.Database, reader: u64) -> Vec<u8> fails { branches.Error, catalog.Error } {
-    let (tables, reserved) = schemas(db, reader)?
-    serialize_view(db, reader, tables, reserved, .None)?
-}
-
-priv fn write_metadata(mut out: Vec<u8>, db: branches.Database, reader: u64) fails { branches.Error, catalog.Error } {
+priv fn write_metadata(mut out: ImageWriter, db: branches.Database, reader: u64) fails { branches.Error, catalog.Error, ExportLimit } {
     let spaces = catalog.schemas()
     let names = db.scan(reader, spaces.lower, spaces.upper)?
-    out.push_u64_be(names.len())
+    out.number(names.len())?
     for entry in names {
         let .Some(value) = entry.value else { fail catalog.Error.Corrupt }
         let (name, oid) = catalog.schema_entry(entry.key, value)?
-        frame(mut out, std.bytes.of_str(name))
-        out.push_u32_be(oid)
+        out.field(std.bytes.of_str(name))?
+        out.oid(oid)?
     }
     let range = catalog.domains()
     let domains = db.scan(reader, range.lower, range.upper)?
-    out.push_u64_be(domains.len())
+    out.number(domains.len())?
     for entry in domains {
         let .Some(value) = entry.value else { fail catalog.Error.Corrupt }
-        frame(mut out, value)
+        out.field(value)?
     }
-    frame(mut out, row_security(catalog.authorization(db.get(reader, catalog.authorization_key())?)?))
+    out.field(row_security(catalog.authorization(db.get(reader, catalog.authorization_key())?)?))?
 }
 
 // A masked image restarts each sequence. Its position would disclose how
 // many values the source issued.
-priv fn write_sequences(mut out: Vec<u8>, db: branches.Database, reader: u64, restart: bool) -> u64
-    fails { branches.Error, catalog.Error } {
+priv fn write_sequences(mut out: ImageWriter, db: branches.Database, reader: u64, restart: bool) -> u64
+    fails { branches.Error, catalog.Error, ExportLimit } {
     let sequences = view_sequences(db, reader)?
-    out.push_u64_be(sequences.len())
+    out.number(sequences.len())?
     for (name, state) in sequences {
         let seq = state
         if restart { seq.last = seq.start; seq.called = false }
         write_relation(mut out, db, reader, name)?
-        frame(mut out, std.bytes.of_str(std.json.encode(seq)))
+        out.field(std.bytes.of_str(std.json.encode(seq)))?
     }
     sequences.len()
 }
@@ -96,74 +116,120 @@ priv fn sequence_floor(table: catalog.Table, rows: [Vec<keys.Value>], pos: u64) 
     std.num.min(high.to_u64(), serial_limit(table.columns[pos]))
 }
 
+// Read bounded pages of live heap tuples so empty locator gaps require
+// one seek and an oversized export never materializes a dense remainder.
+priv fn write_heap(mut out: ImageWriter, db: branches.Database, reader: u64, table: str)
+    fails { branches.Error, catalog.Error, ExportLimit } {
+    let heap = catalog.heap_group(table)?
+    let count_at = out.bytes.len()
+    out.number(0)?
+    let count = 0u64
+    let lower = heap.lower.clone()
+    let page = if out.limit == std.u64.MAX - 32 { std.u64.MAX } else { 64u64 }
+    loop {
+        let rows = if page == std.u64.MAX { db.scan(reader, lower, heap.upper)? }
+            else { db.scan_bounded(reader, lower, heap.upper, page, false)? }
+        if rows.is_empty() { break }
+        let last_locator = 0u64
+        for item in rows {
+            let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
+            last_locator = catalog.locator(item.key)?
+            out.number(last_locator)?
+            // Preserve write-time arity. Rebuild validates every framed row.
+            out.field(bytes)?
+            count += 1
+        }
+        if rows.len() < page || last_locator == std.u64.MAX { break }
+        lower = catalog.heap(table, last_locator + 1)?
+    }
+    std.bytes.store_u64_be_slice(mut out.bytes, count_at, count)
+}
+
 priv fn serialize_view(db: branches.Database, reader: u64, tables: Vec<Image>, reserved: u64, sanitized: Option<branches.MaskPolicy>)
     -> Vec<u8> fails { branches.Error, catalog.Error } {
+    try { serialize_limited(db, reader, tables, reserved, sanitized, std.u64.MAX)? } catch {
+        ExportLimit.Exceeded => fail catalog.Error.Corrupt,
+        _ => ?,
+    }
+}
+
+priv fn serialize_limited(db: branches.Database, reader: u64, tables: Vec<Image>, reserved: u64, sanitized: Option<branches.MaskPolicy>, limit: u64)
+    -> Vec<u8> fails { branches.Error, catalog.Error, ExportLimit } {
+    if limit < 36 { fail ExportLimit.Exceeded }
     let policy = if sanitized.is_some() { sanitized.clone() } else { db.mask_policy(reader)? }
-    let out = std.bytes.of_str(if policy.is_some() { "ZPM2" } else { "ZPV2" })
-    if policy is .Some(item) { frame(mut out, item.encode()?) }
-    out.push_u64_be(mark(db, reader, catalog.oid_counter())?)
+    let out = ImageWriter { bytes: std.bytes.of_str(if policy.is_some() { "ZPM2" } else { "ZPV2" }), limit: limit - 32 }
+    if policy is .Some(item) { out.field(item.encode()?)? }
+    out.number(mark(db, reader, catalog.oid_counter())?)?
     write_metadata(mut out, db, reader)?
     let defined = write_sequences(mut out, db, reader, sanitized.is_some())?
-    out.push_u64_be(tables.len())
+    out.number(tables.len())?
     for image in tables {
         let table = image.table
-        frame(mut out, catalog.encode(table)?)
-        out.push_u32_be(image.id.oid)
+        out.field(catalog.encode(table)?)?
+        out.oid(image.id.oid)?
         if catalog.primary_column(table)?.is_some() {
             defined += 1
             write_relation(mut out, db, reader, primary_index(image))?
         }
         defined += image.indexes.len()
-        out.push_u64_be(image.indexes.len())
+        out.number(image.indexes.len())?
         for secondary in image.indexes {
             write_relation(mut out, db, reader, secondary.index.name)?
             let definition: Vec<u8> = []
             catalog.put_index(mut definition, secondary.index)
-            frame(mut out, definition)
+            out.field(definition)?
         }
         let positions = sequence_columns(table)
         if sanitized.is_some() {
-            out.push_u64_be(image.rows.len())
-            if positions.is_empty() { out.push_u64_be(0) }
+            out.number(image.rows.len())?
+            if positions.is_empty() { out.number(0)? }
             // The source position would disclose how many values it issued.
-            for pos in positions { out.push_u64_be(sequence_floor(table, image.rows, pos)) }
-            out.push_u64_be(image.rows.len())
+            for pos in positions { out.number(sequence_floor(table, image.rows, pos))? }
+            out.number(image.rows.len())?
             for j in 0..image.rows.len() {
-                out.push_u64_be(j + 1)
-                frame(mut out, catalog.encode_row(table, image.rows[j])?)
+                out.number(j + 1)?
+                out.field(catalog.encode_row(table, image.rows[j])?)?
             }
             continue
         }
-        out.push_u64_be(mark(db, reader, catalog.counter(image.id.oid))?)
-        if positions.is_empty() { out.push_u64_be(0) }
+        let high = mark(db, reader, catalog.counter(image.id.oid))?
+        out.number(high)?
+        if positions.is_empty() { out.number(0)? }
         for pos in positions {
-            out.push_u64_be(mark(db, reader, sequence_key(table,image.id.oid,pos))?)
+            out.number(mark(db, reader, sequence_key(table,image.id.oid,pos))?)?
         }
-        let heap = catalog.heap_group(table.name)?
-        let rows = db.scan(reader, heap.lower, heap.upper)?
-        out.push_u64_be(rows.len())
-        for item in rows {
-            let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
-            out.push_u64_be(catalog.locator(item.key)?)
-            // Preserve write-time arity. Rebuild validates every framed row.
-            frame(mut out, bytes)
-        }
+        write_heap(mut out, db, reader, table.name)?
     }
     // Each definition resolved its own namespace entry above. A leftover
     // reservation would silently lose an index when rebuilding the image.
     if defined != reserved { fail catalog.Error.Corrupt }
-    let checksum = std.crypto.sha256(out.view_of())
-    out.push_bytes(checksum)
-    out
+    let checksum = std.crypto.sha256(out.bytes.view_of())
+    out.bytes.push_bytes(checksum)
+    move out.bytes
+}
+
+// Only the transport imposes a limit. None means the caller must report
+// an oversized image. An invalid in-budget image is always an error.
+pub fn export_bounded(mut e: transactions.Engine, now: u64, access: branches.Access, limit: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs, commit.Events, Pglz } fails { branches.Error, catalog.Error } {
+    let bytes = try {
+        e.read_history(now, access) { db, reader =>
+            let (tables, reserved) = schemas(db, reader)?
+            serialize_limited(db, reader, tables, reserved, .None, limit)?
+        }?
+    } catch {
+        ExportLimit.Exceeded => return .None,
+        _ => ?,
+    }
+    let _ = rebuild(bytes)?
+    .Some(move bytes)
 }
 
 // The trusted caller owns the full-view authorization and history pin
 // through the final release check. Returned bytes are still private.
 pub fn export_view(mut e: transactions.Engine, now: u64, access: branches.Access) -> Vec<u8>
     needs { std.sys.Fs, commit.Events, Pglz } fails { branches.Error, catalog.Error } {
-    let bytes = e.read_history(now, access, project_view)?
-    let _ = rebuild(bytes)?
-    bytes
+    export_bounded(mut e, now, access, std.u64.MAX)? ?? fail catalog.Error.Corrupt
 }
 
 priv fn block(mut r: std.bytes.Reader) -> Vec<u8> fails { catalog.Error } {

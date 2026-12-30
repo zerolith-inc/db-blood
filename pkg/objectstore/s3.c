@@ -4,6 +4,7 @@
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,11 +55,44 @@ static int setup(CURL *curl, const char *url, uint64_t limit, struct progress *p
         curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)limit) == CURLE_OK;
 }
 
+// The multi handle owns the connection cache. Keep both handles local to
+// one worker and release the pool when that worker exits.
+struct transport { CURL *easy; CURLM *multi; };
+static pthread_once_t transport_once = PTHREAD_ONCE_INIT;
+static pthread_key_t transport_key;
+static int transport_ready;
+
+static void release_transport(void *ptr) {
+    struct transport *t = ptr;
+    if (t->easy) curl_easy_cleanup(t->easy);
+    if (t->multi) curl_multi_cleanup(t->multi);
+    free(t);
+}
+
+static void init_transport(void) {
+    transport_ready = pthread_key_create(&transport_key, release_transport) == 0;
+}
+
+static CURL *request_handle(void) {
+    if (pthread_once(&transport_once, init_transport) || !transport_ready) return NULL;
+    struct transport *t = pthread_getspecific(transport_key);
+    if (t) return t->easy;
+    t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->easy = curl_easy_init();
+    t->multi = curl_multi_init();
+    if (!t->easy || !t->multi || pthread_setspecific(transport_key, t)) {
+        release_transport(t);
+        return NULL;
+    }
+    return t->easy;
+}
+
 // easy_perform can sleep a full second between progress callbacks on
 // an idle socket. Bound that sleep even while a gateway buffers a PUT.
 static int perform(CURL *curl) {
-    CURLM *multi = curl_multi_init();
-    if (!multi) return 0;
+    struct transport *t = pthread_getspecific(transport_key);
+    CURLM *multi = t->multi;
     int ok = 0;
     if (curl_multi_add_handle(multi, curl) == CURLM_OK) {
         int running, pending;
@@ -73,7 +107,6 @@ static int perform(CURL *curl) {
         }
         curl_multi_remove_handle(multi, curl);
     }
-    curl_multi_cleanup(multi);
     return ok;
 }
 
@@ -118,7 +151,7 @@ char *objectstore_get(const char *url, uint64_t limit, uint64_t offset, uint64_t
                       unsigned char *tag, size_t capacity, uint64_t *tag_size) {
     int whole = requested == UINT64_MAX;
     if (!whole && (offset > limit || requested > limit - offset)) return NULL;
-    CURL *curl = curl_easy_init();
+    CURL *curl = request_handle();
     if (!curl) return NULL;
     char *bytes = NULL;
     size_t length = 0;
@@ -151,7 +184,7 @@ char *objectstore_get(const char *url, uint64_t limit, uint64_t offset, uint64_t
         *extent = length;
     }
     if (ok && capacity) ok = read_tag(curl, tag, capacity, tag_size);
-    curl_easy_cleanup(curl);
+    curl_easy_reset(curl);
     if (!ok) {
         free(bytes);
         return NULL;
@@ -172,7 +205,7 @@ static size_t discard(char *ptr, size_t size, size_t n, void *arg) {
 }
 
 int32_t objectstore_put(const char *url, const unsigned char *data, size_t size, const char *condition) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = request_handle();
     if (!curl) return 0;
     struct curl_slist *headers = curl_slist_append(NULL, condition);
     struct progress p;
@@ -185,7 +218,7 @@ int32_t objectstore_put(const char *url, const unsigned char *data, size_t size,
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard) == CURLE_OK &&
         perform(curl) &&
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK;
-    curl_easy_cleanup(curl);
+    curl_easy_reset(curl);
     curl_slist_free_all(headers);
     return ok ? code : 0;
 }

@@ -12,6 +12,99 @@ priv fn column(table: catalog.Table, name: str, position: i32) -> u64 fails { Di
     found ?? fail Diagnostic { code: "42703", position }
 }
 
+// A single heap projection can retain native values until INSERT assignment
+// or the requested NO SCROLL page. Use the ordinary binder for aliases, stars,
+// privileges, optional cursor predicates and the result descriptor.
+priv struct DirectProjection {
+    table: catalog.Table,
+    fields: Vec<Field>,
+    slots: Vec<u64>,
+    needed: Vec<bool>,
+    where_predicate: Option<Scalar> = .None,
+    eval_data: CatalogData = .{},
+}
+
+priv fn bind_heap_projection(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
+    mut cache: SchemaCache, allow_where: bool) -> Option<DirectProjection>
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let allowed: [str] = if allow_where {
+        ["targetList", "fromClause", "whereClause", "op", "limitOption"]
+    } else {
+        ["targetList", "fromClause", "op", "limitOption"]
+    }
+    if sources.len != 1 || sources[0].temporary ||
+        (try parser.value_fields(query, allowed)) is .Err(_) { return .None }
+    if allow_where && ((try attribute(query, "op")) != .Ok("SETOP_NONE") ||
+        (try attribute(query, "limitOption")) == .Ok("LIMIT_OPTION_WITH_TIES")) {
+        return .None
+    }
+    let .Ok(from) = try query.get("fromClause") else { return .None }
+    if from.len() != 1 { return .None }
+    let .Ok(var) = try { from.at(0)?.get("RangeVar")? } else { return .None }
+    let .Ok(targets) = try query.get("targetList") else { return .None }
+    for i in 0..targets.len() {
+        if (try { targets.at(i)?.get("ResTarget")?.get("val")?.get("ColumnRef")? }) is .Err(_) { return .None }
+    }
+    let (heap, input) = open_heap(mut e, s, sources[0], mut cache, false)?
+    if heap.access.enabled || !heap.table.view.is_empty() { return .None }
+    let eval_data = if allow_where {
+        CatalogData {
+            types: catalog_types(),
+            user_name: current_user(s),
+            login: session_user(s),
+            time_zone: session_zone(s),
+            date_style: date_style(s),
+            interval_style: s.interval_style(),
+        }
+    } else { CatalogData {} }
+    let aliases: Set<str> = Set.new()
+    let bound: Option<CatalogRows> = try {
+        let named = named_source(move input, var, mut aliases)?
+        catalog_project(eval_data, move named, query, true)?
+    }
+    let .Some(output) = move bound else { return .None }
+    let fields: Vec<Field> = []
+    let slots: Vec<u64> = []
+    let needed = Vec.filled(heap.table.columns.len(), false)
+    for i in 0..output.columns.len() {
+        let .Input(pos) = output.bindings[i].op else { return .None }
+        if pos >= needed.len() || custom_field(heap.table.columns[pos]) { return .None }
+        needed[pos] = true
+        slots.push(pos)
+        fields.push(output.columns[i].field.clone())
+    }
+    let where_predicate: Option<Scalar> = if allow_where && (try query.get("whereClause")).is_ok() {
+        if output.bindings.len() <= output.columns.len() { return .None }
+        .Some(output.bindings[output.columns.len()].clone())
+    } else { .None }
+    .Some(.{
+        table: move heap.table, fields, slots, needed,
+        where_predicate: move where_predicate, eval_data: move eval_data,
+    })
+}
+
+priv fn direct_projection(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
+    mut cache: SchemaCache) -> Option<DirectProjection> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    bind_heap_projection(mut e, s, query, sources, mut cache, false)?
+}
+
+// Resolve a batch of named writes once, retaining ambiguous-column errors.
+priv fn write_slots(table: catalog.Table) -> Map<str, u64> {
+    let slots: Map<str, u64> = Map.new()
+    for i in 0..table.columns.len() {
+        let name = table.columns[i].name
+        let pos = if slots.contains(name) { std.u64.MAX } else { i }
+        slots.insert(name.clone(), pos)
+    }
+    slots
+}
+
+priv fn write_slot(slots: Map<str, u64>, name: str, position: i32) -> u64 fails { Diagnostic } {
+    let pos = slots.lookup(name) ?? fail Diagnostic { code: "42703", position }
+    if pos == std.u64.MAX { fail Diagnostic { code: "42702", position, message: "column reference \"$name\" is ambiguous" } }
+    pos
+}
+
 // Unquoted constants keep their wider type through analysis. Assignment
 // overflow is folded at planning time, while comparison never narrows them.
 priv fn numeric_overflow(kind: keys.Kind, value: parser.Literal) -> bool {
@@ -104,11 +197,9 @@ priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Comparison>
     column_filter(pos, table.columns[pos], filter, at, mut params)?
 }
 
-priv fn in_item_oid(item: parser.Literal, location: i32, params: Parameters) -> u64 {
+priv fn in_item_oid(item: parser.Literal, location: i32, mut params: Parameters) -> u64 {
     if item is .Parameter(p) {
-        for (idx, cast, pos) in params.casts {
-            if idx == p && pos == location { return cast.to_u64() }
-        }
+        if lookup_parameter_cast(mut params, p, location) is .Some(cast) { return cast.to_u64() }
         if p > std.u16.MAX.to_u64() {
             if params.sparse.get_cloned(p) is .Some(oid) && oid != 0 { return oid.to_u64() }
         } else if p > 0 && p <= params.types.len() && params.types[p - 1] != 0 {
@@ -127,9 +218,7 @@ priv fn in_item_oid(item: parser.Literal, location: i32, params: Parameters) -> 
 
 priv fn coerce_in_parameter(mut params: Parameters, p: u64, target_oid: u64, location: i32,
     comparison: i32) -> Option<(u64, str)> fails { Diagnostic } {
-    let cast_oid = for (idx, c_oid, pos_c) in params.casts {
-        if idx == p && pos_c == location { break c_oid.to_u64() }
-    } else { 0u64 }
+    let cast_oid = if lookup_parameter_cast(mut params, p, location) is .Some(c_oid) { c_oid.to_u64() } else { 0u64 }
     let infer_oid = if cast_oid != 0 { cast_oid } else { target_oid }
     let declared = infer_parameter(mut params, p, infer_oid.to_u32(), location)?
     let source = if declared == 0 { infer_oid } else { declared.to_u64() }
@@ -177,8 +266,8 @@ priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison,
         let lhs_oid = field_oid(field)
         let common: Option<u64> = .Some(lhs_oid)
         for i in 0..filter.alternatives.len()+1 {
-            let item_oid = if i == 0 { in_item_oid(filter.value, at.operand, params) }
-                else { in_item_oid(filter.alternatives[i-1].0, filter.alternatives[i-1].1, params) }
+            let item_oid = if i == 0 { in_item_oid(filter.value, at.operand, mut params) }
+                else { in_item_oid(filter.alternatives[i-1].0, filter.alternatives[i-1].1, mut params) }
             if common is .Some(oid) { common = catalog_common(oid, item_oid) }
         }
         let grouped = common.is_some()
@@ -235,7 +324,7 @@ priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison,
                         item = .Integer(n)
                     }
                 } else if item is .Parameter(p) {
-                    let has_cast = for (idx, _, pos_c) in params.casts { if idx == p && pos_c == location { break true } } else { false }
+                    let has_cast = lookup_parameter_cast(mut params, p, location).is_some()
                     if common_oid != lhs_oid || has_cast {
                         if coerce_in_parameter(mut params, p, common_oid, location, at.comparison)? is .Some((src_oid, text_val)) {
                             if catalog_integer(src_oid) {
@@ -414,6 +503,33 @@ priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool fails { Diagnos
     }
 }
 
+// Only discard candidates when the whole conjunction is total. This
+// excludes volatile calls, arithmetic and casts that can raise errors.
+priv fn write_access(table: catalog.Table, indexes: [WriteIndex], condition: Scalar) -> (RowFilter, Path) {
+    if !catalog_ready(condition, table.columns.len()) { return (.All, .Heap) }
+    let choice: (RowFilter, Path) = (.All, .Heap)
+    for expr in condition.args {
+        if !(expr.op is .Compare(op) && op == "=") { continue }
+        let term: Option<BoundTerm> = try probe_term(CatalogData {}, table, expr)
+        let .Some(probe) = move term else { continue }
+        if probe.folded_null { return (.Never, .Heap) }
+        let slot = probe.slot
+        let field = table.columns[slot]
+        let oid = if custom_field(field) { field_oid(field) } else { 0u64 }
+        if field.primary && table.primary_tail.is_empty() {
+            return (.Column(slot, oid, probe.values[0].clone(), .Equal), .Heap)
+        }
+        for item in indexes {
+            let idx = item.index
+            if idx.column != slot || idx.lower || !idx.predicate.is_empty() { continue }
+            let path = if item.primary { Path.Heap } else { Path.Index(idx.name.clone()) }
+            choice = (.Column(slot, oid, probe.values[0].clone(), .Equal), move path)
+            break
+        }
+    }
+    choice
+}
+
 priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, access: RowAccess = .{}, command: str = "select", forced_heap: bool = false)
     -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     read_records(mut e, tx, table, filter, path, access, command, .None, std.u64.MAX, false, forced_heap)?
@@ -467,6 +583,30 @@ priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     // constraint fires. No immediate key-to-locator mapping exists.
     let deferred = table.primary_deferrable && candidates.is_some() && path is .Heap
     if deferred { candidates = .None }
+    let effective_limit = if deferred { std.u64.MAX } else { limit }
+    if candidates.is_none() && path is .Heap && filter is .All && effective_limit < 100001 && !reverse {
+        let out: Vec<Record> = []
+        if effective_limit == 0 { return out }
+        let group = catalog.heap_group(table.name)?
+        if !access.enabled {
+            let entries = e.scan_bounded(tx, group.lower, group.upper, effective_limit, false)?
+            let _ = decode_candidates(mut e, tx, table, filter, access, command, .{ entries: move entries }, effective_limit, false, projection, mut out)?
+            return out
+        }
+        let cur_lo = group.lower
+        let batch = std.num.min(std.num.max(effective_limit, 64u64), 1024u64)
+        while out.len() < effective_limit && !(group.upper is .Some(hi) && !(cur_lo.cmp(hi) is .Less)) {
+            let entries = e.scan_bounded(tx, cur_lo, group.upper, batch, false)?
+            if entries.is_empty() { break }
+            let got = entries.len()
+            let next_lo = entries[got - 1].key.clone()
+            next_lo.push(0)
+            let _ = decode_candidates(mut e, tx, table, filter, access, command, .{ entries: move entries }, effective_limit - out.len(), false, projection, mut out)?
+            if out.len() >= effective_limit || got < batch { break }
+            cur_lo = move next_lo
+        }
+        return out
+    }
     let input = if candidates is .Some(rows) { move rows }
         else { row_candidates(mut e, tx, table, filter, path, forced_heap)? }
     let was_heap = input.kind is .Heap
@@ -475,7 +615,6 @@ priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     }
     if reverse && !deferred && (!bitmap_only || was_heap) { input.entries.reverse() }
     let out: Vec<Record> = []
-    let effective_limit = if deferred { std.u64.MAX } else { limit }
     let _ = decode_candidates(mut e, tx, table, filter, access, command, move input, effective_limit, false, projection, mut out)?
     move out
 }
@@ -780,12 +919,13 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output needs { std.sy
     let binary = fetch.formats.contains(1)
     let typed: Vec<TypedRow> = []
     let last: Vec<u64> = []
-    if binary && fetch.next < end {
+    if fetch.next < end {
         let first = if fetch.order.is_empty() { fetch.next } else { fetch.order[fetch.next] }
         last = Vec.filled(fetch.data[first].values.len(), 0u64)
         for i in 0..fetch.sources.len() { last[fetch.sources[i]] = i }
     }
     let start = fetch.next
+    let zones: Map<str,time.TimeZone> = Map.new()
     while fetch.next < end && (fetch.limit == 0 || fetch.next - start < fetch.limit) {
         check_time(fetch.until)?
         let i = if fetch.order.is_empty() { fetch.next } else { fetch.order[fetch.next] }
@@ -800,13 +940,16 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output needs { std.sy
         }
         let values = std.mem.replace(mut fetch.data[i].values, [])
         if binary {
-            typed.push(typed_row(fetch, fields, move values, last)?)
+            typed.push(typed_row(mut zones, fetch, fields, move values, last)?)
             continue
         }
-        let cells: Vec<Option<str>> = []
+        let cells: Vec<Option<str>> = Vec.with_capacity(fetch.sources.len())
         for pos in fetch.sources {
             let oid = if cells.len() < fields.len() { fields[cells.len()].oid } else { 0u64 }
-            cells.push(text_cell(oid, values[pos], fetch.time_zone)?)
+            if last[pos] == cells.len() && values[pos] is .Text(_) && plain_text(oid, fetch.time_zone) {
+                let .Text(text) = std.mem.replace(mut values[pos], .Null) else { fail catalog.Error.Corrupt }
+                cells.push(.Some(move text))
+            } else { cells.push(text_cell(mut zones, oid, values[pos], fetch.time_zone)?) }
         }
         rows.push(move cells)
     }

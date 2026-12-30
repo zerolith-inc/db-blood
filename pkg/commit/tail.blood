@@ -25,14 +25,18 @@ priv fn extend_tail(mut store: Store, encoded: [u8]) needs { std.sys.Fs } fails 
     else { store.tail.recent.push_bytes(encoded) }
 }
 
-priv fn mapped_frame(prefix: std.SharedReadMap, head: Head) -> Vec<u8> fails { Error } {
-    let header = Vec.zeroed_u8(wal.JOURNAL_PREFIX)
-    if prefix.copy_out(head.end, mut header[..]) != wal.JOURNAL_PREFIX { fail .Corrupt }
-    let .Ok(.Some(n)) = try wal.journal_frame_size(successor(head)?, head.checksum, header) else { fail .Corrupt }
-    if n > prefix.len() - head.end { fail .Corrupt }
-    let bytes = Vec.zeroed_u8(n)
-    if prefix.copy_out(head.end, mut bytes[..]) != n { fail .Corrupt }
-    move bytes
+// Copy a contiguous window of small frames at once. A frame spanning the
+// window is sized from its validated prefix before allocating a larger buffer.
+priv fn mapped_window(prefix: std.SharedReadMap, head: Head) -> Vec<u8> fails { Error } {
+    let remaining = prefix.len() - head.end
+    let bytes = Vec.zeroed_u8(std.num.min(remaining, 65536))
+    if prefix.copy_out(head.end, mut bytes[..]) != bytes.len() { fail .Corrupt }
+    let .Ok(.Some(n)) = try wal.journal_frame_size(successor(head)?, head.checksum, bytes) else { fail .Corrupt }
+    if n > remaining { fail .Corrupt }
+    if n <= bytes.len() { return move bytes }
+    let large = Vec.zeroed_u8(n)
+    if prefix.copy_out(head.end, mut large[..]) != n { fail .Corrupt }
+    move large
 }
 
 priv fn replay_event(mut head: Head, bytes: [u8]) -> Vec<u8> fails { Error } {
@@ -48,8 +52,20 @@ priv fn visit_tail(store: Store, apply: |Vec<u8>| fails E) fails { Error, E } {
     let head = Head { snapshot: types.Snapshot { version: .{ value: 0 }, ..store.head.snapshot }, end: 0, checksum: 0 }
     let n = store.tail.prefix.len()
     while head.end < n {
-        let bytes = mapped_frame(store.tail.prefix, head)?
-        apply(replay_event(mut head, bytes)?)?
+        let start = head.end
+        let bytes = mapped_window(store.tail.prefix, head)?
+        while head.end - start < bytes.len() {
+            let offset = head.end - start
+            let .Ok(.Some(size)) = try wal.journal_frame_size(successor(head)?, head.checksum, bytes[offset..]) else {
+                if offset == 0 { fail .Corrupt }
+                break
+            }
+            if size > bytes.len() - offset {
+                if offset == 0 { fail .Corrupt }
+                break
+            }
+            apply(replay_event(mut head, bytes[offset..offset + size])?)?
+        }
     }
     while head.end < store.head.end {
         let start = head.end - n

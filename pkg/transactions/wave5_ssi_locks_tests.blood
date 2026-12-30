@@ -1,0 +1,454 @@
+namespace transactions
+
+priv fn open_tx_store() -> Engine needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    std.sys.Fs.make_dir_all("data")?
+    open_store(.Create)?
+}
+
+@tag("native")
+test "wave5 hot row keeps FIFO through a mixed advisory and table cycle" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        let e = open_tx_store()?
+        defer Engine.close(move e)
+        let holder = e.begin(0, .ReadCommitted, false)?
+        let bridge = e.begin(0, .ReadCommitted, false)?
+        assert e.relation(bridge, [9], .TableAccessExclusive)?
+        e.start(holder, 1)?
+        put(mut e, holder, 1, 10)?
+        let waiters: Vec<u64> = []
+        for _ in 0..64 {
+            let tx = e.begin(0, .ReadCommitted, false)?
+            e.start(tx, 1)?
+            assert e.advisory_lock(tx, tx, .{ key: tx.to_i64(), session: false, wait: true })?
+            assert e.lock(tx, [1], .Wait)? is .Waiting
+            assert e.lock_blocked(tx)
+            waiters.push(tx)
+        }
+        e.start(bridge, 1)?
+        assert try { let _ = e.advisory_lock(bridge, bridge, .{ key: waiters[63].to_i64(), session: false, wait: true })?; false }
+            catch { Error.Waiting => true, _ => ? }
+        e.end_statement(holder)?
+        assert try { let _ = e.relation(holder, [9], .TableAccessShare)?; false }
+            catch { Error.Deadlock => true, _ => ? }
+        assert e.deadlock_detail().contains("advisory lock")
+        e.abort(holder)?
+        for tx in waiters {
+            assert !e.lock_blocked(tx)
+            assert e.resume_write(tx)?
+            e.abort(tx)?
+        }
+        assert !e.lock_blocked(bridge)
+        e.abort(bridge)?
+
+        let anchor = e.begin(0, .ReadCommitted, false)?
+        e.start(anchor, 2)?
+        assert e.lock(anchor, [88], .Wait)? is .Locked(_)
+        let shared_holders: Vec<u64> = []
+        for _ in 0..48 {
+            let sh = e.begin(0, .ReadCommitted, false)?
+            assert e.advisory_lock(sh, sh, .{ key: 9999, session: false, wait: true, shared: true })?
+            shared_holders.push(sh)
+        }
+        e.start(shared_holders[47], 2)?
+        assert e.lock(shared_holders[47], [88], .Wait)? is .Waiting
+        let excl = e.begin(0, .ReadCommitted, false)?
+        e.start(excl, 2)?
+        assert e.lock(excl, [77], .Wait)? is .Locked(_)
+        assert try { let _ = e.advisory_lock(excl, excl, .{ key: 9999, session: false, wait: true, shared: false })?; false }
+            catch { Error.Waiting => true, _ => ? }
+        e.end_statement(anchor)?
+        e.start(anchor, 2)?
+        assert try { let _ = e.lock(anchor, [77], .Wait)?; false }
+            catch { Error.Deadlock => true, _ => ? }
+        e.abort(anchor)?
+        for sh in shared_holders { e.abort(sh)? }
+        e.abort(excl)?
+    }
+}
+
+@tag("native")
+test "wave5 session locks idle settlement temporary merge cached login and soft edge reversal" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        let e = open_tx_store()?
+        defer Engine.close(move e)
+        let owner = e.begin(0, .ReadCommitted, false)?
+        for k in 0..512u64 { assert e.advisory_lock(owner, owner, .{ key: k.to_i64(), session: true, wait: false })? }
+        e.savepoint(owner, "s")?
+        assert e.advisory_lock(owner, owner, .{ key: 7, session: false, wait: true })?
+        e.rollback_to(owner, "s")?
+        assert e.commit_tx(owner, 1)? == .ReadOnly
+        for _ in 0..128 {
+            let tx = e.begin(0, .ReadCommitted, false)?
+            assert e.commit_tx(tx, 1)? == .ReadOnly
+        }
+        let other = e.begin(0, .ReadCommitted, false)?
+        assert !e.advisory_lock(other, other, .{ key: 7, session: false, wait: false })? &&
+            e.advisory_lock(other, other, .{ key: 7, session: false, wait: false, two_keys: true })? &&
+            e.advisory_unlock(owner, .Some(.{ key: 7, shared: false, two_keys: false })) &&
+            e.advisory_lock(other, other, .{ key: 7, session: false, wait: false })? &&
+            e.advisory_unlock(owner, .None) && !e.advisory_unlock(owner, .None)
+        e.abort(other)?
+
+        for i in 0..400 { let _ = e.set_work_budget("user$i", .{})? }
+        let held = e.hold_time("user399", 0, 0)?
+        let done = e.hold_time("user123", 0, 0)?
+        e.finish_time("user123", done.held, 3)?
+        e.settle_idle()?
+        assert e.elapsed("user123") == 3 && e.granted("user123") == 0 && e.granted("user399") == held.held
+        e.finish_time("user399", held.held, 5)?
+        e.settle_idle()?
+        assert e.elapsed("user399") == 5 && e.granted("user399") == 0
+
+        let admin = branches.Actor { principal: "admin" }
+        let grant = request_ok(mut e, 1, admin, "grant", .Grant(.{ principal: "worker", role: "writer", target: .Branch(0), rights: branches.CONNECT | branches.READ }))?
+        let cred = request_ok(mut e, 1, admin, "issue", .Issue(.{ grant_id: grant.version, ttl: 100, run: .None, verifier: "v1" }))?
+        let _ = e.activity_cut(1)?
+        assert e.credential_until(1, cred.version)? == .Some(101) && e.credential_until(101, cred.version)?.is_none() &&
+            e.login(1, cred.version)? is .Some(login) && login.actor.principal == "worker"
+        let _ = request_ok(mut e, 2, admin, "revoke", .RevokeCredential(cred.version))?
+        assert e.activity_cut(2)? == 3 && e.credential_until(2, cred.version)?.is_none() && e.login(2, cred.version)?.is_none() &&
+            e.cached_activity(0, 16)? == e.activity(2, 0, 16)? && e.cached_activity(2, 16)?.len() == 1
+
+        let tx_tmp = e.begin(0, .ReadCommitted, false)?
+        e.start(tx_tmp, 3)?
+        e.use_temporary(tx_tmp, true)?
+        for k in 1..33u64 { e.create_serial(tx_tmp, [k.to_u8()])?; assert e.next_serial(tx_tmp, 1, [100], [k.to_u8()], 0)? == .Some(1) }
+        e.end_statement(tx_tmp)?
+        e.savepoint(tx_tmp, "a")?
+        e.start(tx_tmp, 3)?
+        e.use_temporary(tx_tmp, true)?
+        for k in 1..33u64 { assert e.next_serial(tx_tmp, 1, [100], [k.to_u8()], 1)? == .Some(2) && e.next_serial(tx_tmp, 1, [100], [k.to_u8()], 2)? == .Some(3) }
+        e.create_serial(tx_tmp, [33])?
+        assert e.next_serial(tx_tmp, 1, [100], [33], 0)? == .Some(1)
+        e.end_statement(tx_tmp)?
+        e.rollback_to(tx_tmp, "a")?
+        e.start(tx_tmp, 3)?
+        e.use_temporary(tx_tmp, true)?
+        assert e.get(tx_tmp, [33])?.is_none()
+        for k in 1..33u64 { assert e.get(tx_tmp, [k.to_u8()])? == .Some(counter_bytes(3)) }
+        e.abort(tx_tmp)?
+    }
+
+    let view = PrivateView {}
+    for k in [2u8, 4, 6, 8] { put_temporary(mut view.base, [k], [k]) }
+    for k in [1u8, 2, 3, 7, 9] { push_edit(mut view.edits, .{ key: [k], value: .Some([0]) }) }
+    push_edit(mut view.edits, .{ key: [4], value: .None })
+    view.visible = view.edits.entries.len()
+    push_edit(mut view.edits, .{ key: [3], value: .None })
+    assert temporary_scan(view, [2], .Some([8])) == [.{ key: [2], value: .Some([0]) }, .{ key: [3], value: .Some([0]) }, .{ key: [6], value: .Some([6]) }, .{ key: [7], value: .Some([0]) }]
+    assert temporary_scan(view, [8], .None).len() == 2
+
+    let m = locks.Manager.new()
+    assert m.acquire(1, 0, [1], .TableAccessShare, .Wait) is .Granted && m.acquire(2, 0, [1], .TableAccessExclusive, .Wait) is .Waiting
+    for owner in 3..133u64 {
+        if owner == 68 { assert m.acquire(owner, 0, [2], .TableAccessExclusive, .Wait) is .Granted }
+        assert m.acquire(owner, 0, [1], .TableAccessShare, .Wait) is .Waiting
+    }
+    assert m.acquire(1, 0, [2], .TableAccessExclusive, .Wait) is .Waiting
+    for owner in 3..133u64 { assert m.blocked(owner) == (owner != 68) }
+    assert m.acquire(68, 0, [1], .TableAccessShare, .Wait) is .Granted
+    m.finish(68)
+    m.finish(1)
+    assert !m.blocked(2) && m.blocked(132)
+}
+
+@tag("native")
+test "wave5 long snapshot witnesses pruning and nonserial overwrite under merged spans" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        let e = open_tx_store()?
+        defer Engine.close(move e)
+        let reader = e.begin(0, .Serializable, false)?
+        e.start(reader, 1)?
+        for k in 0..200u64 {
+            let key = k.to_u8()
+            assert e.scan(reader, [key], .Some([key + 1]))?.is_empty()
+            let writer = e.begin(0, .Serializable, false)?
+            e.start(writer, 1)?
+            assert e.get(writer, [254])?.is_none()
+            put(mut e, writer, key, key)?
+            e.end_statement(writer)?
+            assert e.commit_tx(writer, 1)? == .Published(k + 1) && e.get(reader, [key])?.is_none()
+        }
+        assert e.scan(reader, [100], .None)?.is_empty() && e.scan(reader, [0], .None)?.is_empty()
+        assert read_spans_len(e.active[index(e, reader)?].reads) == 1
+        assert try { put(mut e, reader, 254, 42)?; false } catch { Error.Serialization => true, _ => ? }
+        assert e.serialization_dependency(reader) && e.commit_tx(reader, 1)? == .RolledBack && e.serial.is_empty()
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        let e = open_tx_store()?
+        defer Engine.close(move e)
+        let early = e.begin(0, .Serializable, false)?
+        e.start(early, 1)?
+        let late = e.begin(0, .Serializable, false)?
+        for k in 1..25u64 {
+            let writer = e.begin(0, .Serializable, false)?
+            e.start(writer, 1)?
+            assert e.get(writer, [9])?.is_none()
+            put(mut e, writer, 1, k.to_u8())?
+            e.end_statement(writer)?
+            assert e.commit_tx(writer, 1)? == .Published(k)
+            if k == 16 { e.start(late, 1)? }
+        }
+        e.abort(early)?
+        assert e.get(late, [1])? == .Some([16]) && e.active[index(e, late)?].ssi.first_out == 17
+        assert try { put(mut e, late, 9, 1)?; false } catch { Error.Serialization => true, _ => ? }
+        e.abort(late)?
+        assert e.serial.is_empty()
+
+        let r2 = e.begin(0, .Serializable, false)?
+        e.start(r2, 2)?
+        assert e.get(r2, [202])?.is_none() && e.scan(r2, [203], .None)?.is_empty() && e.scan(r2, [201], .Some([203]))?.is_empty()
+        put(mut e, r2, 200, 7)?
+        e.end_statement(r2)?
+        for level in [Isolation.ReadCommitted, Isolation.Serializable] {
+            let tx = e.begin(0, level, false)?
+            e.start(tx, 2)?
+            put(mut e, tx, 202, 8)?
+            e.end_statement(tx)?
+            assert e.commit_tx(tx, 2)? is .Published(_)
+        }
+        assert try { let _ = e.commit_tx(r2, 2)?; false } catch { Error.Serialization => true, _ => ? }
+        assert e.db.latest(0, [200])?.is_none()
+    }
+}
+
+@tag("native")
+test "wave5 grouped edits publish final offsets and preserve a canceled counter prefix" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        let e = open_tx_store()?
+        defer Engine.close(move e)
+        for n in 0..2u64 {
+            let tx = e.with_deferred_commit_staging(true) { mut e =>
+                let id = e.begin_at(0, .ReadCommitted, false, 1)?
+                e.batch_allocations { mut e =>
+                    e.start_at(id, 1)?
+                    assert e.reserve_shared(id, 1, [99], 1, 100, 0)? == .Some(n)
+                    for v in 0..32 { put(mut e, id, 1, v.to_u8())? }
+                    e.end_statement(id)?
+                }?
+                e.enqueue_commit(id, 1)?
+                id
+            }?
+            if n == 0 { e.abort(tx)? }
+            else { assert e.finish_queued_commits(1, [tx])? == [.Ok(.Published(3))] }
+        }
+        assert e.db.latest(0, [99])? == .Some(counter_bytes(2)) && e.db.latest(0, [1])? == .Some([31])
+        assert e.highs.is_empty() && e.queued_highs.is_empty() && e.counter_prefix[0].is_empty()
+    }
+}
+
+priv fn finish_owners(mut m: locks.Manager, lo: u64, hi: u64) {
+    for owner in lo..hi { m.finish(owner) }
+}
+
+priv fn acquire_owners(mut m: locks.Manager, lo: u64, hi: u64, key: u8, mode: locks.Mode, want_wait: bool)
+    needs { std.r#test.Asserts } {
+    for owner in lo..hi {
+        let res = m.acquire_in(owner, 0, [key], mode, .Wait, 1)
+        assert if want_wait { res is .Waiting } else { res is .Granted }
+    }
+}
+
+priv fn u16_key(v: u16) -> Vec<u8> { [(v >> 8).to_u8(), (v & 255).to_u8()] }
+
+@tag("native")
+test "wave5 shared lock counts and nokeyupdate queues scale linearly and keep shortest hard cycle" {
+    let m = locks.Manager.new()
+    for owner in 1..513u64 {
+        assert m.acquire(owner, 0, [7], .TableAccessShare, .Wait) is .Granted && m.acquire(owner, 0, [8], .KeyShare, .Wait) is .Granted
+    }
+    assert m.acquire(999, 0, [7], .TableAccessExclusive, .Nowait) is .Unavailable && m.acquire(999, 0, [8], .Update, .Nowait) is .Unavailable
+    finish_owners(mut m, 1, 513)
+    assert m.acquire(999, 0, [7], .TableAccessExclusive, .Nowait) is .Granted && m.acquire(999, 0, [8], .Update, .Nowait) is .Granted
+    m.finish(999)
+
+    assert m.acquire_in(1, 0, [1], .NoKeyUpdate, .Wait, 1) is .Granted
+    for owner in 2..194u64 {
+        if owner == 193 { assert m.acquire_in(owner, 0, [2], .NoKeyUpdate, .Wait, 1) is .Granted }
+        assert m.acquire_in(owner, 0, [1], .NoKeyUpdate, .Wait, 1) is .Waiting && m.blocked(owner)
+    }
+    assert m.acquire_in(1, 0, [2], .NoKeyUpdate, .Wait, 1) is .Deadlock
+    assert m.take_cycle() == [(1u64, .NoKeyUpdate, [2u8]), (193u64, .NoKeyUpdate, [1u8]), (2u64, .NoKeyUpdate, [1u8])]
+    m.finish(1)
+    for owner in 2..194u64 {
+        assert !m.blocked(owner) && m.acquire_in(owner, 0, [1], .NoKeyUpdate, .Wait, 1) is .Granted
+        m.finish(owner)
+    }
+
+    assert m.acquire_in(1, 0, [3], .Update, .Wait, 1) is .Granted
+    acquire_owners(mut m, 2, 130, 3, .NoKeyUpdate, true)
+    assert m.acquire_in(500, 0, [3], .Share, .Wait, 1) is .Waiting
+    m.finish(500)
+    finish_owners(mut m, 2, 130)
+    acquire_owners(mut m, 2, 130, 3, .Update, true)
+    acquire_owners(mut m, 200, 328, 3, .KeyShare, true)
+    finish_owners(mut m, 200, 328)
+    finish_owners(mut m, 2, 130)
+    m.finish(1)
+
+    acquire_owners(mut m, 10, 138, 4, .KeyShare, false)
+    assert m.acquire_in(1, 0, [4], .NoKeyUpdate, .Wait, 1) is .Granted
+    acquire_owners(mut m, 200, 328, 4, .Share, true)
+    m.finish(1)
+    assert m.acquire_in(2, 0, [4], .NoKeyUpdate, .Wait, 1) is .Granted
+    for owner in 400..464u64 {
+        if owner == 463 { assert m.acquire_in(owner, 0, [5], .Update, .Wait, 1) is .Granted }
+        assert m.acquire_in(owner, 0, [4], .Update, .Wait, 1) is .Waiting
+    }
+    assert m.acquire_in(2, 0, [5], .Update, .Wait, 1) is .Deadlock
+    assert m.take_cycle() == [(2u64, .Update, [5u8]), (463u64, .Update, [4u8]), (200u64, .Share, [4u8])]
+    m.finish(2)
+    finish_owners(mut m, 400, 464)
+    finish_owners(mut m, 200, 328)
+    finish_owners(mut m, 10, 138)
+
+    acquire_owners(mut m, 10, 138, 9, .TableAccessShare, false)
+    acquire_owners(mut m, 200, 328, 9, .TableAccessExclusive, true)
+    assert m.acquire_in(700, 0, [10], .Update, .Wait, 1) is .Granted
+    assert m.acquire_in(700, 0, [9], .TableAccessShare, .Wait, 1) is .Waiting
+    assert m.acquire_in(10, 0, [10], .Update, .Wait, 1) is .Waiting
+    assert m.acquire_in(700, 0, [9], .TableAccessShare, .Wait, 1) is .Granted
+    m.finish(700)
+    assert m.acquire_in(10, 0, [10], .Update, .Wait, 1) is .Granted
+    finish_owners(mut m, 10, 138)
+    finish_owners(mut m, 200, 328)
+}
+
+priv fn put_key(mut e: Engine, tx: u64, key: Vec<u8>, value: u8)
+    needs { std.r#test.Asserts } fails { Error, branches.Error } {
+    assert e.lock(tx, key, .Wait)? is .Locked(_)
+    e.stage(tx, .{ key: key.clone(), value: .Some([value]) })?
+}
+
+priv fn publish_key(mut e: Engine, level: Isolation, read_probe: Option<Vec<u8>>, key: Vec<u8>, value: u8)
+    needs { std.sys.Fs, commit.Events, std.r#test.Asserts } fails { std.sys.IoError, commit.Error, Error, branches.Error } {
+    let tx = e.begin(0, level, false)?
+    e.start(tx, 1)?
+    if read_probe is .Some(probe) { assert e.get(tx, probe)?.is_none() }
+    put_key(mut e, tx, key, value)?
+    e.end_statement(tx)?
+    assert e.commit_tx(tx, 1)? is .Published(_)
+}
+
+@tag("native")
+test "wave5 batched read set delta validation ssi range tree and incremental counter prefix" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        let e = open_tx_store()?
+        defer Engine.close(move e)
+
+        for (wval, ckey, ok) in [(1u8, [3u8, 0], true), (2, [2, 238], false)] {
+            let sx = e.begin(0, .Serializable, false)?
+            e.start(sx, 1)?
+            for k in 0..120u64 {
+                assert e.get(sx, [1, k.to_u8()])?.is_none() && e.scan(sx, [2, (k * 2).to_u8()], .Some([2, (k * 2 + 1).to_u8()]))?.is_empty()
+            }
+            put(mut e, sx, 9, wval)?
+            e.end_statement(sx)?
+            publish_key(mut e, .ReadCommitted, .None, ckey.to_vec(), 7)?
+            if ok { assert e.commit_tx(sx, 1)? is .Published(_) }
+            else { assert try { let _ = e.commit_tx(sx, 1)?; false } catch { Error.Serialization => true, _ => ? } }
+        }
+
+        let pin_reader = e.begin(0, .Serializable, false)?
+        e.start(pin_reader, 1)?
+        for k in 0..150u64 { publish_key(mut e, .Serializable, .Some([8, 0]), [4, k.to_u8()], 1)? }
+        for k in 0..200u64 { assert e.scan(pin_reader, [5, k.to_u8()], .Some([5, (k + 1).to_u8()]))?.is_empty() }
+        assert e.scan(pin_reader, [4, 149], .Some([4, 150]))?.is_empty()
+        assert try { put_key(mut e, pin_reader, [8, 0], 1)?; false } catch { Error.Serialization => true, _ => ? }
+        assert e.commit_tx(pin_reader, 1)? == .RolledBack
+
+        let queued: Vec<u64> = []
+        for n in 0..128u64 {
+            let tx = e.with_deferred_commit_staging(true) { mut e =>
+                let id = e.begin_at(0, .ReadCommitted, false, 2)?
+                e.batch_allocations { mut e =>
+                    e.start_at(id, 2)?
+                    assert e.reserve_shared(id, 2, [98], 1, 1000, 0)? == .Some(n)
+                    put_key(mut e, id, [7, n.to_u8()], 1)?
+                    e.end_statement(id)?
+                }?
+                e.enqueue_commit(id, 2)?
+                id
+            }?
+            queued.push(tx)
+        }
+        let settled = e.finish_queued_commits(2, queued)?
+        assert settled.len() == 128
+        for res in settled { assert res is .Ok(.Published(_)) }
+        assert e.db.latest(0, [98])? == .Some(counter_bytes(128)) && e.counter_prefix[0].is_empty()
+    }
+}
+
+@tag("native")
+test "wave5 descending disjoint range scans coalesce and detect rw conflicts in O(N log N)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        let e = open_tx_store()?
+        defer Engine.close(move e)
+
+        let reader = e.begin(0, .Serializable, false)?
+        e.start(reader, 1)?
+        let total = 240u64
+        let step = total
+        while step > 0 {
+            step -= 1
+            let lo = (step * 2).to_u16()
+            assert e.scan(reader, u16_key(lo), .Some(u16_key(lo + 1)))?.is_empty()
+        }
+        let spans = read_spans_vec(e.active[index(e, reader)?].reads)
+        assert spans.len() == total
+        for k in 0..total {
+            let lo = (k * 2).to_u16()
+            assert spans[k].lower == u16_key(lo) && spans[k].upper == .Some(u16_key(lo + 1))
+        }
+        let bridge = total
+        while bridge > 0 {
+            bridge -= 1
+            let lo = (bridge * 2 + 1).to_u16()
+            assert e.scan(reader, u16_key(lo), .Some(u16_key(lo + 1)))?.is_empty()
+        }
+        assert read_spans_len(e.active[index(e, reader)?].reads) == 1
+        let merged = read_spans_vec(e.active[index(e, reader)?].reads)
+        assert merged[0].lower == [0, 0] && merged[0].upper == .Some([1, 224])
+        put_key(mut e, reader, [9, 9], 1)?
+        e.end_statement(reader)?
+        publish_key(mut e, .Serializable, .Some([9, 9]), [0, 173], 42)?
+        assert try { let _ = e.commit_tx(reader, 1)?; false } catch { Error.Serialization => true, _ => ? }
+
+        let good = e.begin_at(0, .ReadCommitted, false, 12)?
+        e.start_at(good, 12)?
+        let large = Vec.filled(4096, 0x5au8)
+        assert e.lock(good, [42, 1], .Wait)? is .Locked(_)
+        e.stage(good, .{ key: [42, 1], value: .Some(large.clone()) })?
+        e.end_statement(good)?
+        let second = e.begin_at(0, .ReadCommitted, false, 12)?
+        e.start_at(second, 12)?
+        assert e.lock(second, [42, 2], .Wait)? is .Locked(_)
+        e.stage(second, .{ key: [42, 2], value: .Some(Vec.filled(4096, 0x33u8)) })?
+        e.end_statement(second)?
+        e.enqueue_commit(good, 12)?
+        e.enqueue_commit(second, 12)?
+        let cap_trips = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        defer std.sync.Shared.release(move cap_trips)
+        let fallback_res = provide { RejectFirstBatchCapacity(move cap_trips.share()) } {
+            e.finish_queued_commits(12, [good, second])?
+        }
+        assert (cap_trips.with { a => a.load(.Acquire) }) == 3
+        assert fallback_res[0] is .Ok(.Published(_)) && fallback_res[1] == .Err(.Branch(.Capacity))
+        assert e.db.latest(0, [42, 1])? == .Some(large) && e.db.latest(0, [42, 2])?.is_none()
+    }
+}
+
+priv fn release_cap_trips(move trips: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release(move trips)
+}
+
+priv layer RejectFirstBatchCapacity(
+    move trips: std.sync.Shared<std.sync.Atomic<u64>>
+): commit.Events {
+    defer release_cap_trips(move trips)
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> {
+        let n = trips.with { a => a.fetch_add(1, .AcqRel) }
+        if n == 0 || n == 2 { .Some((0, 0, 4096)) } else { .None }
+    }
+    fn reached(_stage: str) fails { std.sys.IoError } {}
+}

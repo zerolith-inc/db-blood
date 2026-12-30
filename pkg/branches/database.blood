@@ -24,6 +24,7 @@ pub linear struct Database {
     priv next_reader: u64,
     priv dispatches: Vec<Dispatch> = [],
     priv observed: u64,
+    priv activity_floor: u64,
     priv deadlines: Deadlines,
     priv instance: u64,
     priv live_generation: u64 = 0,
@@ -57,7 +58,8 @@ pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, co
 }
 
 priv fn restored(database: types.DatabaseId, move journal: Journal, move catalog: Catalog, observed: u64) -> Database {
-    Database { database, observed, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1, block_cache: storage.BlockCache.new() }
+    let activity_floor = catalog.times.view_of().partition_point { time => time < oldest(observed) }
+    Database { database, observed, activity_floor, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1, block_cache: storage.BlockCache.new() }
 }
 
 // A clock or execution time frame advances the WAL without advancing the database.
@@ -94,7 +96,7 @@ priv fn replay_tail(mut catalog: Catalog, tail: Vec<Vec<u8>>) -> u64 fails { Err
 priv fn ready(db: Database) fails { Error } {
     if !db.ready { fail .Unavailable }
     if db.journal is .Pair(leader, peer, _) {
-        if (try leader.fresh(peer)) is .Err(_) { fail .Unavailable }
+        if (try leader.admit(peer)) is .Err(_) { fail .Unavailable }
     }
 }
 
@@ -139,7 +141,7 @@ pub fn Database.pins_at(mut db: Database, now: u64) -> Vec<Root>
 priv fn select_cut(c: Catalog, now: u64, view: View) -> u64 fails { Error } {
     match view {
         .Branch { id, at } => resolve(c, id, at, now)?,
-        .Snapshot(id) => c.pins[find_root(c.pins, id)?].cut,
+        .Snapshot(id) => c.pins[pin_root(c, id)?].cut,
     }
 }
 
@@ -176,55 +178,125 @@ pub struct BatchWrite {
     actor: Option<Actor> = .None,
 }
 
-priv fn prepare_write(c: Catalog, branch: u64, changes: Vec<types.Change>, cost: Option<WorkCharge>, actor: Option<Actor>) -> Edit fails { Error } {
-    let ordered = sorted(changes)
-    let spans = share_values(c, branch, mut ordered)?
-    if ordered.is_empty() { fail Error.Invalid }
+priv fn prepare_write_ordered(c: Catalog, branch: u64, move ordered: Vec<types.Change>, cost: Option<WorkCharge>, actor: Option<Actor>) -> Edit fails { Error } {
+    let items = move ordered
+    if items.is_empty() { fail Error.Invalid }
+    let spans = share_values(c, branch, mut items)?
     if cost is .Some(charge) {
-        return .ChargedWrite { branch, spans: move spans, changes: move ordered, charge: charge.clone(), actor: actor.clone() }
+        return .ChargedWrite { branch, spans: move spans, changes: move items, charge: charge.clone(), actor: actor.clone() }
     }
     match actor {
-        .Some(a) => .Sql { branch, spans: move spans, changes: move ordered, actor: a.clone() },
-        .None => .Write { branch, spans: move spans, changes: move ordered },
+        .Some(a) => .Sql { branch, spans: move spans, changes: move items, actor: a.clone() },
+        .None => .Write { branch, spans: move spans, changes: move items },
     }
 }
 
-priv fn validate_batch_charge(mut spent: Vec<WorkCharge>, charge: WorkCharge) fails { Error } {
-    if !valid_charge(charge) { fail Error.Invalid }
-    for i in 0..spent.len() {
-        if spent[i].principal != charge.principal { continue }
-        if charge.rows > std.u64.MAX - spent[i].rows ||
-            charge.write_bytes > std.u64.MAX - spent[i].write_bytes { fail Error.Invalid }
-        spent[i].rows += charge.rows
-        spent[i].write_bytes += charge.write_bytes
-        return
+priv fn prepare_write(c: Catalog, branch: u64, changes: Vec<types.Change>, cost: Option<WorkCharge>, actor: Option<Actor>) -> Edit fails { Error } {
+    prepare_write_ordered(c, branch, sorted(changes), cost, actor)?
+}
+
+priv fn restore_edit_changes(c: Catalog, move edit: Edit) -> Vec<types.Change> {
+    match move edit {
+        .ChargedWrite { changes, spans, .. } | .Sql { changes, spans, .. } | .Write { changes, spans } => {
+            let out = move changes
+            for s in spans {
+                if out[s.row].value is .Some(literal) && expand_span(c.nodes[s.source.node], s, literal) is .Some(full) {
+                    out[s.row].value = .Some(move full)
+                }
+            }
+            move out
+        },
+        _ => [],
     }
-    spent.push(charge.clone())
+}
+
+priv fn restore_batch_writes(c: Catalog, mut writes: Vec<BatchWrite>, move edits: Vec<Edit>) {
+    let idx = 0u64
+    for edit in move edits {
+        writes[idx].changes = restore_edit_changes(c, move edit)
+        idx += 1
+    }
+}
+
+priv fn peek_batch_charge(c: Catalog, totals: Map<str, (u64, u64)>, charge: WorkCharge) -> (u64, u64) fails { Error } {
+    if !valid_charge(charge) { fail Error.Invalid }
+    let (rows, bytes) = totals.get_cloned_str(charge.principal) ?? (if account_index(c, charge.principal) is .Some(i) {
+        (c.spent[i].rows, c.spent[i].write_bytes)
+    } else { (0u64, 0u64) })
+    if charge.rows > std.u64.MAX - rows || charge.write_bytes > std.u64.MAX - bytes { fail Error.Invalid }
+    (rows + charge.rows, bytes + charge.write_bytes)
+}
+
+priv fn validate_batch_charge(c: Catalog, mut totals: Map<str, (u64, u64)>, charge: WorkCharge) fails { Error } {
+    let next = peek_batch_charge(c, totals, charge)?
+    totals.insert(charge.principal.clone(), next)
+}
+
+pub struct BatchPrefix {
+    priv writes: Vec<BatchWrite> = [],
+    priv spent: Map<str, (u64, u64)> = Map.new(),
+    priv bytes: u64 = 0,
+    priv min_expiry: u64 = std.u64.MAX,
+    priv catalog_version: u64 = std.u64.MAX,
+    priv has_invalid: bool = false,
+}
+
+pub fn BatchPrefix.new() -> BatchPrefix { BatchPrefix {} }
+
+pub fn BatchPrefix.is_empty(p: BatchPrefix) -> bool { p.writes.is_empty() }
+
+pub fn BatchPrefix.clear(mut p: BatchPrefix) {
+    p.writes.clear()
+    p.spent = Map.new()
+    p.bytes = 0
+    p.min_expiry = std.u64.MAX
+    p.catalog_version = std.u64.MAX
+    p.has_invalid = false
 }
 
 pub fn Database.observed_time(db: Database) -> u64 { db.observed }
 
-priv fn prepare_batch_frames(mut db: Database, now: u64, writes: [BatchWrite]) -> (Vec<Edit>, Vec<Vec<u8>>)
+priv fn prepare_batch_frames(mut db: Database, now: u64, mut writes: Vec<BatchWrite>) -> (Vec<Edit>, Vec<Vec<u8>>)
     needs { std.sys.Fs, commit.Events } fails { Error } {
-    if writes.len() > 1 && !(db.journal is .Local(_)) { fail Error.Invalid }
+    if writes.len() > 1 && !db.supports_batch_writes() { fail Error.Invalid }
     start_publication(mut db, now)?
     let base = db.catalog.version
     if base + 1 != db.catalog.times.len() || writes.len() > std.u64.MAX - base { fail Error.Invalid }
     let edits: Vec<Edit> = Vec.with_capacity(writes.len())
     let frames: Vec<Vec<u8>> = Vec.with_capacity(writes.len())
-    let spent = db.catalog.spent.clone()
+    let spent: Map<str, (u64, u64)> = Map.new()
     for idx in 0..writes.len() {
-        let w = writes[idx]
-        let edit = prepare_write(db.catalog, w.branch, w.changes, w.charge, w.actor)?
-        if sql_actor(edit) is .Some(actor) && !valid_actor(actor) { fail Error.Invalid }
-        let root_i = live_root(db.catalog, writes[idx].branch)?
-        if expired(db.catalog.live[root_i], now) { fail Error.Invalid }
-        if edit is .ChargedWrite { charge, .. } { validate_batch_charge(mut spent, charge)? }
-        let version = base + 1 + idx
-        let data = encode_edit(version, now, edit)?
-        if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
-        frames.push(move data)
-        edits.push(move edit)
+        let ordered = sort_changes_owned(std.mem.replace(mut writes[idx].changes, []))
+        let step_res: Result<(Edit, Vec<u8>), Error> = try {
+            let edit = prepare_write_ordered(db.catalog, writes[idx].branch, move ordered, writes[idx].charge, writes[idx].actor)?
+            let frame_res: Result<Vec<u8>, Error> = try {
+                if sql_actor(edit) is .Some(actor) && !valid_actor(actor) { fail Error.Invalid }
+                let root_i = live_root(db.catalog, writes[idx].branch)?
+                if expired(db.catalog.live[root_i], now) { fail Error.Invalid }
+                if edit is .ChargedWrite { charge, .. } { validate_batch_charge(db.catalog, mut spent, charge)? }
+                let version = base + 1 + idx
+                let data = encode_edit(version, now, edit)?
+                if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
+                move data
+            }
+            match move frame_res {
+                .Ok(data) => (move edit, move data),
+                .Err(err) => {
+                    writes[idx].changes = restore_edit_changes(db.catalog, move edit)
+                    fail err
+                },
+            }
+        }
+        match move step_res {
+            .Ok((edit, data)) => {
+                edits.push(move edit)
+                frames.push(move data)
+            },
+            .Err(err) => {
+                restore_batch_writes(db.catalog, mut writes, move edits)
+                fail err
+            },
+        }
     }
     (move edits, move frames)
 }
@@ -235,20 +307,139 @@ priv fn admit_prepared_frames(journal: Journal, frames: [Vec<u8>], reserved: u64
     else { admit_append_batch(journal, frames, reserved) }
 }
 
+// ZBE1, version, time, tag, branch and row count take 33 bytes.
+// Count only the last value per key, exactly as sorted() does. Never
+// copy value payloads or build WAL frames for tentative admission.
+priv fn batch_length(c: Catalog, write: BatchWrite) -> u64 fails { Error } {
+    if write.changes.is_empty() { fail Error.Invalid }
+    let metadata: Vec<u8> = []
+    if write.charge is .Some(charge) { put_charge(mut metadata, charge)? }
+    if write.actor is .Some(actor) {
+        if !valid_actor(actor) { fail Error.Invalid }
+        metadata.push_u32_le(std.u32.MAX)
+        put_actor(mut metadata, actor)?
+    }
+    let size = 33 + metadata.len()
+    let logical = size
+    let seen: Set<Vec<u8>> = Set.new()
+    let i = write.changes.len()
+    while i > 0 {
+        i -= 1
+        let change = write.changes[i]
+        if write.changes.len() > 1 && !seen.insert(change.key.clone()) { continue }
+        let header = 8 + change.key.len()
+        size += header
+        logical += header
+        if change.value is .Some(value) {
+            logical += value.len()
+            size += shared_encoded_len(c, write.branch, change.key, value)
+        }
+        if logical > commit.MAX_ENTRY_SIZE || size > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
+    }
+    size
+}
+
 pub fn Database.can_write_batch(mut db: Database, now: u64, writes: [BatchWrite]) -> bool
     needs { std.sys.Fs, commit.Events } fails { Error } {
     if writes.is_empty() { return true }
-    let (_, frames) = prepare_batch_frames(mut db, now, writes)?
-    admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines))
+    if writes.len() > 1 && !db.supports_batch_writes() { fail Error.Invalid }
+    start_publication(mut db, now)?
+    if writes.len() > std.u64.MAX - db.catalog.version { fail Error.Invalid }
+    let spent: Map<str, (u64, u64)> = Map.new()
+    let bytes = 0u64
+    for write in writes {
+        let root = live_root(db.catalog, write.branch)?
+        if expired(db.catalog.live[root], now) { fail Error.Invalid }
+        if write.charge is .Some(charge) { validate_batch_charge(db.catalog, mut spent, charge)? }
+        bytes = bytes.saturating_add(batch_length(db.catalog, write)? + commit.ENTRY_OVERHEAD)
+    }
+    // can_append adds one frame header. Include all other headers in the
+    // length, so both paths check the same IO_MAX and disk reservation.
+    admit_append(db.journal, bytes - commit.ENTRY_OVERHEAD, deadline_wal(db.deadlines))
+}
+
+priv fn refresh_batch_prefix(c: Catalog, now: u64, mut prefix: BatchPrefix) fails { Error } {
+    let spent: Map<str, (u64, u64)> = Map.new()
+    let min_expiry = std.u64.MAX
+    let bytes = 0u64
+    for write in prefix.writes {
+        let root = live_root(c, write.branch)?
+        if expired(c.live[root], now) { fail Error.Invalid }
+        if c.live[root].expires_at is .Some(exp) && exp < min_expiry { min_expiry = exp }
+        if write.charge is .Some(charge) { validate_batch_charge(c, mut spent, charge)? }
+        bytes = bytes.saturating_add(batch_length(c, write)? + commit.ENTRY_OVERHEAD)
+    }
+    prefix.spent = move spent
+    prefix.bytes = bytes
+    prefix.min_expiry = min_expiry
+    prefix.catalog_version = c.version
+}
+
+pub fn Database.push_batch_prefix(db: Database, mut prefix: BatchPrefix, move tail: BatchWrite) fails { Error } {
+    if prefix.writes.is_empty() {
+        prefix.spent = Map.new()
+        prefix.bytes = 0
+        prefix.min_expiry = std.u64.MAX
+        prefix.catalog_version = db.catalog.version
+        prefix.has_invalid = false
+    }
+    let tail_bytes = batch_length(db.catalog, tail)? + commit.ENTRY_OVERHEAD
+    prefix.bytes = prefix.bytes.saturating_add(tail_bytes)
+    if prefix.catalog_version == db.catalog.version {
+        match try live_root(db.catalog, tail.branch) {
+            .Ok(root) => {
+                if db.catalog.live[root].expires_at is .Some(exp) && exp < prefix.min_expiry {
+                    prefix.min_expiry = exp
+                }
+                if tail.charge is .Some(charge) && (try validate_batch_charge(db.catalog, mut prefix.spent, charge)).is_err() {
+                    prefix.catalog_version = std.u64.MAX
+                }
+            },
+            .Err(_) => { prefix.catalog_version = std.u64.MAX },
+        }
+    }
+    prefix.writes.push(move tail)
+}
+
+// Validate a tentative tail write against an accumulated prefix in O(|tail|)
+// whenever the catalog cut and prefix TTLs are unchanged. If an earlier queued
+// branch expired at now, validate the tentative tail on its own.
+pub fn Database.can_write_after_prefix(mut db: Database, now: u64, mut prefix: BatchPrefix, move tail: BatchWrite) -> bool
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if prefix.writes.is_empty() || prefix.has_invalid { return db.can_write_batch(now, [move tail])? }
+    if !db.supports_batch_writes() { fail Error.Invalid }
+    start_publication(mut db, now)?
+    if prefix.catalog_version != db.catalog.version || now >= prefix.min_expiry {
+        if (try refresh_batch_prefix(db.catalog, now, mut prefix)) is .Err(err) {
+            if err is .Invalid {
+                prefix.has_invalid = true
+                return db.can_write_batch(now, [move tail])?
+            }
+            fail err
+        }
+    }
+    let total_count = prefix.writes.len() + 1
+    if total_count > std.u64.MAX - db.catalog.version { fail Error.Invalid }
+    let root = live_root(db.catalog, tail.branch)?
+    if expired(db.catalog.live[root], now) { fail Error.Invalid }
+    if tail.charge is .Some(charge) {
+        let _ = peek_batch_charge(db.catalog, prefix.spent, charge)?
+    }
+    let tail_bytes = batch_length(db.catalog, tail)? + commit.ENTRY_OVERHEAD
+    let total_bytes = prefix.bytes.saturating_add(tail_bytes)
+    admit_append(db.journal, total_bytes - commit.ENTRY_OVERHEAD, deadline_wal(db.deadlines))
 }
 
 // Validate and durably sync all frames before advancing the in-memory catalog.
 // Callers never observe an unsynced version, even if close or crash follows.
-pub fn Database.write_batch(mut db: Database, now: u64, writes: [BatchWrite]) -> Vec<u64>
+pub fn Database.write_batch(mut db: Database, now: u64, mut writes: Vec<BatchWrite>) -> Vec<u64>
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
     if writes.is_empty() { return [] }
-    let (edits, frames) = prepare_batch_frames(mut db, now, writes)?
-    if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) { fail Error.Capacity }
+    let (edits, frames) = prepare_batch_frames(mut db, now, mut writes)?
+    if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) {
+        restore_batch_writes(db.catalog, mut writes, move edits)
+        fail Error.Capacity
+    }
     db.ready = false
     if frames.len() == 1 {
         db.journal.append(frames[0])?
@@ -260,14 +451,17 @@ pub fn Database.write_batch(mut db: Database, now: u64, writes: [BatchWrite]) ->
 
 pub struct PreparedPublication { priv edits: Vec<Edit>, priv base: u64, priv now: u64 }
 
-pub fn Database.prepare_local(mut db: Database, now: u64, writes: [BatchWrite])
+pub fn Database.prepare_local(mut db: Database, now: u64, mut writes: Vec<BatchWrite>)
     -> (PreparedPublication, commit.Journal, Vec<Vec<u8>>)
     needs { std.sys.Fs, commit.Events } fails { Error } {
     if writes.is_empty() || !(db.journal is .Local(_)) { fail .Invalid }
-    let (edits, frames) = prepare_batch_frames(mut db, now, writes)?
-    if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) { fail .Capacity }
-    let publication = PreparedPublication { edits: move edits, base: db.catalog.version, now }
+    let (edits, frames) = prepare_batch_frames(mut db, now, mut writes)?
+    if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) {
+        restore_batch_writes(db.catalog, mut writes, move edits)
+        fail .Capacity
+    }
     let log = detach_local(mut db.journal)?
+    let publication = PreparedPublication { edits: move edits, base: db.catalog.version, now }
     (move publication, move log, move frames)
 }
 
@@ -305,7 +499,7 @@ priv fn publish_batch(mut db: Database, now: u64, edits: [Edit]) -> Vec<u64> fai
         track_edit(mut db.deadlines, db.catalog, now, edit)
         versions.push(version)
     }
-    db.observed = now
+    observe_time(mut db, now)
     db.ready = true
     move versions
 }
@@ -345,7 +539,7 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
         clear_read_chunks(mut db.read_chunks, mut db.read_covered)
         clear_read_base(mut db.read_base)
         db.catalog = move next
-        db.observed = now
+        observe_time(mut db, now)
     } else {
         let edit = prepare(db.catalog, now, command, actor)?
         append_edit(mut db, now, edit)?
@@ -376,7 +570,7 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
     clear_read_cache(mut db.read_cache)
     publish_validated(mut db.catalog, version, now, edit)?
     track_edit(mut db.deadlines, db.catalog, now, edit)
-    db.observed = now
+    observe_time(mut db, now)
     db.ready = true
 }
 
@@ -690,6 +884,14 @@ pub fn Database.changed_except(mut db: Database, access: Access, reader: u64, lo
 pub fn Database.changed_admitted(db: Database, access: Access, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     excluded: std.BTreeSet<u64>) -> bool fails { Error } {
     changed_since(db, db.admitted_cut(access)?, reader, lower, upper, excluded)?
+}
+
+pub fn Database.reads_changed_admitted(db: Database, access: Access, reader: u64, points: Set<Vec<u8>>,
+    spans: [ReadSpan], excluded: std.BTreeSet<u64>) -> bool fails { Error } {
+    let head = db.admitted_cut(access)?
+    let base = db.cut(reader)?
+    let result = delta_reads_changed(db.catalog, head, base, points, spans, excluded)
+    match result { .Complete => false, .Unrelated => fail .Invalid, .Stopped => true }
 }
 
 priv fn changed_since(db: Database, head: u64, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,

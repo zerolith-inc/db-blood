@@ -27,7 +27,7 @@ priv fn raw_edit(c: Catalog, id: u64) -> Option<DirectoryEdit> {
 // The view a branch started from. Main and masked roots have none.
 priv fn birth(c: Catalog, id: u64) -> Option<Position> {
     if id == 0 { return .None }
-    let .Some(i) = receipt_index(c.receipts, id) else {
+    let .Some(i) = receipt_slot(c, id) else {
         let row = raw_edit(c, id)?
         let .Fork { source, .. } = row.edit else { return .None }
         return .Some(.{ branch: row.branch, cut: source })
@@ -36,7 +36,7 @@ priv fn birth(c: Catalog, id: u64) -> Option<Position> {
     let branch = match c.receipts[i].action {
         .Fork { branch, .. } | .Template { branch, .. } => branch,
         .Restore { pin, .. } => {
-            if receipt_index(c.receipts, pin) is .Some(j) {
+            if receipt_slot(c, pin) is .Some(j) {
                 let .Pin { branch, .. } = c.receipts[j].action else { return .None }
                 branch
             } else { raw_edit(c, pin)?.branch }
@@ -50,7 +50,11 @@ priv fn birth(c: Catalog, id: u64) -> Option<Position> {
 // everything that a set of views contains.
 priv fn known(c: Catalog, joins: Vec<Merge>, views: Vec<Position>) -> Map<u64, u64> {
     let seen: Map<u64, u64> = Map.new()
-    let work = views.clone()
+    extend_known(c, joins, mut seen, views.clone())
+    seen
+}
+
+priv fn extend_known(c: Catalog, joins: Vec<Merge>, mut seen: Map<u64, u64>, move work: Vec<Position>) {
     while (try work.pop()) is .Ok(at) {
         let prior = seen.get_cloned(at.branch)
         if prior is .Some(cut) && cut >= at.cut { continue }
@@ -63,7 +67,6 @@ priv fn known(c: Catalog, joins: Vec<Merge>, views: Vec<Position>) -> Map<u64, u
             i += 1
         }
     }
-    seen
 }
 
 // Latest common views, oldest first. Branches that approve each other's work
@@ -81,7 +84,7 @@ priv fn latest_common(c: Catalog, joins: Vec<Merge>, a: Map<u64, u64>, b: Map<u6
     for at in shared {
         if covered.get_cloned(at.branch) is .Some(cut) && cut >= at.cut { continue }
         result.push(at)
-        covered = known(c, joins, result)
+        extend_known(c, joins, mut covered, [at])
     }
     result.reverse()
     result
@@ -90,36 +93,886 @@ priv fn latest_common(c: Catalog, joins: Vec<Merge>, a: Map<u64, u64>, b: Map<u6
 @derive(Copy)
 priv struct SharedCut { at: Position, foreign: bool }
 
-// Add the common views of every pair until none is missing. Later reviews
-// can then combine several common views without needing collected history.
-// Foreign cuts belong to neither branch of a pair that needs them.
-priv fn close_common(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> Vec<SharedCut> {
-    let result: Vec<SharedCut> = []
-    let facts: Vec<Map<u64, u64>> = []
-    for at in roots {
-        if (for item in result { if item.at == at { break true } } else { false }) { continue }
-        result.push(.{ at, foreign: false })
-        facts.push(known(c, joins, [at]))
+// A cut can be a latest common view only at an endpoint, a fork source,
+// or an approval source. Sweep those positions newest first, propagating each
+// vertex's unique bottom selected descendant in O(1) per DAG edge and pruning
+// covered foreign representatives on sight. Euler intervals over the fork
+// forest and Heavy-Light decomposed approval chains answer reachability.
+@derive(Copy)
+priv struct ForkChild { tin: u64, tout: u64, cut: u64 }
+
+@derive(Copy)
+priv struct ChainDiamond { src_tin: u64, target_m: u64, prev_uncovered: Option<u64> }
+
+priv struct ForkNode {
+    id: u64,
+    birth: Option<Position> = .None,
+    min_cut: u64 = std.u64.MAX,
+    max_child_cut: u64 = 0,
+    monotonic_children: bool = true,
+    tin: u64 = 0,
+    tout: u64 = 0,
+    fork_entry_approval: Option<u64> = .None,
+    raw_children: Vec<u64> = [],
+    children: Vec<ForkChild> = [],
+    joins: Vec<u64> = [],
+}
+
+priv struct ForkGraph {
+    slots: Map<u64, u64> = Map.new(),
+    nodes: Vec<ForkNode> = [],
+    join_targets: Vec<u64> = [],
+    join_sources: Vec<u64> = [],
+    all_src_tins: Vec<u64> = [],
+    max_direct_src_cut: Vec<u64> = [],
+    min_direct_app_ver: Vec<u64> = [],
+    min_subtree_app_ver: Vec<u64> = [],
+    src_approvals: Vec<Vec<u64>> = [],
+    rev_parents: Vec<Vec<u64>> = [],
+    app_tin: Vec<u64> = [],
+    app_tout: Vec<u64> = [],
+    app_chain_head: Vec<u64> = [],
+    app_parent: Vec<Option<u64>> = [],
+    max_reachable_cut: Vec<u64> = [],
+    max_src_cut_chain: Vec<u64> = [],
+    color_events: Vec<Vec<(u64, Option<u64>)>> = [],
+    seg_base: u64 = 0,
+    seg_tins: Vec<Vec<u64>> = [],
+    has_diamonds: bool = false,
+    chain_diamonds: Map<u64, Vec<ChainDiamond>> = Map.new(),
+}
+
+priv fn ensure_fork_branch(c: Catalog, mut graph: ForkGraph, branch: u64) -> u64 {
+    if graph.slots.lookup(branch) is .Some(existing) { return existing }
+    let chain: Vec<(u64, Option<Position>)> = []
+    let cur = branch
+    while !graph.slots.contains(cur) {
+        let parent = birth(c, cur)
+        chain.push((cur, parent))
+        let .Some(pos) = parent else { break }
+        if pos.branch == cur { break }
+        cur = pos.branch
     }
-    let i = 1u64
-    while i < result.len() {
-        for j in 0..i {
-            let left = result[i].at
-            let right = result[j].at
-            // One view containing the other adds nothing to keep.
-            if (facts[j].get_cloned(left.branch) ?? 0) >= left.cut || (facts[i].get_cloned(right.branch) ?? 0) >= right.cut { continue }
-            for at in latest_common(c, joins, facts[i], facts[j]) {
-                let foreign = at.branch != left.branch && at.branch != right.branch
-                let found = for k in 0..result.len() { if result[k].at == at { break k } } else { result.len() }
-                if found == result.len() {
-                    result.push(.{ at, foreign })
-                    facts.push(known(c, joins, [at]))
-                } else if foreign { result[found].foreign = true }
+    let idx = 0u64
+    while (try chain.pop()) is .Ok((id, parent)) {
+        if graph.slots.lookup(id) is .Some(existing) { idx = existing; continue }
+        idx = graph.nodes.len()
+        graph.slots.insert(id, idx)
+        graph.nodes.push(.{ id, birth: parent })
+        if parent is .Some(pos) && graph.slots.lookup(pos.branch) is .Some(p_idx) && p_idx != idx {
+            graph.nodes[p_idx].raw_children.push(idx)
+            if pos.cut < graph.nodes[p_idx].min_cut { graph.nodes[p_idx].min_cut = pos.cut }
+        }
+    }
+    idx
+}
+
+priv fn fork_reaches(graph: ForkGraph, u_idx: u64, u_cut: u64, v_idx: u64, v_cut: u64) -> bool {
+    if u_idx == v_idx { return u_cut >= v_cut }
+    let anc = graph.nodes[v_idx]
+    let desc = graph.nodes[u_idx]
+    if !(anc.tin < desc.tin && desc.tin <= anc.tout) { return false }
+    let k = anc.children.view_of().partition_point { ch => ch.tout < desc.tin }
+    k < anc.children.len() && anc.children[k].cut >= v_cut
+}
+
+priv fn highest_branch_approval(graph: ForkGraph, joins: Vec<Merge>, b_idx: u64, cut: u64) -> Option<u64> {
+    let list = graph.nodes[b_idx].joins
+    let pos = list.view_of().partition_point { m_idx => joins[m_idx].version <= cut }
+    if pos > 0 { return .Some(list[pos - 1]) }
+    graph.nodes[b_idx].fork_entry_approval
+}
+
+priv fn is_primary_anc(app_depth: [u64], app_up: [Vec<u64>], anc: u64, desc: u64) -> bool {
+    if anc == desc { return true }
+    if app_depth[anc] >= app_depth[desc] { return false }
+    let diff = app_depth[desc] - app_depth[anc]
+    let cur = desc
+    let bit = 0u64
+    while diff != 0 {
+        if (diff & 1) == 1 { cur = app_up[cur][bit] }
+        diff >>= 1
+        bit += 1
+    }
+    cur == anc
+}
+
+priv fn push_color_event(mut events: Vec<(u64, Option<u64>)>, time: u64, value: Option<u64>) {
+    if !events.is_empty() && events[events.len() - 1].0 == time {
+        events[events.len() - 1] = (time, value)
+    } else {
+        events.push((time, value))
+    }
+}
+
+priv fn merge_sorted_tins(left: [u64], right: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(left.len() + right.len())
+    let a = 0u64
+    let b = 0u64
+    while a < left.len() && b < right.len() {
+        if left[a] <= right[b] {
+            out.push(left[a])
+            a += 1
+        } else {
+            out.push(right[b])
+            b += 1
+        }
+    }
+    while a < left.len() { out.push(left[a]); a += 1 }
+    while b < right.len() { out.push(right[b]); b += 1 }
+    move out
+}
+
+priv fn build_approval_index(mut graph: ForkGraph, joins: Vec<Merge>) {
+    let m_count = joins.len()
+    let b_count = graph.nodes.len()
+    graph.max_direct_src_cut = Vec.filled(b_count, 0u64)
+    graph.min_direct_app_ver = Vec.filled(b_count, std.u64.MAX)
+    graph.min_subtree_app_ver = Vec.filled(b_count, std.u64.MAX)
+    graph.src_approvals = Vec.with_capacity(b_count)
+    graph.color_events = Vec.with_capacity(b_count)
+    for _ in 0..b_count {
+        graph.src_approvals.push([])
+        graph.color_events.push([])
+    }
+    if m_count == 0 { return }
+
+    graph.all_src_tins = Vec.with_capacity(m_count)
+    for m in 0..m_count {
+        let s_idx = graph.join_sources[m]
+        let s_cut = joins[m].source.cut
+        if s_cut > graph.max_direct_src_cut[s_idx] {
+            graph.max_direct_src_cut[s_idx] = s_cut
+        }
+        if joins[m].version < graph.min_direct_app_ver[s_idx] {
+            graph.min_direct_app_ver[s_idx] = joins[m].version
+        }
+        graph.src_approvals[s_idx].push(m)
+        graph.all_src_tins.push(graph.nodes[s_idx].tin)
+    }
+    graph.all_src_tins.sort_by { a, b => a.cmp(b) }
+
+    // Propagate earliest source approval version bottom-up across the fork forest in O(B).
+    let node_at_tin = Vec.filled(b_count + 1, 0u64)
+    for b_idx in 0..b_count { node_at_tin[graph.nodes[b_idx].tin] = b_idx }
+    let sub_ver = graph.min_direct_app_ver.clone()
+    let t_cursor = b_count
+    while t_cursor > 0 {
+        let u = node_at_tin[t_cursor]
+        t_cursor -= 1
+        if graph.nodes[u].birth is .Some(pos) &&
+            graph.slots.lookup(pos.branch) is .Some(p_idx) && p_idx != u {
+            let u_ver = sub_ver[u]
+            if u_ver < graph.min_subtree_app_ver[p_idx] { graph.min_subtree_app_ver[p_idx] = u_ver }
+            if u_ver < sub_ver[p_idx] { sub_ver[p_idx] = u_ver }
+        }
+    }
+
+    let pos_in_target = Vec.filled(m_count, 0u64)
+    for b_idx in 0..b_count {
+        for p in 0..graph.nodes[b_idx].joins.len() {
+            pos_in_target[graph.nodes[b_idx].joins[p]] = p
+        }
+    }
+    let topo: Vec<u64> = Vec.with_capacity(m_count)
+    for m in 0..m_count { topo.push(m) }
+    topo.sort_by { a, b =>
+        let cmp = joins[a].version.cmp(joins[b].version)
+        if cmp is .Equal { a.cmp(b) } else { cmp }
+    }
+
+    let log_m = 1u64
+    while (1u64 << log_m) <= m_count { log_m += 1 }
+    graph.app_parent = Vec.filled(m_count, .None)
+    graph.max_reachable_cut = Vec.filled(m_count, 0u64)
+    graph.rev_parents = Vec.with_capacity(m_count)
+    let app_depth = Vec.filled(m_count, 0u64)
+    let app_up: Vec<Vec<u64>> = Vec.with_capacity(m_count)
+    let app_children: Vec<Vec<u64>> = Vec.with_capacity(m_count)
+    for m in 0..m_count {
+        graph.rev_parents.push([])
+        app_up.push(Vec.filled(log_m, m))
+        app_children.push([])
+    }
+    let raw_diamonds: Vec<(u64, u64)> = []
+    for m in topo {
+        let t_idx = graph.join_targets[m]
+        let s_idx = graph.join_sources[m]
+        let s_cut = joins[m].source.cut
+        let p_in_t = pos_in_target[m]
+        let cand_a: Option<u64> = if p_in_t > 0 { .Some(graph.nodes[t_idx].joins[p_in_t - 1]) }
+            else { graph.nodes[t_idx].fork_entry_approval }
+        let e_a: Option<u64> = if cand_a is .Some(a) && joins[a].version < joins[m].version { .Some(a) } else { .None }
+        let cand_b = highest_branch_approval(graph, joins, s_idx, s_cut)
+        let e_b: Option<u64> = if cand_b is .Some(b) && joins[b].version < joins[m].version { .Some(b) } else { .None }
+        if e_a is .Some(a) { graph.rev_parents[a].push(m) }
+        if e_b is .Some(b) && e_b != e_a { graph.rev_parents[b].push(m) }
+        let reach_cut = s_cut
+        if e_a is .Some(a) && graph.max_reachable_cut[a] > reach_cut { reach_cut = graph.max_reachable_cut[a] }
+        if e_b is .Some(b) && graph.max_reachable_cut[b] > reach_cut { reach_cut = graph.max_reachable_cut[b] }
+        graph.max_reachable_cut[m] = reach_cut
+        let parent: Option<u64> = match (e_a, e_b) {
+            (.None, .None) => .None,
+            (.Some(x), .None) | (.None, .Some(x)) => .Some(x),
+            (.Some(x), .Some(y)) => {
+                if x == y || is_primary_anc(app_depth, app_up, x, y) {
+                    .Some(y)
+                } else if is_primary_anc(app_depth, app_up, y, x) {
+                    .Some(x)
+                } else {
+                    raw_diamonds.push((m, y))
+                    .Some(x)
+                }
+            },
+        }
+        graph.app_parent[m] = parent
+        if parent is .Some(p) {
+            app_depth[m] = app_depth[p] + 1
+            app_up[m][0] = p
+            for k in 1..log_m {
+                let mid = app_up[m][k - 1]
+                app_up[m][k] = app_up[mid][k - 1]
+            }
+            app_children[p].push(m)
+        }
+    }
+
+    // Pass 1: subtree sizes and heavy-child promotion in the primary approval forest.
+    let sub_size = Vec.filled(m_count, 1u64)
+    let stack: Vec<(u64, u64)> = []
+    for r in 0..m_count {
+        if graph.app_parent[r].is_some() { continue }
+        stack.push((r, 0))
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let (u, idx) = stack[top]
+            if idx < app_children[u].len() {
+                stack[top] = (u, idx + 1)
+                stack.push((app_children[u][idx], 0))
+            } else {
+                stack.truncate(top)
+                let best_pos = 0u64
+                let best_sz = 0u64
+                for c_pos in 0..app_children[u].len() {
+                    let ch = app_children[u][c_pos]
+                    sub_size[u] += sub_size[ch]
+                    if sub_size[ch] > best_sz {
+                        best_sz = sub_size[ch]
+                        best_pos = c_pos
+                    }
+                }
+                if best_pos > 0 { app_children[u].swap(0, best_pos) }
             }
         }
-        i += 1
     }
-    result
+
+    // Pass 2: HLD Euler tour + O(M) color_events for direct source-branch queries.
+    graph.app_tin = Vec.filled(m_count, 0u64)
+    graph.app_tout = Vec.filled(m_count, 0u64)
+    graph.app_chain_head = Vec.filled(m_count, 0u64)
+    graph.max_src_cut_chain = Vec.filled(m_count, 0u64)
+    let active_top: Vec<Option<u64>> = Vec.filled(b_count, .None)
+    let prev_top_of = Vec.filled(m_count, Option<u64>.None)
+    let app_clock = 0u64
+    for r in 0..m_count {
+        if graph.app_parent[r].is_some() { continue }
+        graph.app_chain_head[r] = r
+        stack.push((r, 0))
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let (u, idx) = stack[top]
+            if idx == 0 {
+                app_clock += 1
+                graph.app_tin[u] = app_clock
+                let sb = graph.join_sources[u]
+                let prev = active_top[sb]
+                prev_top_of[u] = prev
+                let own_cut = joins[u].source.cut
+                graph.max_src_cut_chain[u] = if prev is .Some(p) {
+                    std.num.max(own_cut, graph.max_src_cut_chain[p])
+                } else { own_cut }
+                active_top[sb] = .Some(u)
+                push_color_event(mut graph.color_events[sb], app_clock, .Some(u))
+            }
+            if idx < app_children[u].len() {
+                let ch = app_children[u][idx]
+                graph.app_chain_head[ch] = if idx == 0 { graph.app_chain_head[u] } else { ch }
+                stack[top] = (u, idx + 1)
+                stack.push((ch, 0))
+            } else {
+                graph.app_tout[u] = app_clock
+                let sb = graph.join_sources[u]
+                let prev = prev_top_of[u]
+                active_top[sb] = prev
+                push_color_event(mut graph.color_events[sb], app_clock + 1, prev)
+                stack.truncate(top)
+            }
+        }
+    }
+
+    // Power-of-two bottom-up merge-sort segment tree over HLD positions (0..m_count)
+    // so canonical segments preserve strict left-to-right leaf order.
+    let seg_base = 1u64
+    while seg_base < m_count { seg_base <<= 1 }
+    graph.seg_base = seg_base
+    graph.seg_tins = Vec.with_capacity(2 * seg_base)
+    for _ in 0..(2 * seg_base) { graph.seg_tins.push([]) }
+    for m in 0..m_count {
+        let hpos = graph.app_tin[m] - 1
+        let ftin = graph.nodes[graph.join_sources[m]].tin
+        graph.seg_tins[seg_base + hpos] = [ftin]
+    }
+    let internal = seg_base
+    while internal > 1 {
+        internal -= 1
+        let merged = merge_sorted_tins(graph.seg_tins[2 * internal], graph.seg_tins[2 * internal + 1])
+        graph.seg_tins[internal] = move merged
+    }
+
+    if !raw_diamonds.is_empty() {
+        graph.has_diamonds = true
+        raw_diamonds.sort_by { a, b => graph.app_tin[a.0].cmp(graph.app_tin[b.0]) }
+        // Group secondary edges by source heavy chain and link only uncovered
+        // predecessors via a monotonic primary-ancestry stack so repeated
+        // multi-round cross-approvals jump directly to the dominating edge.
+        let stacks: Map<u64, Vec<u64>> = Map.new()
+        for (src_m, target_m) in raw_diamonds {
+            let head = graph.app_chain_head[src_m]
+            let src_tin = graph.app_tin[src_m]
+            let list = graph.chain_diamonds.remove(head) ?? []
+            let stk = stacks.remove(head) ?? []
+            while !stk.is_empty() {
+                let prev_idx = stk[stk.len() - 1]
+                if is_primary_anc(app_depth, app_up, list[prev_idx].target_m, target_m) {
+                    stk.truncate(stk.len() - 1)
+                } else {
+                    break
+                }
+            }
+            let prev_uncovered: Option<u64> = if stk.is_empty() { .None } else { .Some(stk[stk.len() - 1]) }
+            stk.push(list.len())
+            list.push(.{ src_tin, target_m, prev_uncovered })
+            stacks.insert(head, move stk)
+            graph.chain_diamonds.insert(head, move list)
+        }
+    }
+}
+
+priv fn build_fork_graph(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> ForkGraph {
+    let graph = ForkGraph {}
+    for at in roots {
+        let idx = ensure_fork_branch(c, mut graph, at.branch)
+        if at.cut < graph.nodes[idx].min_cut { graph.nodes[idx].min_cut = at.cut }
+    }
+    for m_idx in 0..joins.len() {
+        let m = joins[m_idx]
+        let t_idx = ensure_fork_branch(c, mut graph, m.target)
+        let s_idx = ensure_fork_branch(c, mut graph, m.source.branch)
+        if m.version < graph.nodes[t_idx].min_cut { graph.nodes[t_idx].min_cut = m.version }
+        if m.source.cut < graph.nodes[s_idx].min_cut { graph.nodes[s_idx].min_cut = m.source.cut }
+        graph.nodes[t_idx].joins.push(m_idx)
+        graph.join_targets.push(t_idx)
+        graph.join_sources.push(s_idx)
+    }
+    // Iterative Euler tour across every root in the fork forest.
+    let clock = 0u64
+    let stack: Vec<(u64, u64)> = []
+    for root_idx in 0..graph.nodes.len() {
+        if graph.nodes[root_idx].birth is .Some(pos) &&
+            graph.slots.lookup(pos.branch) is .Some(p_idx) && p_idx != root_idx { continue }
+        clock += 1
+        graph.nodes[root_idx].tin = clock
+        stack.push((root_idx, 0))
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let (u, next_child) = stack[top]
+            if next_child < graph.nodes[u].raw_children.len() {
+                let ch = graph.nodes[u].raw_children[next_child]
+                stack[top] = (u, next_child + 1)
+                let fork_cut = if graph.nodes[ch].birth is .Some(pos) { pos.cut } else { 0u64 }
+                graph.nodes[ch].fork_entry_approval = highest_branch_approval(graph, joins, u, fork_cut)
+                clock += 1
+                graph.nodes[ch].tin = clock
+                stack.push((ch, 0))
+            } else {
+                graph.nodes[u].tout = clock
+                stack.truncate(top)
+                if !stack.is_empty() {
+                    let (p, _) = stack[stack.len() - 1]
+                    let fork_cut = if graph.nodes[u].birth is .Some(pos) { pos.cut } else { 0u64 }
+                    if !graph.nodes[p].children.is_empty() &&
+                        fork_cut < graph.nodes[p].children[graph.nodes[p].children.len() - 1].cut {
+                        graph.nodes[p].monotonic_children = false
+                    }
+                    if fork_cut > graph.nodes[p].max_child_cut {
+                        graph.nodes[p].max_child_cut = fork_cut
+                    }
+                    graph.nodes[p].children.push(.{
+                        tin: graph.nodes[u].tin,
+                        tout: graph.nodes[u].tout,
+                        cut: fork_cut,
+                    })
+                }
+            }
+        }
+    }
+    build_approval_index(mut graph, joins)
+    move graph
+}
+
+priv fn seg_node_hits(entries: [u64], v_node: ForkNode, lo_tin: u64, hi_tin: u64, v_cut: u64, monotonic: bool) -> bool {
+    let pos = entries.partition_point { ftin => ftin < lo_tin }
+    if monotonic {
+        return pos < entries.len() && entries[pos] <= hi_tin
+    }
+    while pos < entries.len() && entries[pos] <= hi_tin {
+        let ftin = entries[pos]
+        let k = v_node.children.view_of().partition_point { ch => ch.tout < ftin }
+        if k >= v_node.children.len() { break }
+        if v_node.children[k].cut >= v_cut { return true }
+        let skip_to = v_node.children[k].tout
+        let step = entries[pos..].partition_point { t => t <= skip_to }
+        pos += std.num.max(step, 1)
+    }
+    false
+}
+
+priv fn direct_cut_at(graph: ForkGraph, v_idx: u64, tin: u64) -> u64 {
+    let evs = graph.color_events[v_idx]
+    let pos = evs.view_of().partition_point { pair => pair.0 <= tin }
+    if pos > 0 && evs[pos - 1].1 is .Some(anc_m) {
+        return graph.max_src_cut_chain[anc_m]
+    }
+    0
+}
+
+priv fn first_direct_hit_tin(graph: ForkGraph, v_idx: u64, v_cut: u64, scan_lo: u64, t_hi: u64) -> Option<u64> {
+    if direct_cut_at(graph, v_idx, t_hi) < v_cut { return .None }
+    let lo = scan_lo
+    let hi = t_hi
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if direct_cut_at(graph, v_idx, mid) >= v_cut { hi = mid } else { lo = mid + 1 }
+    }
+    .Some(lo)
+}
+
+priv fn seg_first_hit(graph: ForkGraph, h_lo: u64, h_hi: u64,
+    v_node: ForkNode, lo_tin: u64, hi_tin: u64, v_cut: u64, monotonic: bool) -> Option<u64> {
+    let base = graph.seg_base
+    let left = base + h_lo
+    let right = base + h_hi + 1
+    let left_nodes: Vec<u64> = []
+    let right_nodes: Vec<u64> = []
+    while left < right {
+        if (left & 1) == 1 {
+            left_nodes.push(left)
+            left += 1
+        }
+        if (right & 1) == 1 {
+            right -= 1
+            right_nodes.push(right)
+        }
+        left >>= 1
+        right >>= 1
+    }
+    let hit_node = 0u64
+    for node in left_nodes {
+        if seg_node_hits(graph.seg_tins[node], v_node, lo_tin, hi_tin, v_cut, monotonic) {
+            hit_node = node
+            break
+        }
+    }
+    if hit_node == 0 {
+        let r = right_nodes.len()
+        while r > 0 {
+            r -= 1
+            let node = right_nodes[r]
+            if seg_node_hits(graph.seg_tins[node], v_node, lo_tin, hi_tin, v_cut, monotonic) {
+                hit_node = node
+                break
+            }
+        }
+    }
+    if hit_node == 0 { return .None }
+    while hit_node < base {
+        if seg_node_hits(graph.seg_tins[2 * hit_node], v_node, lo_tin, hi_tin, v_cut, monotonic) {
+            hit_node = 2 * hit_node
+        } else {
+            hit_node = 2 * hit_node + 1
+        }
+    }
+    .Some(hit_node - base + 1)
+}
+
+priv struct ReachMemo {
+    dead_chains: Vec<Map<u64, u64>> = [],
+    min_true_tin: Vec<Map<u64, u64>> = [],
+    results: Map<(u64, u64), bool> = Map.new(),
+    steps_by_m: Map<u64, u64> = Map.new(),
+    materialized_known: Map<u64, Map<u64, u64>> = Map.new(),
+    cover_checks: u64 = 0,
+    diamond_steps: u64 = 0,
+}
+
+priv fn mark_chain_true(mut min_true: Map<u64, u64>, head: u64, tin: u64) {
+    if min_true.lookup(head) is .Some(prev) && prev <= tin { return }
+    min_true.insert(head, tin)
+}
+
+priv fn mark_chain_dead(mut dead: Map<u64, u64>, head: u64, tin: u64) {
+    let prev = dead.lookup(head) ?? 0
+    if tin > prev { dead.insert(head, tin) }
+}
+
+@derive(Copy)
+priv struct Label { at: Position, branch_idx: u64, entry_approval: Option<u64> }
+
+priv fn covers_label(c: Catalog, graph: ForkGraph, joins: Vec<Merge>, labels: Vec<Label>,
+    mut memo: ReachMemo, i: u64, j: u64) -> bool {
+    memo.cover_checks += 1
+    let u = labels[i]
+    let v = labels[j]
+    if fork_reaches(graph, u.branch_idx, u.at.cut, v.branch_idx, v.at.cut) { return true }
+    let .Some(m_start) = u.entry_approval else { return false }
+    if memo.materialized_known.get_view(m_start) is .Some(kmap) {
+        return (kmap.lookup(v.at.branch) ?? 0) >= v.at.cut
+    }
+    if v.at.cut > graph.max_reachable_cut[m_start] { return false }
+    let m_ver = joins[m_start].version
+    let v_node = graph.nodes[v.branch_idx]
+    let check_direct = m_ver >= graph.min_direct_app_ver[v.branch_idx] &&
+        graph.max_direct_src_cut[v.branch_idx] >= v.at.cut
+    let check_desc = if !v_node.children.is_empty() &&
+        m_ver >= graph.min_subtree_app_ver[v.branch_idx] && v_node.max_child_cut >= v.at.cut {
+        let pos = graph.all_src_tins.view_of().partition_point { ftin => ftin <= v_node.tin }
+        pos < graph.all_src_tins.len() && graph.all_src_tins[pos] <= v_node.tout
+    } else { false }
+    if !check_direct && !check_desc { return false }
+    if memo.results.lookup((m_start, j)) is .Some(cached) { return cached }
+
+    // Bounded reverse reachability from leaf/low-indegree target branches resolves
+    // sparse targets in O(1) without traversing dense forward diamond components.
+    if graph.has_diamonds && !check_desc && graph.src_approvals[v.branch_idx].len() <= 16 {
+        let rev_work: Vec<u64> = []
+        let rev_seen: Set<u64> = Set.new()
+        let start_tin = graph.app_tin[m_start]
+        for sm in graph.src_approvals[v.branch_idx] {
+            if joins[sm].source.cut >= v.at.cut && joins[sm].version <= m_ver {
+                if graph.app_tin[sm] <= start_tin && start_tin <= graph.app_tout[sm] {
+                    memo.results.insert((m_start, j), true)
+                    return true
+                }
+                if rev_seen.insert(sm) { rev_work.push(sm) }
+            }
+        }
+        let r_cur = 0u64
+        while r_cur < rev_work.len() && rev_work.len() <= 32 {
+            let rm = rev_work[r_cur]
+            r_cur += 1
+            for pm in graph.rev_parents[rm] {
+                if joins[pm].version > m_ver { continue }
+                if graph.app_tin[pm] <= start_tin && start_tin <= graph.app_tout[pm] {
+                    memo.results.insert((m_start, j), true)
+                    return true
+                }
+                if rev_seen.insert(pm) {
+                    rev_work.push(pm)
+                    if rev_work.len() > 32 { break }
+                }
+            }
+        }
+        if r_cur == rev_work.len() && rev_work.len() <= 32 {
+            memo.results.insert((m_start, j), false)
+            return false
+        }
+    }
+
+    while memo.dead_chains.len() <= j { memo.dead_chains.push(Map.new()) }
+    while memo.min_true_tin.len() <= j { memo.min_true_tin.push(Map.new()) }
+    let lo_tin = if check_desc && v_node.monotonic_children {
+        let k0 = v_node.children.view_of().partition_point { ch => ch.cut < v.at.cut }
+        if k0 < v_node.children.len() { v_node.children[k0].tin } else { v_node.tout + 1 }
+    } else {
+        v_node.tin + 1
+    }
+    let hi_tin = v_node.tout
+    let mat_budget = graph.nodes.len() + joins.len() + 8
+    let work: Vec<u64> = [m_start]
+    let visited_chains: Map<u64, u64> = Map.new()
+    let cursor = 0u64
+    while cursor < work.len() {
+        let cur_m = work[cursor]
+        cursor += 1
+        if memo.materialized_known.get_view(cur_m) is .Some(kmap) {
+            if (kmap.lookup(v.at.branch) ?? 0) >= v.at.cut {
+                memo.results.insert((m_start, j), true)
+                return true
+            }
+            continue
+        }
+        if memo.results.lookup((cur_m, j)) is .Some(known_cur) {
+            if known_cur {
+                memo.results.insert((m_start, j), true)
+                return true
+            }
+            continue
+        }
+        let cur_opt: Option<u64> = .Some(cur_m)
+        while cur_opt is .Some(cur) {
+            let head = graph.app_chain_head[cur]
+            let chain_lo = graph.app_tin[head]
+            let t_hi = graph.app_tin[cur]
+            if memo.min_true_tin[j].lookup(head) is .Some(tt) && t_hi >= tt {
+                memo.results.insert((m_start, j), true)
+                return true
+            }
+            let prev_dead = memo.dead_chains[j].lookup(head) ?? 0
+            let prev_vis = visited_chains.lookup(head) ?? 0
+            let already = std.num.max(prev_dead, prev_vis)
+            if t_hi <= already { break }
+            let scan_lo = std.num.max(chain_lo, already + 1)
+            let d_hit: Option<u64> = if check_direct {
+                first_direct_hit_tin(graph, v.branch_idx, v.at.cut, scan_lo, t_hi)
+            } else { .None }
+            let s_hit: Option<u64> = if check_desc && lo_tin <= hi_tin {
+                seg_first_hit(graph, scan_lo - 1, t_hi - 1, v_node, lo_tin, hi_tin, v.at.cut, v_node.monotonic_children)
+            } else { .None }
+            if d_hit.is_some() || s_hit.is_some() {
+                let h = match (d_hit, s_hit) {
+                    (.Some(x), .Some(y)) => std.num.min(x, y),
+                    (.Some(x), .None) | (.None, .Some(x)) => x,
+                    (.None, .None) => t_hi,
+                }
+                mark_chain_true(mut memo.min_true_tin[j], head, h)
+                memo.results.insert((m_start, j), true)
+                return true
+            }
+            visited_chains.insert(head, t_hi)
+            if graph.has_diamonds && graph.chain_diamonds.get_view(head) is .Some(dlist) {
+                let end_pos = dlist.view_of().partition_point { d => d.src_tin <= t_hi }
+                if end_pos > 0 {
+                    let d_opt: Option<u64> = .Some(end_pos - 1)
+                    while d_opt is .Some(d_idx) {
+                        let d = dlist[d_idx]
+                        if d.src_tin < scan_lo { break }
+                        memo.diamond_steps += 1
+                        let acc = (memo.steps_by_m.lookup(m_start) ?? 0) + 1
+                        memo.steps_by_m.insert(m_start, acc)
+                        if acc >= mat_budget {
+                            let kmap = known(c, joins, [.{ branch: joins[m_start].target, cut: joins[m_start].version }])
+                            let ans = (kmap.lookup(v.at.branch) ?? 0) >= v.at.cut
+                            memo.materialized_known.insert(m_start, move kmap)
+                            memo.results.insert((m_start, j), ans)
+                            return ans
+                        }
+                        let t_head = graph.app_chain_head[d.target_m]
+                        let t_tin = graph.app_tin[d.target_m]
+                        let t_done = std.num.max(memo.dead_chains[j].lookup(t_head) ?? 0,
+                            visited_chains.lookup(t_head) ?? 0)
+                        if t_tin > t_done && v.at.cut <= graph.max_reachable_cut[d.target_m] {
+                            work.push(d.target_m)
+                        }
+                        d_opt = d.prev_uncovered
+                    }
+                }
+            }
+            if already >= chain_lo { break }
+            cur_opt = graph.app_parent[head]
+        }
+    }
+    for head in visited_chains.keys_view() {
+        if visited_chains.lookup(head) is .Some(hi) {
+            mark_chain_dead(mut memo.dead_chains[j], head, hi)
+        }
+    }
+    for visited_m in work {
+        memo.results.insert((visited_m, j), false)
+    }
+    false
+}
+
+priv struct BranchForeign {
+    ids: Vec<u64> = [],
+    members: Set<u64> = Set.new(),
+}
+
+priv fn push_unique_bot(mut cands: Vec<u64>, mut seen: Set<u64>, id: u64) {
+    if seen.insert(id) { cands.push(id) }
+}
+
+priv fn add_foreign_bot(mut foreign_set: Map<u64, BranchForeign>, branch: u64, id: u64) {
+    let fset = foreign_set.remove(branch) ?? BranchForeign {}
+    if fset.members.insert(id) {
+        fset.ids.push(id)
+    }
+    foreign_set.insert(branch, move fset)
+}
+
+// Each reached DAG vertex u has a unique bottom selected descendant bot(u)
+// that every selected vertex reaching u covers. Propagating bot(u) (1 id per
+// edge) determines all selected cuts in O(|V| + |E|) reachability checks,
+// while BranchForeign deletes covered foreign representatives on sight.
+priv fn classify_bots(c: Catalog, graph: ForkGraph, joins: Vec<Merge>, labels: Vec<Label>,
+    mut memo: ReachMemo, mut foreign_set: Map<u64, BranchForeign>,
+    cands: [u64], branch: u64) -> (Option<bool>, Option<u64>) {
+    if cands.is_empty() { return (.None, .None) }
+    let a = cands[0]
+    for k in 1..cands.len() {
+        if labels[cands[k]].at.cut < labels[a].at.cut { a = cands[k] }
+    }
+    if cands.len() < 2 { return (.None, .Some(a)) }
+    let b = labels.len()
+    for id in cands {
+        if id != a && !covers_label(c, graph, joins, labels, mut memo, id, a) &&
+            (b == labels.len() || labels[id].at.cut < labels[b].at.cut) {
+            b = id
+        }
+    }
+    if b == labels.len() { return (.None, .Some(a)) }
+    let witness = if labels[a].at.branch != branch { a } else { b }
+    let is_foreign = false
+    if foreign_set.remove(branch) is .Some(fset) {
+        let idx = 0u64
+        while idx < fset.ids.len() {
+            let fid = fset.ids[idx]
+            if fid == witness {
+                idx += 1
+                continue
+            }
+            if covers_label(c, graph, joins, labels, mut memo, fid, witness) {
+                let _ = fset.members.remove(fid)
+                let removed = try fset.ids.swap_remove(idx)
+                assert removed is .Ok(_)
+            } else {
+                is_foreign = true
+                break
+            }
+        }
+        foreign_set.insert(branch, move fset)
+    }
+    (.Some(is_foreign), .Some(a))
+}
+
+priv fn close_common_counted(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> (Vec<SharedCut>, u64, u64) {
+    if roots.is_empty() { return ([], 0, 0) }
+    let graph = build_fork_graph(c, joins, roots)
+    let memo = ReachMemo {}
+    let result: Vec<SharedCut> = []
+    let slots: Map<(u64, u64), u64> = Map.new()
+    let pending: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    for at in roots {
+        let key = (at.branch, at.cut)
+        if slots.contains(key) { continue }
+        slots.insert(key, result.len())
+        result.push(.{ at, foreign: false })
+        pending.insert((at.cut, at.branch))
+    }
+    let next_join_pos: Vec<u64> = Vec.with_capacity(graph.nodes.len())
+    for b_idx in 0..graph.nodes.len() {
+        next_join_pos.push(graph.nodes[b_idx].joins.len())
+    }
+    let birth_scheduled = Vec.filled(graph.nodes.len(), false)
+    let birth_arrivals: Map<(u64, u64), Vec<u64>> = Map.new()
+    let incoming_bots: Map<(u64, u64), Vec<u64>> = Map.new()
+    let cur_bot: Map<u64, u64> = Map.new()
+    let foreign_set: Map<u64, BranchForeign> = Map.new()
+    let labels: Vec<Label> = []
+    let cand_bots: Vec<u64> = []
+    let cand_seen: Set<u64> = Set.new()
+    while pending.pop_last() is .Some((cut, branch)) {
+        let .Some(b_idx) = graph.slots.lookup(branch) else { continue }
+        let event_key = (branch, cut)
+        cand_bots.clear()
+        cand_seen.clear()
+        if cur_bot.lookup(branch) is .Some(own_bot) {
+            push_unique_bot(mut cand_bots, mut cand_seen, own_bot)
+        }
+        if incoming_bots.remove(event_key) is .Some(arr) {
+            for id in arr {
+                push_unique_bot(mut cand_bots, mut cand_seen, id)
+                if labels[id].at.branch != branch {
+                    add_foreign_bot(mut foreign_set, branch, id)
+                }
+            }
+        }
+        if birth_arrivals.remove(event_key) is .Some(children) {
+            for child_idx in children {
+                let child_branch = graph.nodes[child_idx].id
+                let child_bot: Option<u64> = if cut < graph.nodes[child_idx].min_cut {
+                    let _ = foreign_set.remove(child_branch)
+                    cur_bot.remove(child_branch)
+                } else {
+                    cur_bot.lookup(child_branch)
+                }
+                if child_bot is .Some(id) {
+                    push_unique_bot(mut cand_bots, mut cand_seen, id)
+                    if labels[id].at.branch != branch {
+                        add_foreign_bot(mut foreign_set, branch, id)
+                    }
+                }
+            }
+        }
+        let (shared, min_bot) = classify_bots(c, graph, joins, labels, mut memo, mut foreign_set, cand_bots, branch)
+        if shared.is_some() || slots.contains(event_key) {
+            let at = Position { branch, cut }
+            if slots.lookup(event_key) is .Some(i) {
+                result[i].foreign = result[i].foreign || (shared ?? false)
+            } else {
+                slots.insert(event_key, result.len())
+                result.push(.{ at, foreign: shared ?? false })
+            }
+            let entry_approval = highest_branch_approval(graph, joins, b_idx, cut)
+            let own_id = labels.len()
+            labels.push(.{ at, branch_idx: b_idx, entry_approval })
+            memo.dead_chains.push(Map.new())
+            memo.min_true_tin.push(Map.new())
+            cur_bot.insert(branch, own_id)
+        } else if min_bot is .Some(a) {
+            cur_bot.insert(branch, a)
+        }
+        if cur_bot.lookup(branch) is .Some(bot_here) {
+            let branch_joins = graph.nodes[b_idx].joins
+            while next_join_pos[b_idx] > 0 && joins[branch_joins[next_join_pos[b_idx] - 1]].version > cut {
+                next_join_pos[b_idx] -= 1
+            }
+            while next_join_pos[b_idx] > 0 && joins[branch_joins[next_join_pos[b_idx] - 1]].version == cut {
+                next_join_pos[b_idx] -= 1
+                let m = joins[branch_joins[next_join_pos[b_idx]]]
+                let dest_key = (m.source.branch, m.source.cut)
+                let arrivals = incoming_bots.remove(dest_key) ?? []
+                arrivals.push(bot_here)
+                incoming_bots.insert(dest_key, move arrivals)
+                pending.insert((m.source.cut, m.source.branch))
+            }
+            if next_join_pos[b_idx] > 0 {
+                let next_ver = joins[branch_joins[next_join_pos[b_idx] - 1]].version
+                pending.insert((next_ver, branch))
+            }
+            if !birth_scheduled[b_idx] && graph.nodes[b_idx].birth is .Some(parent) && parent.branch != branch {
+                birth_scheduled[b_idx] = true
+                if parent.cut < cut {
+                    let parent_key = (parent.branch, parent.cut)
+                    let children = birth_arrivals.remove(parent_key) ?? []
+                    children.push(b_idx)
+                    birth_arrivals.insert(parent_key, move children)
+                    pending.insert((parent.cut, parent.branch))
+                } else {
+                    let parent_key = (parent.branch, parent.cut)
+                    let arrivals = incoming_bots.remove(parent_key) ?? []
+                    arrivals.push(bot_here)
+                    incoming_bots.insert(parent_key, move arrivals)
+                    pending.insert((parent.cut, parent.branch))
+                }
+            }
+        }
+    }
+    (move result, memo.cover_checks, memo.diamond_steps)
+}
+
+priv fn close_common(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> Vec<SharedCut> {
+    let (result, _, _) = close_common_counted(c, joins, roots)
+    move result
 }
 
 // Every view that a present or later fork, snapshot or live branch can start
@@ -128,12 +981,16 @@ priv fn review_history(c: Catalog, floor: u64) -> Vec<SharedCut> {
     let joins = merges(c)
     if joins.is_empty() { return [] }
     let roots: Vec<Position> = []
+    let starts: Map<u64, u64> = Map.new()
     for root in c.live {
         roots.push(.{ branch: root.id, cut: root.cut })
         let at = root.cut
         while at > floor && at != root.id { at = c.nodes[node_index(c, at)].prior }
         roots.push(.{ branch: root.id, cut: at })
-        for m in joins { if m.target == root.id && m.version > at { roots.push(m.source) } }
+        starts.insert(root.id, at)
+    }
+    for m in joins {
+        if starts.get_cloned(m.target) is .Some(at) && m.version > at { roots.push(m.source) }
     }
     for pin in c.pins { roots.push(.{ branch: c.nodes[node_index(c, pin.cut)].branch, cut: pin.cut }) }
     close_common(c, joins, roots)

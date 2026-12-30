@@ -101,6 +101,8 @@ priv fn aggregate_group_with(mut effects: ScalarEffects, data: CatalogData, inpu
     }
     let source = expr.args[0].field.oid
     let numbers: Vec<str> = []
+    let exact = !expr.distinct && (catalog_integer(source) || source == 1700)
+    let total = ExactTotal {}
     let count = 0i64
     let result: Option<str> = .None
     let items: Vec<str> = []
@@ -122,7 +124,11 @@ priv fn aggregate_group_with(mut effects: ScalarEffects, data: CatalogData, inpu
         } else if value is .Some(current) {
             count += 1
             if name == "count" { continue }
-            if name == "sum" || name == "avg" { numbers.push(current.clone()); continue }
+            if name == "sum" || name == "avg" {
+                if exact { let _ = transition(mut total,current,catalog_integer(source))? }
+                else { numbers.push(current.clone()) }
+                continue
+            }
             if result is .Some(prior) {
                 if name == "bool_and" && prior == "f" { continue }
                 if name == "min" || name == "max" {
@@ -135,6 +141,7 @@ priv fn aggregate_group_with(mut effects: ScalarEffects, data: CatalogData, inpu
     }
     if name == "count" { return .Some("$count") }
     if name == "sum" || name == "avg" {
+        if exact { return exact_result(total,count,name == "avg")? }
         if numbers.is_empty() { return .None }
         if expr.distinct { sort_values(source, mut numbers)? }
         return .Some(sum_values(source, numbers, name == "avg")?)
@@ -150,6 +157,68 @@ priv fn contains_aggregate(expr: Scalar) -> bool {
     if expr.op is .Aggregate(_, _) || expr.op is .Grouping { return true }
     if expr.op is .Subquery(_, _) || expr.op is .Exists(_) || expr.op is .Window(_) { return false }
     for arg in expr.args { if contains_aggregate(arg) { return true } }
+    false
+}
+
+priv fn scan_aggregate_levels(expr: Scalar, target_level: u64, sublink_offset: u64, mut found_target: bool) -> bool {
+    if expr.op is .Input(_) {
+        if expr.level >= sublink_offset && expr.level < sublink_offset + target_level { return false }
+        if expr.level == sublink_offset + target_level { found_target = true }
+        return true
+    }
+    if expr.op is .Membership(_) {
+        if !expr.args.is_empty() && !scan_aggregate_levels(expr.args[0], target_level, sublink_offset, mut found_target) {
+            return false
+        }
+        for b in expr.sublink_bindings {
+            if !scan_aggregate_levels(b, target_level, sublink_offset + 1, mut found_target) { return false }
+        }
+        return true
+    }
+    let next_offset = if expr.op is .Subquery(_, _) || expr.op is .Exists(_) {
+        sublink_offset + 1
+    } else { sublink_offset }
+    for arg in expr.args {
+        if !scan_aggregate_levels(arg, target_level, next_offset, mut found_target) { return false }
+    }
+    true
+}
+
+priv fn has_sublink_outer_input(expr: Scalar, min_level: u64) -> bool {
+    if expr.op is .Input(_) { return expr.level >= min_level }
+    if expr.op is .Membership(_) {
+        if !expr.args.is_empty() && has_sublink_outer_input(expr.args[0], min_level) { return true }
+        for b in expr.sublink_bindings {
+            if has_sublink_outer_input(b, min_level + 1) { return true }
+        }
+        return false
+    }
+    let next = if expr.op is .Subquery(_, _) || expr.op is .Exists(_) { min_level + 1 } else { min_level }
+    for arg in expr.args {
+        if has_sublink_outer_input(arg, next) { return true }
+    }
+    false
+}
+
+priv fn bound_has_outer_aggregate(expr: Scalar, sublink_depth: u64 = 0) -> bool {
+    if expr.op is .OuterAggregate(_) { return sublink_depth == 0 }
+    if expr.op is .Aggregate(_, _) || expr.op is .Grouping {
+        return if sublink_depth == 0 { true } else { outer_arguments(expr, sublink_depth) }
+    }
+    if expr.op is .Window(_) { return false }
+    if expr.op is .Membership(_) {
+        if !expr.args.is_empty() && bound_has_outer_aggregate(expr.args[0], sublink_depth) { return true }
+        for b in expr.sublink_bindings {
+            if bound_has_outer_aggregate(b, sublink_depth + 1) { return true }
+        }
+        return false
+    }
+    let next = if expr.op is .Subquery(_, _) || expr.op is .Exists(_) {
+        sublink_depth + 1
+    } else { sublink_depth }
+    for arg in expr.args {
+        if bound_has_outer_aggregate(arg, next) { return true }
+    }
     false
 }
 
@@ -211,7 +280,8 @@ priv fn validate_group(columns: [CatalogColumn], keys: [Scalar], sets: [Vec<Scal
     }
     // A subquery owns a different input layout. Resolving its aggregate
     // arguments here would treat its outer slots as local group columns.
-    if expr.op is .Subquery(_, _) || expr.op is .Exists(_) { fail NotFound {} }
+    if expr.op is .Subquery(_, _) || expr.op is .Exists(_) ||
+        (expr.op is .Membership(_) && (for b in expr.sublink_bindings { if has_sublink_outer_input(b, 1) { break true } } else { false })) { fail NotFound {} }
     for arg in expr.args { validate_group(columns, keys, sets, arg)? }
 }
 
@@ -307,15 +377,48 @@ priv fn catalog_groups_with(mut effects: ScalarEffects, data: CatalogData, input
             emit_groups(mut effects, data, input, values, filters, keys, active, having, prior_settings, mut output, windows, mut grouped)?
         }
     }
+    let win_layouts: Vec<WindowLayout> = []
     for i in 0..values.len {
         if values[i].op is .Window(over) {
             let expr = values[i]
             let name = expr.args[0].field.name
             if name != "row_number" && name != "rank" && name != "dense_rank" { fail NotFound {} }
-            window_column(data, grouped, expr, over, mut output, .Some(i), keys, sets)?
+            window_column(mut effects, mut win_layouts, data, grouped, expr, over, mut output, .Some(i), keys, sets)?
         }
     }
     effects.settings.truncate(prior_settings)
+}
+
+priv struct GroupTransition { total: ExactTotal = .{}, count: i64 = 0, best: Option<str> = .None }
+
+// Only simple, total arguments can move into the grouping scan. Leave
+// ordered, distinct, floating and filtered inputs in their original order.
+priv fn direct_group(values: [Scalar]) -> bool {
+    let found = false
+    for expr in values {
+        if expr.op is .Input(_) { continue }
+        let .Aggregate(_,order) = expr.op else { return false }
+        if expr.filtered || !order.is_empty() || !prefix_aggregate(expr) { return false }
+        found = true
+    }
+    found
+}
+
+priv fn group_step(mut state: GroupTransition, expr: Scalar, value: Option<str>) fails { NotFound, Diagnostic } {
+    let .Some(text) = value else { return }
+    let name = expr.field.name
+    let oid = expr.args[0].field.oid
+    state.count += 1
+    if name == "sum" || name == "avg" { let _ = transition(mut state.total,text,catalog_integer(oid))? }
+    else if name == "min" || name == "max" {
+        if state.best.is_none() || better_extreme(oid,name,text,state.best.clone() ?? "")? { state.best = .Some(text.clone()) }
+    }
+}
+
+priv fn group_result(state: GroupTransition, name: str) -> Option<str> fails { Diagnostic } {
+    if name == "count" { return .Some("${state.count}") }
+    if name == "min" || name == "max" { return state.best.clone() }
+    exact_result(state.total,state.count,name == "avg")?
 }
 
 priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar, keys: [Scalar],
@@ -324,6 +427,8 @@ priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: Catalo
     let slots: Map<Vec<u8>, u64> = Map.new()
     let groups: Vec<Vec<u64>> = []
     let group_cells: Vec<Vec<Option<str>>> = []
+    let direct = having.is_none() && direct_group(values)
+    let states: Vec<Vec<GroupTransition>> = []
     let consumed = prior_settings
     for i in 0..input.rows.len() {
         effects.row += 1
@@ -342,10 +447,19 @@ priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: Catalo
         let slot = slots.get_cloned(key) ?? groups.len()
         if slot == groups.len() {
             slots.insert(key, slot)
-            groups.push([])
+            groups.push([i])
             group_cells.push(move active_vals)
+        } else if !direct {
+            groups[slot].push(i)
         }
-        groups[slot].push(i)
+        if direct {
+            if slot == states.len() { states.push(Vec.filled(values.len, GroupTransition {})) }
+            for j in 0..values.len {
+                if !(values[j].op is .Aggregate(_,_)) { continue }
+                let value = eval_target(mut effects,data,input.columns,row,values[j].args[0])?
+                group_step(mut states[slot][j],values[j],value)?
+            }
+        }
     }
     while consumed < effects.settings.len() {
         output.lead_settings.push(effects.settings[consumed].clone())
@@ -354,6 +468,7 @@ priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: Catalo
     if active.len == 0 && groups.is_empty() {
         groups.push([])
         group_cells.push([])
+        if direct { states.push(Vec.filled(values.len, GroupTransition {})) }
     }
     for g_idx in 0..groups.len() {
         let group = groups[g_idx]
@@ -377,6 +492,10 @@ priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: Catalo
         let row: Vec<Option<str>> = []
         for expr in values {
             if expr.op is .Window(_) { row.push(.None); continue }
+            if direct && expr.op is .Aggregate(name,_) {
+                row.push(group_result(states[g_idx][row.len()],name)?)
+                continue
+            }
             let bound = group_expression_with(mut effects, data, input, group, keys, active, cells, expr)?
             row.push(eval_target(mut effects, data, [], [], bound)?)
         }
@@ -415,10 +534,12 @@ priv fn group_expression_with(mut effects: ScalarEffects, data: CatalogData, inp
         return scalar("",23,.Some("$mask"))
     }
     if expr.op is .OuterAggregate(query) {
-        let cell = aggregate_group_with(mut effects, data, input, members, expr.args[0])?
-        let count = inner_cardinality(data,query)?
+        let resolved = group_expression_with(mut effects, data, input, members, keys, active, active_cells, expr.args[0])?
+        let count = inner_cardinality(data, query)?
         if count > 1 { fail Diagnostic { code: "21000" } }
-        return scalar("",expr.field.oid,if count == 0 { .None } else { cell })
+        if count == 0 { return scalar("", expr.field.oid, .None) }
+        let cell = eval_target(mut effects, data, [], [], resolved)?
+        return scalar("", expr.field.oid, cell)
     }
     if grouped {
         for a_idx in 0..active.len {
@@ -482,26 +603,42 @@ priv fn sum_values(oid: u64, values: [str], average: bool) -> str fails { Diagno
         }
         return float_output(if average { total / values.len.to_f64() } else { total }, if single { 700 } else { 701 })?
     }
-    let total = Decimal {}
-    for text in values { total = decimal_add(move total, decimal_input(text)?) }
-    let sum = decimal_output(total)?
-    if average { decimal_math(sum, "${values.len}", "/")? } else { sum }
+    let total = ExactTotal {}
+    for text in values { let _ = transition(mut total,text,catalog_integer(oid))? }
+    exact_result(total,values.len.to_i64(),average)? ?? "0"
 }
 
 // The aggregate belongs to the nearest scope which supplies a variable.
 // Constants do not determine the level of an aggregate.
-priv fn outer_arguments(expr: Scalar) -> bool {
-    let found = false
+priv fn outer_arguments(expr: Scalar, target_level: u64 = 1) -> bool {
+    let found_target = false
     for arg in expr.args {
-        if arg.op is .Input(_) {
-            if arg.level != 1 { return false }
-            found = true
-        } else if !(arg.op is .Literal) {
-            if !outer_arguments(arg) { return false }
-            found = true
-        }
+        if !scan_aggregate_levels(arg, target_level, 0, mut found_target) { return false }
     }
-    found
+    found_target
+}
+
+priv fn outer_aggregate_expr_part(expr: Scalar, mut has_agg: bool) -> bool {
+    if expr.op is .Aggregate(_, _) {
+        if !outer_arguments(expr) { return false }
+        has_agg = true
+        return true
+    }
+    if expr.op is .Literal || expr.op is .Parameter(_) { return true }
+    if expr.op is .Input(_) { return expr.level == 1 }
+    if expr.op is .Window(_) || expr.op is .Grouping || expr.op is .Subquery(_, _) ||
+        expr.op is .Exists(_) || expr.op is .Membership(_) || expr.op is .Unavailable {
+        return false
+    }
+    for arg in expr.args {
+        if !outer_aggregate_expr_part(arg, mut has_agg) { return false }
+    }
+    true
+}
+
+priv fn outer_aggregate_expr(expr: Scalar) -> bool {
+    let has_agg = false
+    outer_aggregate_expr_part(expr, mut has_agg) && has_agg
 }
 
 priv fn inner_cardinality(data: CatalogData, query: std.json.Value) -> u64 fails { NotFound,Diagnostic } {

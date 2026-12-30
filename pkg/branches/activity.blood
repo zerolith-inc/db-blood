@@ -44,14 +44,14 @@ priv fn management_event(db: Database, item: Receipt) -> Option<Activity> fails 
             (if target is .Snapshot(_) { .IssueSnapshot } else { .Issue }, target.id(), .None),
         .Withdrawn => {
             let .RevokeCredential(id) = item.action else { fail .Corrupt }
-            let .Some((_, _, target)) = credential(db.catalog.receipts, id) else { fail .Corrupt }
+            let .Some((_, _, target)) = credential(db.catalog, id) else { fail .Corrupt }
             (if target is .Snapshot(_) { .RevokeSnapshotCredential } else { .RevokeCredential }, target.id(), .None)
         },
         .Granted | .Revoked => {
             let target = match item.action {
                 .Grant(g) => g.target,
                 .RevokeGrant(id) => {
-                    let .Some(g) = issued(db.catalog.receipts, id) else { fail .Corrupt }
+                    let .Some(g) = issued(db.catalog, id) else { fail .Corrupt }
                     g.target
                 },
                 _ => fail .Corrupt,
@@ -96,7 +96,7 @@ priv fn management_event(db: Database, item: Receipt) -> Option<Activity> fails 
         .Missing | .Protected | .Expired | .Occupied => return .None,
     }
     .Some(.{ database: db.database, version: item.version, time: db.catalog.times[item.version],
-        actor: item.actor.clone(), operation, target, source, scope: scope_of(db.catalog.receipts, target)?,
+        actor: item.actor.clone(), operation, target, source, scope: indexed_scope(db.catalog, target)?,
         request_id: if valid_request_id(item.request_id) { .Some(item.request_id.clone()) } else { .None } })
 }
 
@@ -107,26 +107,77 @@ pub fn Database.observe_activity(mut db: Database, now: u64)
     observe_selector(mut db, now, .Time(now))?
 }
 
+pub fn Database.activity_cut(mut db: Database, now: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    db.observe_activity(now)?
+    db.catalog.version
+}
+
+// One offset per version, including checkpoints, rejected requests and
+// raw writes. Keep only references to visible events in the merged stream.
+priv fn visible_event(item: Receipt) -> bool {
+    match item.outcome {
+        .Recorded => if item.action is .Work(w) { publishes(w) } else { false },
+        .Missing | .Protected | .Expired | .Occupied => false,
+        _ => true,
+    }
+}
+
+priv fn track_activity(mut c: Catalog, version: u64) {
+    if !c.writes.is_empty() && c.writes[c.writes.len() - 1].version == version {
+        c.index.activity.push((true, c.writes.len() - 1))
+    } else if c.index.by_version.get_cloned(version) is .Some(i) && visible_event(c.receipts[i]) {
+        c.index.activity.push((false, i))
+    }
+    c.index.offsets.push(c.index.activity.len())
+}
+
+priv fn rebuild_activity(mut c: Catalog) {
+    c.index.activity.clear()
+    c.index.offsets.clear()
+    let w = 0u64
+    for version in 0..c.times.len() {
+        if w < c.writes.len() && c.writes[w].version == version {
+            c.index.activity.push((true, w))
+            w += 1
+        } else if c.index.by_version.get_cloned(version) is .Some(i) && visible_event(c.receipts[i]) {
+            c.index.activity.push((false, i))
+        }
+        c.index.offsets.push(c.index.activity.len())
+    }
+}
+
+priv fn observe_time(mut db: Database, now: u64) {
+    db.observed = now
+    let start = oldest(now)
+    while db.activity_floor < db.catalog.times.len() && db.catalog.times[db.activity_floor] < start {
+        db.activity_floor += 1
+    }
+}
+
+pub fn Database.cached_activity(db: Database, after: u64, limit: u64) -> Vec<Activity> fails { Error } {
+    ready(db)?
+    let c = db.catalog
+    if after >= c.version { return [] }
+    let begin = std.num.max(after, std.u64.saturating_sub(db.activity_floor, 1))
+    let i = c.index.offsets[begin]
+    let page: Vec<Activity> = []
+    while page.len() < limit && i < c.index.activity.len() {
+        let (write, j) = c.index.activity[i]
+        if write {
+            let w = c.writes[j]
+            page.push(.{ database: db.database, version: w.version, time: c.times[w.version],
+                target: w.branch, scope: indexed_scope(c, w.branch)?, actor: w.actor.clone(), operation: .Write })
+        } else if management_event(db, c.receipts[j])? is .Some(event) { page.push(event) }
+        i += 1
+    }
+    page
+}
+
 // Both streams are already ordered by the same database version. Seek to
 // the inclusive retention boundary and merge only the requested page.
 pub fn Database.activity(mut db: Database, now: u64, after: u64, limit: u64) -> Vec<Activity>
     needs { std.sys.Fs, commit.Events } fails { Error } {
     db.observe_activity(now)?
-    let start = oldest(db.observed)
-    let c = db.catalog
-    let i = c.writes.view_of().partition_point { w => w.version <= after || c.times[w.version] < start }
-    let j = c.receipts.view_of().partition_point { r => r.version <= after || c.times[r.version] < start }
-    let page: Vec<Activity> = []
-    while page.len() < limit && (i < c.writes.len() || j < c.receipts.len()) {
-        if j == c.receipts.len() || (i < c.writes.len() && c.writes[i].version < c.receipts[j].version) {
-            let w = c.writes[i]
-            page.push(.{ database: db.database, version: w.version, time: c.times[w.version],
-                target: w.branch, scope: scope_of(c.receipts, w.branch)?, actor: w.actor.clone(), operation: .Write })
-            i += 1
-        } else {
-            if management_event(db, c.receipts[j])? is .Some(event) { page.push(event) }
-            j += 1
-        }
-    }
-    page
+    db.cached_activity(after, limit)?
 }

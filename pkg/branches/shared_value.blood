@@ -39,42 +39,58 @@ priv fn shared_suffix(old: [u8], data: [u8], prefix: u64) -> Option<u64> {
     .Some(suffix)
 }
 
+priv fn plan_shared_span(c: Catalog, branch: u64, row: u64, key: Vec<u8>, data: Vec<u8>) -> Option<Span> fails { Error } {
+    if data.len() < MIN_SHARED { return .None }
+    let cut = c.live[live_root(c, branch)?].cut
+    let .Some(hit) = revision(c, cut, key) else { return .None }
+    let prior = shared_span(c.nodes[hit.node], hit.row)
+    let source = if prior is .Some(s) { s.source } else { hit }
+    let node = c.nodes[source.node]
+    // Checkpoints externalize every wide value. Start a fresh literal
+    // in this WAL generation, never depend on an unchecked cold run.
+    let .Some(old) = node.changes[source.row].value else { return .None }
+    let prefix = std.bytes.common_prefix_len(old, data)
+    let span = Span { row, id: node.id, source, prefix, suffix: 0, crc: 0 }
+    if shared_suffix(old, data, prefix) is .Some(suffix) {
+        span.suffix = suffix
+    } else {
+        // Place each window at the first uncovered difference. Slide
+        // the second back if fewer than WINDOW bytes remain.
+        if old.len() != data.len() || data.len() < MIN_SHARED + 2 * WINDOW ||
+            data.len() - prefix <= 2 * WINDOW { return .None }
+        let start = prefix + WINDOW
+        let gap = std.bytes.common_prefix_len(old.view_of()[start..], data.view_of()[start..])
+        let second = std.num.min(start + gap, data.len() - WINDOW)
+        let end = second + WINDOW
+        if second == start || !std.bytes.eq(old.view_of()[end..], data.view_of()[end..]) { return .None }
+        span.middle = second - start
+        span.suffix = data.len() - end
+    }
+    span.crc = if prior is .Some(s) { s.crc } else { std.hash.crc32c(old) }
+    .Some(span)
+}
+
+priv fn shared_encoded_len(c: Catalog, branch: u64, key: Vec<u8>, data: Vec<u8>) -> u64 {
+    let .Ok(.Some(span)) = try plan_shared_span(c, branch, 0, key, data) else { return data.len() }
+    if span.middle > 0 { 28 + 2 * WINDOW } else { 24 + (data.len() - span.prefix - span.suffix) }
+}
+
 priv fn share_values(c: Catalog, branch: u64, mut changes: Vec<types.Change>) -> Vec<Span> fails { Error } {
     let spans: Vec<Span> = []
     for i in 0..changes.len() {
         let .Some(data) = changes[i].value else { continue }
-        if data.len() < MIN_SHARED { continue }
-        let cut = c.live[live_root(c, branch)?].cut
-        let .Some(hit) = revision(c, cut, changes[i].key) else { continue }
-        let prior = shared_span(c.nodes[hit.node], hit.row)
-        let source = if prior is .Some(s) { s.source } else { hit }
-        let node = c.nodes[source.node]
-        // Checkpoints externalize every wide value. Start a fresh literal
-        // in this WAL generation, never depend on an unchecked cold run.
-        let .Some(old) = node.changes[source.row].value else { continue }
-        let prefix = std.bytes.common_prefix_len(old, data)
-        let span = Span { row: i, id: node.id, source, prefix, suffix: 0, crc: 0 }
-        let literal = if shared_suffix(old, data, prefix) is .Some(suffix) {
-            span.suffix = suffix
-            data.view_of()[prefix..data.len() - suffix].to_vec()
+        let .Some(span) = plan_shared_span(c, branch, i, changes[i].key, data)? else { continue }
+        let literal = if span.middle == 0 {
+            data.view_of()[span.prefix..data.len() - span.suffix].to_vec()
         } else {
-            // Place each window at the first uncovered difference. Slide
-            // the second back if fewer than WINDOW bytes remain.
-            if old.len() != data.len() || data.len() < MIN_SHARED + 2 * WINDOW ||
-                data.len() - prefix <= 2 * WINDOW { continue }
-            let start = prefix + WINDOW
-            let gap = std.bytes.common_prefix_len(old.view_of()[start..], data.view_of()[start..])
-            let second = std.num.min(start + gap, data.len() - WINDOW)
+            let start = span.prefix + WINDOW
+            let second = start + span.middle
             let end = second + WINDOW
-            if second == start || !std.bytes.eq(old.view_of()[end..], data.view_of()[end..]) { continue }
-            span.middle = second - start
-            span.suffix = data.len() - end
             let pair = Vec.with_capacity_u8(2 * WINDOW)
-            pair.push_bytes(data.view_of()[prefix..start])
+            pair.push_bytes(data.view_of()[span.prefix..start])
             pair.push_bytes(data.view_of()[second..end])
             move pair
         }
-        span.crc = if prior is .Some(s) { s.crc } else { std.hash.crc32c(old) }
         spans.push(span)
         changes[i].value = .Some(move literal)
     }

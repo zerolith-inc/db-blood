@@ -1,0 +1,385 @@
+namespace executor
+
+priv fn open_dml_engine() -> (transactions.Engine, Session)
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    std.sys.Fs.make_dir_all("data")?
+    (open_engine("data", .Create)?, Session.new(0))
+}
+
+priv fn assert_no_heap_scans(mut e: transactions.Engine, heap: keys.Group) needs { std.r#test.Asserts } {
+    for span in e.take_scans() { assert span.lower != heap.lower }
+}
+
+priv fn count_group_scans(mut e: transactions.Engine, heap: keys.Group, group: keys.Group) -> u64
+    needs { std.r#test.Asserts } {
+    let hits = 0u64
+    for span in e.take_scans() {
+        assert span.lower != heap.lower
+        if span.lower == group.lower && span.upper == group.upper { hits += 1 }
+    }
+    hits
+}
+
+priv fn exec_live(mut s: Session, mut e: transactions.Engine, sql: str)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let _ = s.query_live(mut e, sql)?
+}
+
+priv fn assert_cmd_live(mut s: Session, mut e: transactions.Engine, sql: str, tag: str)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    assert s.query_live(mut e, sql)?.results == [.Command(tag.clone())]
+}
+
+priv fn assert_rows_live(mut s: Session, mut e: transactions.Engine, sql: str, exp: Vec<Vec<Option<str>>>)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    assert s.query_live(mut e, sql)?.results[0] is .Rows { rows, .. } && rows == exp
+}
+
+priv fn assert_err_code(mut s: Session, mut e: transactions.Engine, sql: str, code: str)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    assert failures(s.query_live(mut e, sql)?) == [code.clone()]
+}
+
+priv fn assert_fetch_heap(mut s: Session, mut e: transactions.Engine, sql: str, tag: str, col: str, oid: u64, rows: Vec<Vec<Option<str>>>)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    assert s.query_live(mut e, sql)?.results == [.Rows { tag: tag.clone(), fields: [.{ name: col.clone(), oid }], rows: rows.clone(), path: .Heap }]
+}
+
+@tag("native")
+test "wave5 joined writes and one-row locking Execute visit a source snapshot once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        let (e, s) = open_dml_engine()?
+        defer transactions.Engine.close(move e)
+        let _ = s.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, v int); CREATE TABLE u(id int, v int); INSERT INTO t SELECT g, 0 FROM generate_series(1, 600) g; INSERT INTO u SELECT g, g * 2 FROM generate_series(1, 600) g")?
+        assert_cmd_live(mut s, mut e, "UPDATE t SET v=u.id FROM u WHERE t.id=u.id", "UPDATE 600")?
+        for (sql, check_scans, check_right) in [
+            ("SELECT v FROM t ORDER BY id FOR UPDATE", true, false),
+            ("SELECT v FROM t ORDER BY id FOR SHARE SKIP LOCKED", true, false),
+            ("SELECT t.v FROM t JOIN u ON t.id = u.id ORDER BY t.id FOR UPDATE", false, true),
+        ] {
+            exec_live(mut s, mut e, "BEGIN")?
+            let _ = s.parse_live(mut e, sql)?
+            let _ = s.resolve_live(mut e, .Some(0))?
+            if check_scans { e.trace_scans() }
+            for i in 1..601 {
+                let page = s.execute_live(mut e, 1)?
+                assert page.suspended && page.results[0] is .Rows { rows, .. } && rows == [[.Some("$i")]]
+                if i < 600 {
+                    assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) && pend.fetch.candidates.len() == 600 &&
+                        (!check_right || pend.fetch.join_right_ids.len() == 600) && pend.fetch.locked_emitted == i
+                } else { assert s.portals.get_view("") is .Some(p) && p.execution is .Finished }
+            }
+            assert !s.execute_live(mut e, 1)?.suspended && (!check_scans || e.take_scans().len() == 1) && s.sync_live(mut e)? == .InTrans
+            exec_live(mut s, mut e, "COMMIT")?
+        }
+        assert_cmd_live(mut s, mut e, "DELETE FROM t USING u WHERE t.id=u.id", "DELETE 600")?
+    }
+}
+
+@tag("native")
+test "wave5 indexed writes deferred unique merge casts composite fks cursors and locking portals" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        let (e, s) = open_dml_engine()?
+        defer transactions.Engine.close(move e)
+        let _ = s.query_live(mut e, "CREATE TABLE t_ix(id int PRIMARY KEY, ver int, k int); CREATE INDEX ix ON t_ix(k); INSERT INTO t_ix VALUES(1,0,3),(2,0,4)")?
+        let heap = catalog.heap_group("t_ix")?
+        let input = BindInputs { count: 2, values: [.{ format: 0, bytes: .Some(['1']) }, .{ format: 0, bytes: .Some(['0']) }] }
+        let _ = s.parse_live(mut e, r"UPDATE t_ix SET ver=1 WHERE id=$1 AND ver=$2", [], "w")?
+        for count in [1u64, 0] {
+            let _ = s.resolve_live(mut e, .Some(0), input, "w")?
+            e.trace_scans()
+            assert s.execute_live(mut e)?.results == [.Command("UPDATE $count")]
+            assert_no_heap_scans(mut e, heap)
+            let _ = s.sync_live(mut e)?
+        }
+        let group = catalog.index_group("t_ix","ix",.Int4,.Int4(4))?
+        for sql in ["UPDATE t_ix SET ver=2 WHERE k=4", "DELETE FROM t_ix WHERE ver=0 AND k=4", "DELETE FROM t_ix WHERE k=4"] {
+            e.trace_scans()
+            assert s.query_live(mut e, sql)?.results[0] is .Command(_)
+            assert count_group_scans(mut e, heap, group) == 1
+        }
+        assert s.query_live(mut e, "SELECT * FROM t_ix")?.results[0] is .Rows { rows: r_ix, .. } && r_ix == [[.Some("1"),.Some("1"),.Some("3")]]
+
+        assert s.query_live(mut e, "CREATE TABLE t_du(id int PRIMARY KEY, k int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int); INSERT INTO t_du VALUES(1,1,0),(2,2,0)")?.results.len() == 2
+        let du_heap = catalog.heap_group("t_du")?
+        let _ = s.query_live(mut e, "BEGIN; UPDATE t_du SET v=5")?
+        assert s.settings.refs.pending.is_empty()
+        e.trace_scans()
+        for i in 3..20 {
+            assert_cmd_live(mut s, mut e, "UPDATE t_du SET k=$i WHERE id=1", "UPDATE 1")?
+            assert s.settings.refs.pending.is_empty()
+        }
+        assert_no_heap_scans(mut e, du_heap)
+        assert s.query_live(mut e, "INSERT INTO t_du VALUES(3,2,0); UPDATE t_du SET k=30 WHERE id=3")?.results.len() == 2
+        assert s.settings.refs.pending.len() == 1 && s.settings.refs.queued.len() == 1
+        let _ = s.query_live(mut e, "SAVEPOINT sp; INSERT INTO t_du VALUES(4,30,0); ROLLBACK TO sp")?
+        assert s.settings.refs.pending.len() == 1 && s.settings.refs.queued.len() == 1
+        e.trace_scans()
+        assert_cmd_live(mut s, mut e, "SET CONSTRAINTS ALL IMMEDIATE", "SET CONSTRAINTS")?
+        assert_no_heap_scans(mut e, du_heap)
+        assert s.settings.refs.pending.is_empty() && s.settings.refs.queued.is_empty()
+        let _ = s.query_live(mut e, "SET CONSTRAINTS ALL DEFERRED; UPDATE t_du SET k=2 WHERE id=1")?
+        assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        for key in ["PRIMARY KEY", "UNIQUE"] {
+            exec_live(mut s, mut e, "CREATE TABLE t_m(a int,b int,v int,$key(a,b)); INSERT INTO t_m VALUES(1,2,0),(1,3,0)")?
+            let m_heap = catalog.heap_group("t_m")?
+            e.trace_scans()
+            assert_cmd_live(mut s, mut e, "MERGE INTO t_m USING (VALUES (2,1),(4,1)) s(b,a) ON t_m.b=s.b AND t_m.a=s.a WHEN MATCHED THEN UPDATE SET v=1 WHEN NOT MATCHED THEN INSERT VALUES(s.a,s.b,2)", "MERGE 2")?
+            assert_no_heap_scans(mut e, m_heap)
+            assert_err_code(mut s, mut e, "MERGE INTO t_m USING (VALUES (2,1,10),(2,1,20)) s(b,a,w) ON t_m.b=s.b AND t_m.a=s.a WHEN MATCHED THEN UPDATE SET v=s.w", "21000")?
+            assert_rows_live(mut s, mut e, "SELECT v FROM t_m WHERE a=1 AND b=2", [[.Some("1")]])?
+            assert_cmd_live(mut s, mut e, "MERGE INTO t_m USING (VALUES (2,1,10),(2,1,20)) s(b,a,w) ON t_m.b=s.b AND t_m.a=s.a WHEN MATCHED AND s.w > 15 THEN UPDATE SET v=s.w", "MERGE 1")?
+            assert_rows_live(mut s, mut e, "SELECT v FROM t_m WHERE a=1 AND b=2", [[.Some("20")]])?
+            exec_live(mut s, mut e, "DROP TABLE t_m")?
+        }
+        exec_live(mut s, mut e, "CREATE TABLE t_sm(a smallint PRIMARY KEY, v int); INSERT INTO t_sm VALUES (7, 0)")?
+        e.trace_scans()
+        assert_cmd_live(mut s, mut e, "MERGE INTO t_sm USING (VALUES (7), (100000)) s(a) ON t_sm.a = s.a WHEN MATCHED THEN UPDATE SET v = 9", "MERGE 1")?
+        assert_no_heap_scans(mut e, catalog.heap_group("t_sm")?)
+        assert_rows_live(mut s, mut e, "SELECT v FROM t_sm WHERE a = 7", [[.Some("9")]])?
+
+        let _ = s.query_live(mut e, "CREATE TABLE t_cp(k int,v int)")?
+        let _ = s.parse_live(mut e, r"INSERT INTO t_cp VALUES ($1::int4,$2::int4),($3::int4,$4::int4),($2::int4,$1::int4)")?
+        let cp_in = BindInputs { count: 4, values: [
+            .{ format: 0, bytes: .Some(['1']) }, .{ format: 0, bytes: .Some(['2']) },
+            .{ format: 0, bytes: .Some(['3']) }, .{ format: 0, bytes: .Some(['4']) },
+        ] }
+        let _ = s.resolve_live(mut e, .Some(0), cp_in)?
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 3")]
+        let _ = s.sync_live(mut e)?
+        let stream = CopyStream { format: .{ kind: .Binary }, names: ["i","b"], types: [23,20], typed_integers: true }
+        let bytes = copy_signature()
+        bytes.push_u64_be(0)
+        bytes.push_u16_be(2)
+        bytes.push_u32_be(4)
+        bytes.push_u32_be(7)
+        bytes.push_u32_be(8)
+        bytes.push_u64_be(std.u64.MAX)
+        feed_copy(mut stream, bytes, true, 0)
+        assert stream.error.is_none() && stream.rows == [[.Integer(7),.Integer(-1)]]
+
+        assert s.query_live(mut e, "CREATE TABLE p(tenant int,id int,PRIMARY KEY(id,tenant)); CREATE TABLE c(t int,k int,FOREIGN KEY(t,k) REFERENCES p(tenant,id) ON UPDATE CASCADE ON DELETE CASCADE); CREATE INDEX ct ON c(t); INSERT INTO p VALUES (1,1),(1,2),(1,3),(2,1)")?.results.len() == 4
+        e.trace_scans()
+        assert_cmd_live(mut s, mut e, "INSERT INTO c VALUES (1,1),(1,2),(1,3),(1,1),(2,1)", "INSERT 0 5")?
+        let reads = 0u64
+        for span in e.take_scans() { if span.lower == catalog.definitions("p")?.lower { reads += 1 } }
+        assert reads == 1
+        assert s.query_live(mut e, "UPDATE p SET id=id+10 WHERE tenant=1; DELETE FROM p WHERE tenant=1")?.results == [.Command("UPDATE 3"), .Command("DELETE 3")]
+        assert s.query_live(mut e, "SELECT * FROM c")?.results[0] is .Rows { rows: fkr, .. } && fkr == [[.Some("2"),.Some("1")]]
+
+        let peer = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t_cs(k int); INSERT INTO t_cs VALUES(1),(2),(3),(4); DELETE FROM t_cs WHERE k=2")?
+        e.trace_scans()
+        assert s.query_live(mut e, "BEGIN; DECLARE c NO SCROLL CURSOR FOR SELECT k FROM t_cs")?.results.len() == 2
+        assert_no_heap_scans(mut e, catalog.heap_group("t_cs")?)
+        assert s.cursors.get_view("c") is .Some(cursor) && cursor.scan.is_some() && cursor.rows.is_empty()
+        assert_cmd_live(mut peer, mut e, "UPDATE t_cs SET k=9", "UPDATE 3")?
+        assert s.query_live(mut e, "FETCH NEXT FROM c")?.results[0] is .Rows { rows: cr1, .. } && cr1 == [[.Some("1")]]
+        assert s.query_live(mut e, "FETCH 0 FROM c")?.results[0] is .Rows { rows: cr0, .. } && cr0 == [[.Some("1")]]
+        assert s.query_live(mut e, "SAVEPOINT a; MOVE 1 FROM c; ROLLBACK TO a")?.results[1] == .Command("MOVE 1")
+        assert s.query_live(mut e, "FETCH ALL FROM c")?.results[0] is .Rows { rows: cra, .. } && cra == [[.Some("4")]]
+        assert s.query_live(mut e, "CLOSE c; COMMIT")?.results.len() == 2
+
+        let b = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t_lk(id int PRIMARY KEY,v int); INSERT INTO t_lk VALUES(1,1),(2,2),(3,3)")?
+        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.parse_live(mut e, "SELECT v FROM t_lk ORDER BY id FOR UPDATE")?
+        let _ = s.resolve_live(mut e, .Some(0))?
+        assert s.execute_live(mut e, 1)?.results[0] is .Rows { rows: lr1, .. } && lr1 == [[.Some("1")]]
+        assert b.query_live(mut e, "BEGIN; UPDATE t_lk SET v=5 WHERE id=2")?.results[1] == .Command("UPDATE 1")
+        assert s.execute_live(mut e, 1)?.waiting
+        let _ = b.query_live(mut e, "COMMIT")?
+        assert s.resume_live(mut e)?.results[0] is .Rows { rows: lr2, .. } && lr2 == [[.Some("5")]]
+        assert s.execute_live(mut e, 1)?.results[0] is .Rows { rows: lr3, .. } && lr3 == [[.Some("3")]]
+        let _ = s.sync_live(mut e)?
+        let _ = s.query_live(mut e, "ROLLBACK")?
+    }
+}
+
+@tag("native")
+test "wave5 native INSERT SELECT and composite deferred postings honor NULL and transient duplicate keys" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        let (e, s) = open_dml_engine()?
+        defer transactions.Engine.close(move e)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k int,v bigint); INSERT INTO t VALUES(1,2),(3,NULL)")?
+        assert s.query(mut e, 2, "INSERT INTO t(v,k) SELECT k,v FROM t")?.results == [.Command("INSERT 0 2")]
+        assert s.query(mut e, 3, "SELECT * FROM t ORDER BY k")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("1"),.Some("2")],[.Some("2"),.Some("1")],[.Some("3"),.None],[.None,.Some("3")]]
+        let _ = s.query(mut e, 4, "INSERT INTO t VALUES (4,2147483648)")?
+        assert failures(s.query(mut e, 5, "INSERT INTO t(k) SELECT v FROM t")?) == ["22003"]
+        assert only_row(mut e, mut s, "SELECT count(*) FROM t")? == [.Some("5")]
+
+        let _ = s.query(mut e, 6, "CREATE TABLE td(a int,b int,UNIQUE(a,b) DEFERRABLE INITIALLY DEFERRED)")?
+        assert s.query(mut e, 7, "INSERT INTO td VALUES(1,1),(1,2),(1,NULL),(1,NULL)")?.results == [.Command("INSERT 0 4")]
+        assert s.query(mut e, 8, "BEGIN; UPDATE td SET b=3-b WHERE a=1; COMMIT")?.results == [.Command("BEGIN"),.Command("UPDATE 4"),.Command("COMMIT")]
+        let _ = s.query(mut e, 9, "BEGIN; INSERT INTO td VALUES(1,1)")?
+        assert failures(s.query(mut e, 10, "SET CONSTRAINTS ALL IMMEDIATE")?) == ["23505"]
+        let _ = s.query(mut e, 11, "ROLLBACK")?
+    }
+}
+
+test "wave5 direct logical byte counts match v2 frames for moved composite keys and bytea" {
+    let table = catalog.Table { name: "t", indexes: [], primary_tail: [1], columns: [
+        .{ name: "k", kind: .Int4, primary: true }, .{ name: "b", kind: .Bytea, required: true }, .{ name: "v", kind: .TextC },
+    ] }
+    let id = Identity { branch: 7, oid: 16384 }
+    let old: Vec<keys.Value> = [.Int4(4),.Bytea([0,255]),.Null]
+    let changed: Vec<keys.Value> = [.Int4(4),.Bytea([0,1,2]),.Text("猫")]
+    assert logical_size(id,table,1,.Insert,[],old)? == logical_record(id,table,1,.Insert,[],old)?.len()
+    assert logical_size(id,table,1,.Update,old,changed)? == logical_record(id,table,1,.Update,old,changed)?.len()
+    assert logical_size(id,table,1,.Update,old,old)? == logical_record(id,table,1,.Update,old,old)?.len()
+    assert logical_size(id,table,1,.Delete,changed,[])? == logical_record(id,table,1,.Delete,changed,[])?.len()
+}
+
+@tag("native")
+test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-revision auth cache" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        let (e, s) = open_dml_engine()?
+        defer transactions.Engine.close(move e)
+
+        let _ = s.query_live(mut e, "CREATE TABLE cur_stream(k int PRIMARY KEY, v text); INSERT INTO cur_stream SELECT n, 'item-' || n::text FROM generate_series(1, 500) g(n)")?
+        let bump_tx = e.begin(0, .ReadCommitted, false)?
+        e.start(bump_tx, 0)?
+        let high_bytes: Vec<u8> = []
+        high_bytes.push_u64_be(150000)
+        put(mut e, bump_tx, catalog.counter(object_id(mut e, bump_tx, "cur_stream")?), .Some(high_bytes))?
+        e.end_statement(bump_tx)?
+        let _ = e.commit_tx(bump_tx, 0)?
+
+        e.trace_scans()
+        assert s.query_live(mut e, "BEGIN; DECLARE c_where NO SCROLL CURSOR FOR SELECT v FROM cur_stream WHERE v <> 'item-1' AND k >= 2")?.results ==
+            [.Command("BEGIN"), .Command("DECLARE CURSOR")]
+        assert e.take_scans().is_empty()
+        assert_fetch_heap(mut s, mut e, "FETCH 2 FROM c_where", "FETCH 2", "v", 25, [[.Some("item-2")], [.Some("item-3")]])?
+        assert e.take_scans().len() <= 2
+        let _ = s.query_live(mut e, "CLOSE c_where; COMMIT")?
+
+        let _ = s.query_live(mut e, "DELETE FROM cur_stream; INSERT INTO cur_stream VALUES (999999, 'tail')")?
+        e.trace_scans()
+        assert s.query_live(mut e, "BEGIN; DECLARE c_sparse NO SCROLL CURSOR FOR SELECT v FROM cur_stream")?.results ==
+            [.Command("BEGIN"), .Command("DECLARE CURSOR")]
+        assert_fetch_heap(mut s, mut e, "FETCH 1 FROM c_sparse", "FETCH 1", "v", 25, [[.Some("tail")]])?
+        assert e.take_scans().len() == 1
+        let _ = s.query_live(mut e, "CLOSE c_sparse; COMMIT")?
+        let _ = s.query_live(mut e, "DELETE FROM cur_stream; INSERT INTO cur_stream SELECT n, 'item-' || n::text FROM generate_series(1, 500) g(n)")?
+
+        let _ = s.query_live(mut e, "BEGIN; DECLARE c_any NO SCROLL CURSOR FOR SELECT k FROM cur_stream WHERE k = ANY(ARRAY[3, 5, 7, 9, 11, 13, 15, 17, 19])")?
+        assert_fetch_heap(mut s, mut e, "FETCH 2 FROM c_any", "FETCH 2", "k", 23, [[.Some("3")], [.Some("5")]])?
+        assert s.cursors.get_view("c_any") is .Some(ca) && ca.scan is .Some(ca_scan) && !ca_scan.effects.lists.is_empty()
+        let _ = s.query_live(mut e, "CLOSE c_any; COMMIT")?
+
+        let _ = s.query_live(mut e, "BEGIN; DECLARE c_err NO SCROLL CURSOR FOR SELECT k FROM cur_stream WHERE 1 / (2 - k) = 1; SAVEPOINT sp")?
+        assert_fetch_heap(mut s, mut e, "FETCH 1 FROM c_err", "FETCH 1", "k", 23, [[.Some("1")]])?
+        assert failures(s.query_live(mut e, "FETCH 1 FROM c_err")?) == ["22012"]
+        let _ = s.query_live(mut e, "ROLLBACK TO sp")?
+        assert failures(s.query_live(mut e, "FETCH 1 FROM c_err")?) == ["55000"]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        let _ = s.query_live(mut e, "CREATE TABLE cast_target(id int PRIMARY KEY, a int, b varchar(16), c int, d varchar(16))")?
+        let _ = s.parse_live(mut e, r"INSERT INTO cast_target VALUES ($1::int4, $2::int4, $3::varchar, $4::int4, $5::varchar)", [], "many_casts")?
+        let inputs: Vec<pgcodec.Input> = [
+            .{ format: 0, bytes: .Some(std.bytes.of_str("7")) }, .{ format: 0, bytes: .Some(std.bytes.of_str("11")) },
+            .{ format: 0, bytes: .Some(std.bytes.of_str("hello")) }, .{ format: 0, bytes: .Some(std.bytes.of_str("13")) },
+            .{ format: 0, bytes: .Some(std.bytes.of_str("world")) },
+        ]
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 5, values: inputs }, "many_casts", "p_casts")?
+        assert s.execute_live(mut e, 0, "p_casts")?.results == [.Command("INSERT 0 1")]
+        let _ = s.sync_live(mut e)?
+
+        exec_live(mut s, mut e, "CREATE TABLE a1(id int PRIMARY KEY); CREATE TABLE a2(id int PRIMARY KEY); CREATE TABLE a3(id int PRIMARY KEY); INSERT INTO a1 VALUES (1); INSERT INTO a2 VALUES (1); INSERT INTO a3 VALUES (1); CREATE ROLE parent_r; CREATE ROLE child_r; GRANT parent_r TO child_r; GRANT SELECT ON a1 TO parent_r; GRANT SELECT ON a2 TO parent_r; GRANT SELECT ON a3 TO parent_r; SET ROLE child_r")?
+        assert_rows_live(mut s, mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id", [[.Some("1")]])?
+        assert s.decoded.auth.len() == 1 && s.decoded.auth[0].usage_roles.contains("child_r")
+        exec_live(mut s, mut e, "RESET ROLE; REVOKE SELECT ON a3 FROM parent_r; SET ROLE child_r")?
+        assert_err_code(mut s, mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id", "42501")?
+        exec_live(mut s, mut e, "RESET ROLE; CREATE TABLE def_comp(tenant int, id int, UNIQUE(tenant, id) DEFERRABLE INITIALLY DEFERRED)")?
+        let comp_heap = catalog.heap_group("def_comp")?
+        e.trace_scans()
+        assert s.query_live(mut e, "BEGIN; INSERT INTO def_comp SELECT 1, g FROM generate_series(1, 1500) g")?.results == [.Command("BEGIN"), .Command("INSERT 0 1500")]
+        assert s.settings.refs.pending.is_empty()
+        assert_no_heap_scans(mut e, comp_heap)
+        exec_live(mut s, mut e, "INSERT INTO def_comp VALUES (1, 750)")?
+        assert s.settings.refs.pending.len() == 1
+        assert_err_code(mut s, mut e, "COMMIT", "23505")?
+
+        exec_live(mut s, mut e, "CREATE TABLE dpk(k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, v int); CREATE TABLE dfp(id int PRIMARY KEY); INSERT INTO dfp SELECT g FROM generate_series(1, 40) g; CREATE TABLE dfc(id int PRIMARY KEY, pid int REFERENCES dfp(id) DEFERRABLE INITIALLY DEFERRED); BEGIN; INSERT INTO dfc SELECT g, g FROM generate_series(1, 40) g")?
+        let pk_heap = catalog.heap_group("dpk")?
+        assert s.settings.refs.pending.len() == 40
+        e.trace_scans()
+        for idx in 1..65 { assert_cmd_live(mut s, mut e, "INSERT INTO dpk VALUES ($idx, $idx)", "INSERT 0 1")? }
+        assert s.settings.refs.pending.len() == 40 && s.settings.refs.pending_uniques.is_empty()
+        let pk_p1 = catalog.index_group("dpk", "dpk_pkey", .Int4, .Int4(1))?
+        assert count_group_scans(mut e, pk_heap, pk_p1) == 1
+        for idx in 1..9 {
+            e.trace_scans()
+            assert_cmd_live(mut s, mut e, "INSERT INTO dpk VALUES ($idx, ${idx + 100})", "INSERT 0 1")?
+            assert count_group_scans(mut e, pk_heap, catalog.index_group("dpk", "dpk_pkey", .Int4, .Int4(idx.to_i32()))?) == 1
+            assert_cmd_live(mut s, mut e, "DELETE FROM dpk WHERE k = $idx AND v = ${idx + 100}", "DELETE 1")?
+        }
+        assert s.settings.refs.pending.len() == 41 && s.settings.refs.pending_uniques.len() == 1
+        e.trace_scans()
+        assert_cmd_live(mut s, mut e, "COMMIT", "COMMIT")?
+        assert count_group_scans(mut e, pk_heap, pk_p1) == 1
+        e.trace_scans()
+        assert s.query_live(mut e, "BEGIN; INSERT INTO dpk VALUES (32, 999)")?.results == [.Command("BEGIN"), .Command("INSERT 0 1")]
+        assert_err_code(mut s, mut e, "COMMIT", "23505")?
+        assert count_group_scans(mut e, pk_heap, catalog.index_group("dpk", "dpk_pkey", .Int4, .Int4(32))?) >= 1
+        exec_live(mut s, mut e, "ROLLBACK; CREATE TABLE dtp(tenant int, id int, v int, PRIMARY KEY (tenant, id) DEFERRABLE INITIALLY DEFERRED); BEGIN")?
+        let th = catalog.heap_group("dtp")?
+        let tl = catalog.index_group("dtp", "dtp_pkey", .Int4, .Int4(1))?
+        e.trace_scans()
+        for idx in 1..65 { assert_cmd_live(mut s, mut e, "INSERT INTO dtp VALUES (1, $idx, $idx)", "INSERT 0 1")? }
+        let tdefs = catalog.definitions("dtp")?
+        let c1 = keys.prefix_group(catalog.composite("dtp", [.Int4, .Int4], [.Int4(1), .Int4(1)])?)
+        let c64 = keys.prefix_group(catalog.composite("dtp", [.Int4, .Int4], [.Int4(1), .Int4(64)])?)
+        let (chits, saw_1, saw_64) = (0u64, false, false)
+        for span in e.take_scans() {
+            assert span.lower != th.lower && span.lower != tl.lower
+            if span.lower == tdefs.lower && span.upper == tdefs.upper { continue }
+            chits += 1
+            if span.lower == c1.lower && span.upper == c1.upper { saw_1 = true }
+            if span.lower == c64.lower && span.upper == c64.upper { saw_64 = true }
+        }
+        assert chits == 64 && saw_1 && saw_64
+        assert_cmd_live(mut s, mut e, "COMMIT", "COMMIT")?
+        assert s.query_live(mut e, "BEGIN; INSERT INTO dtp VALUES (1, 32, 999)")?.results == [.Command("BEGIN"), .Command("INSERT 0 1")]
+        assert_err_code(mut s, mut e, "COMMIT", "23505")?
+        exec_live(mut s, mut e, "ROLLBACK; CREATE TABLE gpk(id int PRIMARY KEY, version int, v int); INSERT INTO gpk SELECT g, g % 5, g FROM generate_series(1, 200) g")?
+        e.trace_scans()
+        assert_cmd_live(mut s, mut e, "UPDATE gpk SET v = 999 WHERE id = 7 AND version >= 2", "UPDATE 1")?
+        assert_no_heap_scans(mut e, catalog.heap_group("gpk")?)
+        assert e.traced_work().point_gets <= 8
+
+        exec_live(mut s, mut e, "CREATE TABLE wj_src(id int PRIMARY KEY, tag int); INSERT INTO wj_src SELECT g, 1 FROM generate_series(1, 200) g; BEGIN")?
+        let wj_sql = "UPDATE gpk SET v = (SELECT max(n) FROM generate_series(1, 1000) g(n)) FROM wj_src WHERE gpk.id = wj_src.id AND wj_src.tag IN (1, 3, 5, 7)"
+        let wj_doc = std.json.Value.parse(parser.parse(wj_sql)?) ?? fail NotFound {}
+        let wj_node = wj_doc.get("stmts")?.at(0)?.get("stmt")?.get("UpdateStmt")?
+        e.start_at(s.tx, 1)?
+        let wj_schema = read_schema(mut e, s.tx, "gpk", catalog.table_key("gpk")?, 0)?
+        let wj_params = Parameters {}
+        let wj_plan = write_join(mut e, s, wj_node, wj_schema, false, mut wj_params)?
+        e.end_statement(s.tx)?
+        for cid in 1..65 {
+            assert join_match(mut wj_plan, [.Int4(cid.to_i32()), .Int4(1), .Int4(0)], wj_schema.columns[2], 0, [], cid, 2)? == .Some((cid - 1, .Int4(1000)))
+        }
+        assert wj_plan.effects.scalar_cache.len() == 1 && wj_plan.effects.lists.len() == 1
+        exec_live(mut s, mut e, "COMMIT")?
+        assert_cmd_live(mut s, mut e, wj_sql, "UPDATE 200")?
+
+        exec_live(mut s, mut e, "CREATE TABLE dds(k int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int); BEGIN")?
+        for sv in [1u64, 2] { assert_cmd_live(mut s, mut e, "INSERT INTO dds VALUES (42, $sv)", "INSERT 0 1")? }
+        let dg = keys.prefix_group(catalog.composite("dds_k_key", [.Int4], [.Int4(42)])?)
+        e.trace_scans()
+        for sv in 3..25 { assert_cmd_live(mut s, mut e, "INSERT INTO dds VALUES (42, $sv)", "INSERT 0 1")? }
+        for span in e.take_scans() { assert !(span.lower == dg.lower && span.upper == dg.upper) }
+        assert_err_code(mut s, mut e, "COMMIT", "23505")?
+        exec_live(mut s, mut e, "ROLLBACK")?
+    }
+}

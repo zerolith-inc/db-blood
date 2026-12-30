@@ -10,7 +10,7 @@ priv struct MergeInput {
 
 // Resolve every action and its privileges before looking at any row.
 priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table, node: std.json.Value,
-    data: CatalogData, unqualified: bool, at: parser.Locations) -> MergeInput
+    data: CatalogData, unqualified: bool, at: parser.Locations, mut cache: SchemaCache) -> MergeInput
     fails { NotFound, Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let target = node.get("relation")?
     let name = if (try target.get("alias")) is .Ok(alias) { attribute(alias,"aliasname")? } else { local_name(table.name) }
@@ -24,6 +24,7 @@ priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table,
     for col in source.columns { columns.push(col.clone()) }
     let on = catalog_truth(catalog_expr(data,columns,node.get("joinCondition")?)?)?
     let clauses: Vec<MergeClause> = []
+    let slots = write_slots(table)
     let list = node.get("mergeWhenClauses")?
     let final: Set<str> = Set.new()
     for i in 0..list.len() {
@@ -35,7 +36,7 @@ priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table,
             "CMD_NOTHING" => "NOTHING", _ => fail NotFound {},
         }
         let access = if action == "NOTHING" { RowAccess {} }
-            else { row_access(mut e,s,table,std.text.ascii_lower_str(action),true,unqualified,at.relation)? }
+            else { row_access(mut e,s,table,std.text.ascii_lower_str(action),true,unqualified,at.relation,mut cache)? }
         let condition = if (try raw.get("condition")) is .Ok(test_expr) {
             catalog_truth(catalog_expr(data,columns,test_expr)?)?
         } else {
@@ -52,7 +53,7 @@ priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table,
             let slot = if dest.len() != 0 {
                 let col = dest.at(j)?.get("ResTarget")?
                 parser.value_fields(col,["name","val","location"])?
-                column(table,attribute(col,"name")?,parser.value_location(col))?
+                write_slot(slots,attribute(col,"name")?,parser.value_location(col))?
             } else { j }
             if !seen.insert(slot) { fail Diagnostic { code: "42701" } }
             let field = table.columns[slot]
@@ -67,6 +68,11 @@ priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table,
             if value.field.oid == 705 { value = catalog_coerce(move value,field_oid(field),data.time_zone)? }
             clause.assignments.push((slot,move value))
         }
+        if action == "INSERT" {
+            let assigned = Vec.filled(table.columns.len(), false)
+            for (slot, _) in clause.assignments { assigned[slot] = true }
+            for slot in 0..table.columns.len() { if !assigned[slot] { clause.defaults.push(slot) } }
+        }
         clauses.push(move clause)
     }
     .{ columns,source,on,clauses }
@@ -74,11 +80,11 @@ priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table,
 
 priv struct MergeCandidate { target: Option<u64>, clause: u64, row: Vec<Option<str>> }
 
-priv fn choose_merge(data: CatalogData, plan: MergeInput, kind: str, target: Option<u64>,
+priv fn choose_merge(mut effects: ScalarEffects, data: CatalogData, plan: MergeInput, kind: str, target: Option<u64>,
     move row: Vec<Option<str>>, mut actions: Vec<MergeCandidate>) fails { NotFound, Diagnostic } {
     for i in 0..plan.clauses.len() {
         let clause = plan.clauses[i]
-        if clause.kind != kind || catalog_eval(data,plan.columns,row,clause.condition)? != .Some("t") { continue }
+        if clause.kind != kind || eval_write_scalar(mut effects, data, plan.columns, row, clause.condition)? != .Some("t") { continue }
         if clause.action != "NOTHING" { actions.push(.{ target, clause: i, row: move row }) }
         return
     }
@@ -86,7 +92,7 @@ priv fn choose_merge(data: CatalogData, plan: MergeInput, kind: str, target: Opt
 
 // Determine join membership only once. Inserts are never candidates for
 // later source rows and an ignored match still excludes BY SOURCE actions.
-priv fn merge_candidates(data: CatalogData, plan: MergeInput, targets: [Record], width: u64, until: u64)
+priv fn merge_candidates(mut effects: ScalarEffects, data: CatalogData, plan: MergeInput, targets: [Record], width: u64, until: u64)
     -> Vec<MergeCandidate> needs { std.sys.Clock } fails { NotFound, Diagnostic } {
     let index = write_candidates(plan.on, width, plan.columns.len())
     for i in 0..targets.len {
@@ -103,15 +109,15 @@ priv fn merge_candidates(data: CatalogData, plan: MergeInput, targets: [Record],
             check_time(until)?
             let row = scalar_row(targets[i].values)
             for cell in source { row.push(cell.clone()) }
-            if catalog_eval(data,plan.columns,row,plan.on)? != .Some("t") { continue }
+            if eval_write_scalar(mut effects, data, plan.columns, row, plan.on)? != .Some("t") { continue }
             found = true
             let _ = matched.insert(i)
-            choose_merge(data,plan,"MERGE_WHEN_MATCHED",.Some(i),move row,mut actions)?
+            choose_merge(mut effects, data, plan, "MERGE_WHEN_MATCHED", .Some(i), move row, mut actions)?
         }
         if !found {
             let row: Vec<Option<str>> = Vec.filled(width,Option<str>.None)
             for cell in source { row.push(cell.clone()) }
-            choose_merge(data,plan,"MERGE_WHEN_NOT_MATCHED_BY_TARGET",.None,move row,mut actions)?
+            choose_merge(mut effects, data, plan, "MERGE_WHEN_NOT_MATCHED_BY_TARGET", .None, move row, mut actions)?
         }
     }
     for i in 0..targets.len {
@@ -119,9 +125,64 @@ priv fn merge_candidates(data: CatalogData, plan: MergeInput, targets: [Record],
         if matched.contains(i) { continue }
         let row = scalar_row(targets[i].values)
         for _ in plan.source.columns { row.push(.None) }
-        choose_merge(data,plan,"MERGE_WHEN_NOT_MATCHED_BY_SOURCE",.Some(i),move row,mut actions)?
+        choose_merge(mut effects, data, plan, "MERGE_WHEN_NOT_MATCHED_BY_SOURCE", .Some(i), move row, mut actions)?
     }
     actions
+}
+
+// A full, immediate unique mapping yields at most one target per source
+// key. Collect distinct targets before applying any actions. The ordinary
+// join still checks the complete ON expression and duplicate matches.
+priv fn merge_targets(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: MergeInput,
+    access: RowAccess, indexes: [WriteIndex]) -> Vec<Record>
+    needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let by_source = for clause in plan.clauses {
+        if clause.kind == "MERGE_WHEN_NOT_MATCHED_BY_SOURCE" { break true }
+    } else { false }
+    if !by_source && !access.enabled {
+        let join = write_candidates(plan.on, table.columns.len(), plan.columns.len())
+        for item in indexes {
+            let idx = item.index
+            if (!item.primary && !idx.unique) || idx.deferrable || idx.lower || !idx.predicate.is_empty() { continue }
+            let slots: Vec<(u64, u64)> = []
+            for i in 0..idx.tail.len()+1 {
+                let target = if i == 0 { idx.column } else { idx.tail[i-1] }
+                for (left, right) in join.pairs {
+                    if left == target { slots.push((left, right)); break }
+                }
+            }
+            if slots.len() != idx.tail.len()+1 { continue }
+            let kinds = key_kinds(table, idx.column, idx.tail)
+            // Preload each distinct target tuple at most once (matching a heap
+            // scan's target set); merge_candidates still visits every row in
+            // plan.source.rows so duplicate target modifications raise 21000.
+            let loaded_target_keys: Set<Vec<u8>> = Set.new()
+            let targets: Vec<Record> = []
+            let supported = true
+            for source in plan.source.rows {
+                check_time(e.deadline())?
+                let cells: Vec<keys.Value> = []
+                for (left, right) in slots {
+                    let .Some(raw_cell) = source[right] else { break }
+                    let classified: Option<ProbeCell> = try classify_probe_cell(table.columns[left], plan.source.columns[right].field.oid, raw_cell)
+                    match move classified {
+                        .Some(.Match(cell)) => cells.push(move cell),
+                        .Some(.OutOfRange) => break,
+                        .Some(.Unsupported) | .None => { supported = false; break },
+                    }
+                }
+                if !supported { break }
+                if cells.len() != slots.len() { continue }
+                let key = catalog.composite(if item.primary { table.name } else { idx.name }, kinds, cells)?
+                if !loaded_target_keys.insert(key.clone()) { continue }
+                let .Some(heap) = e.get(tx, key)? else { continue }
+                let .Some(bytes) = e.get(tx, heap)? else { fail catalog.Error.Corrupt }
+                targets.push(.{ id: catalog.locator(heap)?, values: catalog.decode_row(table, bytes)? })
+            }
+            if supported { return targets }
+        }
+    }
+    records(mut e,tx,table,.All,.Heap,access)?
 }
 
 priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog.Table,node: std.json.Value,
@@ -129,22 +190,28 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
     -> Output needs { Pglz,std.sys.Fs,commit.Events,std.sys.Clock }
     fails { Diagnostic,catalog.Error,transactions.Error,branches.Error,commit.Error,std.sys.IoError } {
     let tx = s.tx
-    let access = row_access(mut e,s,table,"select",false,unqualified,at.relation)?
+    let access = row_access(mut e,s,table,"select",false,unqualified,at.relation,mut params.decoded)?
     let sources = write_sources(mut e,s,node)?
     let data = query_data(mut e,s,node,sources,describe,mut params)?
     let plan = try {
-        bind_merge(mut e,s,table,node,data,unqualified,at)?
+        bind_merge(mut e,s,table,node,data,unqualified,at,mut params.decoded)?
     } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
     let list = return_list(table,at,true,data.time_zone)?
     if describe {
         if list is .Some(output) { return .Rows { fields: output.fields.clone(), rows: [], tag: "", path: .Heap } }
         return .Empty
     }
-    let targets = records(mut e,tx,table,.All,.Heap,access)?
-    let actions = try { merge_candidates(data,plan,targets,table.columns.len(),e.deadline())? }
+    plan_sublinks(data, plan.columns, mut plan.on)
+    for clause in mut plan.clauses {
+        plan_sublinks(data, plan.columns, mut clause.condition)
+        for pair in mut clause.assignments { plan_sublinks(data, plan.columns, mut pair.1) }
+    }
+    let eval_effects = ScalarEffects {}
+    let indexes = cached_table_indexes(mut e,tx,table,mut params.decoded)?
+    let targets = merge_targets(mut e, tx, table, plan, access, indexes)?
+    let actions = try { merge_candidates(mut eval_effects, data, plan, targets, table.columns.len(), e.deadline())? }
         catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
     let object = relation_identity(mut e,tx,table.name)?
-    let indexes = cached_table_indexes(mut e,tx,table,mut params.decoded)?
     let inserts = 0u64
     for item in actions { if item.target.is_none() { inserts += 1 } }
     let locator = if inserts == 0 { 0u64 } else {
@@ -166,7 +233,7 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
             data.runtime.locator = action_index
             data.runtime.column = slot + 1
             if uses_wall_clock(expr) { data.runtime.wall_ns = std.sys.Clock.wall().ns }
-            let result = try { catalog_eval(data,plan.columns,item.row,expr)? }
+            let result = try { eval_write_scalar(mut eval_effects, data, plan.columns, item.row, expr)? }
                 catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
             changes.push((slot,assign_cell(field,expr.field.oid,result,data.time_zone,0,data.date_style,data.interval_style)?))
         }
@@ -174,7 +241,7 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
         let current = if item.target is .Some(pos) {
             let old = targets[pos]
             for slot in clause.defaults {
-                changes.push((slot,row_default(mut e,tx,now,table,object.oid,slot,old.id,params)?))
+                changes.push((slot,row_default(mut e,tx,now,table,object.oid,slot,old.id,params,mut bound)?))
             }
             if !affected.insert(old.id) { fail Diagnostic { code: "21000" } }
             let key = catalog.heap(table.name,old.id)?
@@ -198,9 +265,8 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
             locator += 1
             let values = Vec.filled(table.columns.len(),keys.Value.Null)
             for (slot,value) in changes { values[slot] = value.clone() }
-            for i in 0..table.columns.len() {
-                if for (slot,_) in changes { if slot == i { break true } } else { false } { continue }
-                values[i] = row_default(mut e,tx,now,table,object.oid,i,locator,params)?
+            for i in clause.defaults {
+                values[i] = row_default(mut e,tx,now,table,object.oid,i,locator,params,mut bound)?
             }
             generate_stored(table, mut values, mut bound)?
             if !permits_row(clause.access,values,"insert",true)? { fail Diagnostic { code: "42501" } }

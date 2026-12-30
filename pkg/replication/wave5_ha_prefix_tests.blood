@@ -1,0 +1,125 @@
+namespace replication
+
+@tag("native")
+test "incremental commitments match every full ordered SHA256 prefix including odd entry counts" {
+    let history = History {}
+    let hashes: Vec<u8> = []
+    let total = 0u64
+    let digests: Vec<str> = [std.enc.hex_str(std.crypto.sha256([]))]
+    for i in 1..258 {
+        let event = Vec.filled(i, 17u8)
+        total += event.len()
+        hashes.push_bytes(std.crypto.sha256(event))
+        record_entry(mut history, event)
+        digests.push(std.enc.hex_str(std.crypto.sha256(hashes)))
+        assert history.total_bytes == total
+    }
+    for i in 0..digests.len() { assert prefix(history, i).digest == digests[i] }
+}
+
+@tag("live")
+test "voter verifies overlapping batches before writing and rechecks elections after confirmation" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = tmp.join("one")?
+        let q = tmp.join("three")?
+        std.sys.Fs.create_dir(p)?
+        std.sys.Fs.create_dir(q)?
+        let one = member(p, .Create, 1)?
+        defer Replica.close(move one)
+        let three = member(q, .Create, 3)?
+        defer Replica.close(move three)
+        start_pair(mut one, mut three)?
+        one.propose_batch(1, [[1], [2], [3]])?
+        let first = transfer(one, "a", 0)?
+        accept_transfer(mut three, first)?
+        accept_transfer(mut three, first)?
+        assert history_size(three) == 3
+        one.propose_batch(1, [[4], [5, 6]])?
+        let bad = transfer(one, "b", 2)?
+        bad.log.digest = prefix(one.hashes, 2).digest
+        assert (try accept_transfer(mut three, bad)) is .Err(commit.Error.Unavailable)
+        assert history_size(three) == 3
+        accept_transfer(mut three, transfer(one, "c", 2)?)?
+        assert history_size(three) == 6 && three.state.entries == one.state.entries
+        assert (try accept_transfer(mut three, first)) is .Err(commit.Error.Unavailable)
+        let request = WireRequest { leader: summary(one, header(one, "read")?, 5), target: 3, publish: true }
+        let pending: Option<Confirmation> = .None
+        let challenge = handle(mut three, "3 decide ${std.json.encode(request)}", mut pending)?
+        assert pending.is_some()
+        three.promise(2, 2)?
+        assert (try { let _ = handle(mut three, challenge, mut pending)?; false } catch { commit.Error.Unavailable => true, _ => ? })
+        assert three.publication().is_none()
+    }
+}
+
+@tag("live")
+test "remote journal publishes a batch with one follow and one confirmed decision" {
+    provide { std.sys.Host, std.tasks.PoolTasks, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = tmp.join("one")?
+        let q = tmp.join("three")?
+        std.sys.Fs.create_dir(p)?
+        std.sys.Fs.create_dir(q)?
+        let listener = std.sys.Net.listen(.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let peer = Peer { channel: .Tcp(address, 3) }
+        provide { Tcp } {
+            scope {
+                let voter = fork {
+                    let fd = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    let node = try { member(q, .Create, 3)? } catch { _ => fail offline() }
+                    defer Replica.close(move node)
+                    let poll = std.sys.Poll.open()?
+                    defer std.sys.Poll.close(mut poll) ?? ()
+                    let slot = VoterSocket.new()
+                    let interest = std.sys.Interest.of(.Readable)
+                    std.sys.Poll.register_fd(mut poll, fd.borrow(), .{ raw: 1 }, interest)?
+                    let events = Vec.with_capacity(4)
+                    let replies = 0u64
+                    while node.publication() != .Some(32) || slot.writing {
+                        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(5000000000))?
+                        let was_writing = slot.writing
+                        let next = slot.service(mut node, fd)?
+                        if was_writing && !slot.writing {
+                            replies += 1
+                            // A 32-entry batch must coalesce into one replication round,
+                            // never 32 per-entry rounds.
+                            assert replies <= 16
+                        }
+                        if next != interest {
+                            std.sys.Poll.modify_fd(mut poll, fd.borrow(), .{ raw: 1 }, next)?
+                            interest = next
+                        }
+                    }
+                    assert node.publication() == .Some(32) && node.state.entries.len() == 32
+                }
+                let client: Option<bool> = try {
+                    let leader = member(p, .Create, 1)?
+                    let db = branches.Database.remote(move leader, peer, 1)?
+                    defer branches.Database.close(move db)
+                    let writes: Vec<branches.BatchWrite> = []
+                    for i in 0..32 {
+                        writes.push(.{ branch: 0, changes: [.{ key: [1], value: .Some([i.to_u8()]) }] })
+                    }
+                    let versions = db.write_batch(1, mut writes)?
+                    assert versions.len() == 32 && versions[0] == 1 && versions[31] == 32
+                    true
+                }
+                let result = std.tasks.Task.join(move voter)
+                result?
+                assert client == .Some(true)
+                let rl = member(p, .Recover, 1)?
+                defer Replica.close(move rl)
+                let rv = member(q, .Recover, 3)?
+                defer Replica.close(move rv)
+                assert rl.publication() == .Some(32) && rv.publication() == .Some(32) && rv.state.entries.len() == 32
+            }
+        }
+    }
+}

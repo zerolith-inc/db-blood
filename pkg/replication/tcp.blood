@@ -266,9 +266,21 @@ pub layer Tcp: commit.Events needs { commit.Events, std.sys.Clock, std.sys.Net, 
     ..
 }
 
-priv fn handle(mut node: Replica, fd: std.os.Fd, message: str, until: u64) -> str
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, commit.Events }
-    fails { std.sys.IoError, commit.Error } {
+priv struct Confirmation { echo: str, wire: WireRequest }
+
+priv fn handle(mut node: Replica, message: str, mut pending: Option<Confirmation>) -> str
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    if std.mem.replace(mut pending, .None) is .Some(waiting) {
+        if message != waiting.echo { fail commit.Error.Unavailable }
+        // Another socket may have promised or extended the log during
+        // confirmation. Recheck the binding at the actual decision point.
+        let wire = waiting.wire
+        verify_summary(wire.leader, node)?
+        let request = Request { leader: wire.leader.header, target: wire.target, publish: wire.publish }
+        let end = decision_boundary(node, request, .Some(wire.leader.log.count))?
+        let result = complete(mut node, request, end, false)?
+        return std.json.encode(WireDecision { header: move result, log: prefix(node.hashes, end) })
+    }
     let fields = message.split(" ")
     if fields.len() != 3 || fields[0] != "${node.id}" { fail commit.Error.Unavailable }
     let data = fields[2]
@@ -286,37 +298,97 @@ priv fn handle(mut node: Replica, fd: std.os.Fd, message: str, until: u64) -> st
         "follow" => {
             let .Ok(wire) = try std.json.decode<WireVote>(data) else { fail commit.Error.Invalid }
             let nonce = wire.header.challenge.clone()
-            let leader = resolve_vote(wire, node, true)?
-            node.accept(leader)?
+            accept_transfer(mut node, wire)?
             std.json.encode(summary(node, header(node, nonce)?, node.state.entries.len()))
         },
         "decide" => {
             let .Ok(wire) = try std.json.decode<WireRequest>(data) else { fail commit.Error.Invalid }
             verify_summary(wire.leader, node)?
-            let request = Request { leader: wire.leader.header, target: wire.target, publish: wire.publish }
-            let end = decision_boundary(node, request, .Some(wire.leader.log.count))?
-            // The ballot and history cannot change while this voter waits.
-            // A delayed request alone never authorizes publication.
-            let confirmation = "confirm ${challenge()?} ${fingerprint(message)}"
-            send_line(fd, confirmation, until)?
-            let .Ok(answer) = try receive_line(fd, until) else { fail commit.Error.Unavailable }
-            if answer != confirmation { fail commit.Error.Unavailable }
-            let result = complete(mut node, request, end, false)?
-            std.json.encode(WireDecision { header: move result, log: prefix(node.hashes, end) })
+            let request = Request { leader: wire.leader.header.clone(), target: wire.target, publish: wire.publish }
+            let _ = decision_boundary(node, request, .Some(wire.leader.log.count))?
+            let echo = "confirm ${challenge()?} ${fingerprint(message)}"
+            pending = .Some(.{ echo: echo.clone(), wire: move wire })
+            echo
         },
         _ => fail commit.Error.Invalid,
     }
 }
 
-pub fn Replica.respond(mut node: Replica, fd: std.os.Fd)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, commit.Events } fails { std.sys.IoError } {
-    let until = std.sys.Clock.now() + WINDOW_NS
-    let message = receive_line(fd, until)?
-    let reply = try { handle(mut node, fd, message, until)? } catch {
+priv fn reply_line(mut node: Replica, message: str, mut pending: Option<Confirmation>) -> str
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError } {
+    let reply = try { handle(mut node, message, mut pending)? } catch {
         commit.Error.Unknown => "unknown",
         commit.Error.Invalid | commit.Error.Unavailable | commit.Error.Corrupt => "unavailable",
         _ => ?,
     }
-    send_line(fd, reply, std.sys.Clock.now() + WINDOW_NS)?
-    if reply == "unknown" || reply == "unavailable" { fail offline() }
+    reply
+}
+
+// A bounded poll slot owns one half-duplex exchange. Idle keep-alive
+// sockets have no timer. Partial lines and confirmation echoes do.
+pub struct VoterSocket {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv offset: u64 = 0,
+    priv writing: bool = false,
+    priv refused: bool = false,
+    priv pending: Option<Confirmation> = .None,
+    priv deadline: Option<u64> = .None,
+}
+
+pub fn VoterSocket.new() -> VoterSocket { VoterSocket {} }
+
+pub fn VoterSocket.remaining(slot: VoterSocket, now: u64) -> Option<u64> {
+    .Some(std.u64.saturating_sub(slot.deadline?, now))
+}
+
+pub fn VoterSocket.service(mut slot: VoterSocket, mut node: Replica, fd: std.os.Fd) -> std.sys.Interest
+    needs { std.sys.Clock, std.sys.Net, std.sys.Fs, commit.Events } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if slot.remaining(now) == .Some(0) { fail offline() }
+    if slot.writing {
+        let n = try { std.sys.Net.send_from(fd, slot.buffer, slot.offset)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return std.sys.Interest.of(.Writable),
+            _ => ?,
+        }
+        if n == 0 { fail offline() }
+        if (slot.offset + n) / PROGRESS > slot.offset / PROGRESS { slot.deadline = .Some(now + WINDOW_NS) }
+        slot.offset += n
+        if slot.offset < slot.buffer.len() { return std.sys.Interest.of(.Writable) }
+        if slot.refused { fail offline() }
+        slot.writing = false
+        slot.buffer = std.bytes.Bytes.new()
+        slot.offset = 0
+        if slot.pending.is_none() { slot.deadline = .None }
+        return std.sys.Interest.of(.Readable)
+    }
+    let before = slot.buffer.len()
+    let n = try { std.sys.Net.recv_upto(fd, mut slot.buffer, 65536)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return std.sys.Interest.of(.Readable),
+        _ => ?,
+    }
+    if n == 0 {
+        // A half-close after the challenge withdraws the request. The
+        // client can still read the refusal on the other half of the TCP stream.
+        if slot.pending.is_none() { fail offline() }
+        slot.pending = .None
+        slot.refused = true
+        slot.writing = true
+        slot.buffer = std.bytes.Bytes.new()
+        slot.buffer.push_str("unavailable\n")
+        return std.sys.Interest.of(.Writable)
+    }
+    let end = slot.buffer.len()
+    if slot.pending is .Some(waiting) && end > waiting.echo.len() + 1 { fail offline() }
+    if slot.deadline.is_none() || end / PROGRESS > before / PROGRESS { slot.deadline = .Some(now + WINDOW_NS) }
+    if std.bytes.find_byte_opt(slot.buffer.view_of()[before..end - 1], 10).is_some() { fail offline() }
+    if slot.buffer.view_of()[end - 1] != 10 { return std.sys.Interest.of(.Readable) }
+    let .Ok(message) = try slot.buffer.to_str() else { fail offline() }
+    let reply = reply_line(mut node, message.trim(), mut slot.pending)?
+    slot.refused = reply == "unknown" || reply == "unavailable"
+    slot.writing = true
+    slot.buffer = std.bytes.Bytes.new()
+    slot.buffer.push_str(reply)
+    slot.buffer.push_str("\n")
+    if slot.pending.is_none() { slot.deadline = .Some(std.sys.Clock.now() + WINDOW_NS) }
+    std.sys.Interest.of(.Writable)
 }

@@ -27,27 +27,37 @@ priv struct WireRequest { leader: WireVote, target: u8, publish: bool }
 @std.Json(deny_unknown_fields)
 priv struct WireDecision { header: Decision, log: Prefix }
 
-// Cache one fixed-width hash per data entry. Rebuild from the verified
-// image on open and rotation. Publication markers are not data entries.
-priv fn entry_hashes(entries: Vec<Vec<u8>>) -> Vec<u8> {
-    let hashes = Vec.with_capacity_u8(entries.len() * 32)
-    for entry in entries { hashes.push_bytes(std.crypto.sha256(entry)) }
-    hashes
+// A digest at each boundary also covers lagging reads. Finish a copy so
+// appending a suffix never re-hashes prior entries or consumes the state.
+priv struct History {
+    running: std.crypto.Sha256 = std.crypto.Sha256.new(),
+    digests: Vec<[u8; 32]> = [],
+    total_bytes: u64 = 0,
 }
 
-priv fn prefix(hashes: Vec<u8>, count: u64) -> Prefix {
-    Prefix { count, digest: std.enc.hex_str(std.crypto.sha256(hashes.view_of()[..count * 32])) }
+priv fn record_entry(mut history: History, entry: Vec<u8>) {
+    history.total_bytes += entry.len()
+    history.running.update(std.crypto.sha256(entry))
+    let snapshot = history.running
+    history.digests.push(snapshot.finish())
+}
+
+priv fn entry_hashes(entries: Vec<Vec<u8>>) -> History {
+    let history = History {}
+    for entry in entries { record_entry(mut history, entry) }
+    move history
+}
+
+priv fn prefix(hashes: History, count: u64) -> Prefix {
+    let digest = if count == 0 { std.crypto.sha256([]) } else { hashes.digests[count - 1] }
+    Prefix { count, digest: std.enc.hex_str(digest) }
 }
 
 priv fn has_prefix(log: Prefix, node: Replica) -> bool {
     log.count <= node.state.entries.len() && log == prefix(node.hashes, log.count)
 }
 
-priv fn history_size(node: Replica) -> u64 {
-    let length = 0u64
-    for entry in node.state.entries { length += entry.len() }
-    length
-}
+priv fn history_size(node: Replica) -> u64 { node.hashes.total_bytes }
 
 priv fn transfer(node: Replica, challenge: str, start: u64) -> WireVote fails { commit.Error } {
     let count = node.state.entries.len()
@@ -66,21 +76,53 @@ priv fn verify_summary(wire: WireVote, node: Replica) fails { commit.Error } {
     }
 }
 
-priv fn resolve_vote(wire: WireVote, node: Replica, allow_suffix: bool = false) -> Vote
+priv fn resolve_vote(wire: WireVote, node: Replica) -> Vote
     fails { commit.Error } {
-    if !wire.header.entries.is_empty() || (!allow_suffix && !wire.suffix.is_empty()) ||
+    if !wire.header.entries.is_empty() ||
         wire.suffix.len() > wire.log.count { fail commit.Error.Unavailable }
     let start = wire.log.count - wire.suffix.len()
     if start > node.state.entries.len() { fail commit.Error.Unavailable }
     let entries = node.state.entries.slice(0, start)
-    let hashes = node.hashes.slice(0, start * 32)
+    let hashes = entry_hashes(entries)
     for encoded in wire.suffix {
         let .Ok(entry) = try std.enc.base64_decode_vec(encoded, .Standard) else { fail commit.Error.Unavailable }
-        hashes.push_bytes(std.crypto.sha256(entry))
+        record_entry(mut hashes, entry)
         entries.push(move entry)
     }
     if wire.log != prefix(hashes, entries.len()) { fail commit.Error.Unavailable }
     Vote { entries: move entries, ..wire.header.clone() }
+}
+
+// An incumbent can retransmit an overlapping suffix after losing a reply.
+// Validate overlap and the final commitment before issuing any disk write.
+priv fn accept_transfer(mut node: Replica, wire: WireVote)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    if node.state.accepted != wire.header.accepted {
+        let leader = resolve_vote(wire, node)?
+        node.accept(leader)?
+        return
+    }
+    let leader = wire.header
+    pair(node, leader, leader.id)?
+    let local = node.state.entries.len()
+    if leader.accepted != leader.epoch || !leader.entries.is_empty() ||
+        wire.suffix.len() > wire.log.count || wire.log.count < local { fail commit.Error.Unavailable }
+    let start = wire.log.count - wire.suffix.len()
+    if start > local { fail commit.Error.Unavailable }
+    let running = node.hashes.running
+    let entries: Vec<Vec<u8>> = []
+    for i in 0..wire.suffix.len() {
+        let .Ok(entry) = try std.enc.base64_decode_vec(wire.suffix[i], .Standard) else { fail commit.Error.Unavailable }
+        if entry.is_empty() || entry.len() > commit.MAX_ENTRY_SIZE { fail commit.Error.Corrupt }
+        if start + i < local {
+            if node.state.entries[start + i] != entry { fail commit.Error.Corrupt }
+        } else {
+            running.update(std.crypto.sha256(entry))
+            entries.push(move entry)
+        }
+    }
+    if std.enc.hex_str(running.finish()) != wire.log.digest { fail commit.Error.Unavailable }
+    if !entries.is_empty() { append_group(mut node, entries)? }
 }
 
 priv fn tcp_decision(leader: Replica, peer: Peer, request: Request, count: u64, end: u64) -> Decision

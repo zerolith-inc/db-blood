@@ -1,0 +1,261 @@
+namespace executor
+
+priv fn stage_fork_review(mut e: transactions.Engine, now: u64, fork: u64, checks: Vec<Option<parser.Check>>) -> Proposal
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, catalog.Error } {
+    e.with_comparison(now, .Branch { id: fork, at: .Head }, .Branch { id: 0, at: .Head }) { db, readers => stage_review(db, readers, checks)? }?
+}
+
+priv fn cand_rows(p: Proposal, name: str) -> Vec<Vec<keys.Value>> fails { NotFound } {
+    p.candidate[find_table(p.candidate, name) ?? fail NotFound {}].rows.clone()
+}
+
+@tag("native")
+test "wave5 authorization BFS keyless diff numeric key swaps ambiguous keys and grandchild cascades" {
+    let state = catalog.Authorization {}
+    for i in 0u64..2048 {
+        let n = 2048 - i
+        state.memberships.push(.{ member: "r${n-1}", role: "r$n", inherit: n != 1024, allow_set: n != 1536 })
+    }
+    state.memberships.push(.{ member: "r1023", role: "r0", inherit: true, allow_set: true })
+    assert catalog.member(state, "r0", "r2048", "MEMBER") && !catalog.member(state, "r0", "r2048", "USAGE")
+    assert catalog.member(state, "r0", "r1024", "SET") && !catalog.member(state, "r0", "r1536", "SET") && !catalog.member(state, "r0", "absent", "MEMBER")
+
+    let old = catalog.Table { name: "t", indexes: [], columns: [.{ name: "k", kind: .Int4 }] }
+    let table = old.clone()
+    table.columns.push(.{ name: "v", kind: .TextC })
+    let a: Vec<Vec<keys.Value>> = []
+    let b: Vec<Vec<keys.Value>> = []
+    for i in 0u64..8192 { a.push([.Int4((i%2048).to_i32())]); b.push([.Int4((2047-i%2048).to_i32()), .Null]) }
+    a.push([.Int4(2048)])
+    b.push([.Int4(0), .Null])
+    a.push([.Null])
+    assert catalog.row_diff(old, a, table, b)? == [
+        .Count { row: [.Null], before: 1, after: 0 }, .Count { row: [.Int4(0), .Null], before: 4, after: 5 }, .Count { row: [.Int4(2048)], before: 1, after: 0 },
+    ]
+
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        {
+            let (e, main, fork, work) = open_review_fork("d1", "CREATE TABLE p(id int PRIMARY KEY, v numeric UNIQUE); CREATE TABLE c(id int PRIMARY KEY, ref numeric REFERENCES p(v) ON UPDATE CASCADE); CREATE TABLE d(id int PRIMARY KEY, ref numeric REFERENCES p(v) ON UPDATE NO ACTION); INSERT INTO p VALUES (1, 1.0), (2, 2.00)")?
+            defer transactions.Engine.close(move e)
+            diff_query(mut e, mut main, 3, "INSERT INTO c VALUES (1,1.00),(2,2); INSERT INTO d VALUES (1,1),(2,2)")?
+            diff_query(mut e, mut work, 4, "UPDATE p SET v=3 WHERE id=1; UPDATE p SET v=1 WHERE id=2; UPDATE p SET v=2 WHERE id=1")?
+            let p = stage_fork_review(mut e, 5, fork, [])?
+            assert p.actions.len() == 1 && p.actions[0].table == "c" && p.actions[0].rows == 2 && cand_rows(p, "c")? == [[.Int4(1), .Text("2")], [.Int4(2), .Text("1")]]
+            p.validate()
+            assert p.status == "ready"
+        }
+        {
+            let (e, main, fork, work) = open_review_fork("d2", "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(id int PRIMARY KEY, pid int REFERENCES p(id) ON DELETE CASCADE); INSERT INTO p VALUES (20),(10),(30)")?
+            defer transactions.Engine.close(move e)
+            diff_query(mut e, mut main, 3, "INSERT INTO c VALUES (1,10),(2,20),(3,20),(4,30)")?
+            diff_query(mut e, mut work, 4, "DELETE FROM p WHERE id<30; INSERT INTO p VALUES (40)")?
+            let p = e.with_comparison(5, .Branch { id: fork, at: .Head }, .Branch { id: 0, at: .Head }) { db, readers =>
+                let base = images(db, readers.base)?.0
+                let source = images(db, readers.left)?.0
+                let target = images(db, readers.right)?.0
+                let plan = relation_plan(db, readers.right)?
+                let proposal = Proposal { base: db.cut(readers.base)? }
+                merge_images(mut proposal, mut plan, base, source, mut target)?
+                follow_references(mut proposal, mut target, Set.new())?
+                proposal
+            }?
+            assert p.status == "blocked" && p.actions.is_empty() && p.conflicts.len() == 2 && p.conflicts[0].reason == "ambiguous_key_change"
+            assert std.json.encode(p.conflicts[0].key) == "[20]" && std.json.encode(p.conflicts[1].key) == "[10]"
+        }
+        let (e, main, fork, work) = open_review_fork("d3", "CREATE TABLE p(id int PRIMARY KEY, code int UNIQUE); CREATE TABLE c(id int PRIMARY KEY, pid int UNIQUE REFERENCES p(code) ON UPDATE CASCADE); CREATE TABLE g(id int PRIMARY KEY, cid int REFERENCES c(pid) ON UPDATE CASCADE); INSERT INTO p VALUES (1,1),(2,2)")?
+        defer transactions.Engine.close(move e)
+        diff_query(mut e, mut main, 3, "INSERT INTO c VALUES (10,1),(11,2); INSERT INTO g VALUES (20,1)")?
+        diff_query(mut e, mut work, 4, "UPDATE p SET code=3 WHERE id=1; UPDATE p SET code=1 WHERE id=2; UPDATE p SET code=2 WHERE id=1")?
+        let p = stage_fork_review(mut e, 5, fork, [])?
+        assert cand_rows(p, "g")? == [[.Int4(20), .Int4(2)]] && p.actions.len() == 2 && p.actions[0].table == "c" && p.actions[0].rows == 2 && p.actions[1].table == "g" && p.actions[1].rows == 1
+        p.validate()
+        assert p.status == "ready"
+    }
+}
+
+priv fn open_review_fork(dir: str, ddl: str, tag: u8 = 1) -> (transactions.Engine, Session, u64, Session)
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    std.sys.Fs.make_dir_all(dir)?
+    let e = open_engine(dir, .Create)?
+    let main = Session.new(0)
+    if !ddl.is_empty() {
+        let ok_ddl: Option<()> = try diff_query(mut e, mut main, 1, ddl)
+        if ok_ddl.is_none() {
+            transactions.Engine.close(move e)
+            fail branches.Error.Corrupt
+        }
+    }
+    let maybe_fork: Option<u64> = try e.manage(2, .Fork { branch: 0, at: .Head, name: [tag] })
+    let .Some(fork) = maybe_fork else {
+        transactions.Engine.close(move e)
+        fail branches.Error.Corrupt
+    }
+    (move e, move main, fork, Session.new(fork))
+}
+
+@tag("native")
+test "wave5 review applies hundreds of moves and deletes in heap order through a cascade chain" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("review")?
+        let e = open_engine("review", .Create)?
+        defer transactions.Engine.close(move e)
+        let main = Session.new(0)
+        diff_query(mut e, mut main, 1, "CREATE TABLE p(id int PRIMARY KEY, payload int); CREATE TABLE c(id int PRIMARY KEY, pid bigint REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE); CREATE TABLE g(id int PRIMARY KEY, cid int REFERENCES c(id) ON DELETE CASCADE); CREATE TABLE unt(id int PRIMARY KEY); INSERT INTO unt VALUES (7)")?
+        let batches: Vec<str> = []
+        for batch in 0u64..16 {
+            let values: Vec<str> = []
+            for i in (batch*128)..((batch+1)*128) { values.push("($i,$i)") }
+            let list = std.text.join(values, ",")
+            diff_query(mut e, mut main, 2, "INSERT INTO p VALUES $list")?
+            batches.push(move list)
+        }
+        let fork = e.manage(3, .Fork { branch: 0, at: .Head, name: [1] })?
+        let work = Session.new(fork)
+        for list in batches { diff_query(mut e, mut main, 4, "INSERT INTO c VALUES $list; INSERT INTO g VALUES $list")? }
+        diff_query(mut e, mut work, 5, "UPDATE p SET id=id+4096 WHERE id<256; DELETE FROM p WHERE id>=256 AND id<512; UPDATE p SET payload=-1 WHERE id>=512 AND id<768; CREATE TABLE added(id int PRIMARY KEY, payload int)")?
+        for i in 0..2 { diff_query(mut e, mut work, 5, "INSERT INTO added VALUES ${batches[i]}")? }
+        let p = stage_fork_review(mut e, 6, fork, [parser.review_check("SELECT EXISTS(SELECT 1 FROM unt WHERE id=7)")])?
+        assert p.checks == [true] && p.actions.len() == 3 &&
+            p.actions[0].table == "c" && p.actions[0].event == "UPDATE" && p.actions[0].rows == 256 &&
+            p.actions[1].table == "c" && p.actions[1].event == "DELETE" && p.actions[1].rows == 256 &&
+            p.actions[2].table == "g" && p.actions[2].event == "DELETE" && p.actions[2].rows == 256
+        let ad = cand_rows(p, "added")?
+        assert ad.len() == 256 && ad[255] == [.Int4(255), .Int4(255)]
+        let (pi, ci, gi) = (find_table(p.candidate, "p") ?? fail NotFound {}, find_table(p.candidate, "c") ?? fail NotFound {}, find_table(p.candidate, "g") ?? fail NotFound {})
+        assert p.candidate[pi].rows.len() == 1792 && p.candidate[pi].rows[0] == [.Int4(512), .Int4(-1)] && p.candidate[pi].locators[1536] == 1 && p.candidate[pi].rows[1536][0] == .Int4(4096)
+        assert p.candidate[ci].rows[0] == [.Int4(0), .Bigint(4096)] && p.candidate[ci].rows[256] == [.Int4(512), .Bigint(512)]
+        assert p.candidate[gi].rows.len() == 1792 && p.candidate[gi].locators[256] == 513
+        p.validate()
+        assert p.status == "ready" && p.cost.rows == 2048 && !p.edits.is_empty()
+    }
+}
+
+@tag("native")
+test "wave5 portable export counts framing and checksum and stops before rebuilding an oversized heap" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.create_dir("source")?
+        std.sys.Fs.create_dir("dest")?
+        {
+            let e = open_engine("source", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            diff_query(mut e, mut s, 1, "CREATE TABLE t(v text)")?
+            let text = std.text.repeat("x", 3500)
+            let values = "('$text')${std.text.repeat(",('$text')", 19)}"
+            for _ in 0..4 { diff_query(mut e, mut s, 2, "INSERT INTO t VALUES $values")? }
+            let (small, _) = e.history(2, .Branch { id: 0, at: .Head })?
+            defer e.finish_history(small)?
+            let bytes = export_view(mut e, 2, small)?
+            assert bytes.len() > 280000 && bytes.len() < 500000
+            assert export_bounded(mut e, 2, small, bytes.len()-1)?.is_none()
+            assert export_bounded(mut e, 2, small, 0)?.is_none()
+            let .Some(exact) = export_bounded(mut e, 2, small, bytes.len())? else { fail NotFound {} }
+            assert exact == bytes
+            let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+            defer branches.Database.close(move db)
+            let _ = import_trusted(mut db, 3, exact, std.crypto.sha256(exact))?
+            assert db.latest(0, catalog.heap("t", 80)?)?.is_some()
+            for _ in 0..4 { diff_query(mut e, mut s, 3, "INSERT INTO t VALUES $values")? }
+            let (large, _) = e.history(3, .Branch { id: 0, at: .Head })?
+            defer e.finish_history(large)?
+            assert export_bounded(mut e, 3, large, 500000)?.is_none()
+            assert export_view(mut e, 3, large)?.len() > 500000
+        }
+        // A late invalid row distinguishes early overflow from validation
+        // of the entire artifact followed by a length check.
+        {
+            let db = branches.Database.open("source", .Recover, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            let _ = db.apply(4, .Write { branch: 0, changes: [.{ key: catalog.heap("t", 160)?, value: .Some([1]) }] })?
+        }
+        let e = open_engine("source", .Recover)?
+        defer transactions.Engine.close(move e)
+        let (bad, _) = e.history(5, .Branch { id: 0, at: .Head })?
+        defer e.finish_history(bad)?
+        assert export_bounded(mut e, 5, bad, 500000)?.is_none()
+        assert try { let _ = export_bounded(mut e, 5, bad, 600000)?; false } catch { catalog.Error.Corrupt => true, _ => ? }
+    }
+}
+
+@tag("native")
+test "wave5 masking indexes every rule and regenerates each row in deterministic group order" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.create_dir("source")?
+        std.sys.Fs.create_dir("dest")?
+        let e = open_engine("source", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        diff_query(mut e, mut s, 1, """
+            CREATE TABLE t(a int, b int, label text, total int GENERATED ALWAYS AS (a+b) STORED);
+            INSERT INTO t(a,b,label) VALUES (70,90,'one'), (50,70,'two'), (70,50,'three')
+            """)?
+        let (access, _) = e.history(2, .Branch { id: 0, at: .Head })?
+        defer e.finish_history(access)?
+        let rules = Policy { columns: [
+            .{ table_id: 16384, column_id: 4, r#type: "integer", action: "keep" },
+            .{ table_id: 16384, column_id: 2, r#type: "integer", action: "synthetic", group: .Some("ids") },
+            .{ table_id: 16384, column_id: 3, r#type: "text", action: "constant", value: .Some(string_value("redacted")) },
+            .{ table_id: 16384, column_id: 1, r#type: "integer", action: "synthetic", group: .Some("ids") },
+        ] }
+        let bytes = e.read_history(2, access) { db, reader => mask_image(db, reader, rules)? }?
+        let _ = masked_changes(bytes)?
+        let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+        defer branches.Database.close(move db)
+        let _ = import_trusted(mut db, 3, bytes, std.crypto.sha256(bytes))?
+        let table = catalog.decode(db.latest(0, catalog.table_key("t")?)? ?? fail NotFound {})?
+        for (id, a, b) in [(1u64, 1i32, 3i32), (2, 2, 1), (3, 1, 2)] {
+            let data = db.latest(0, catalog.heap("t", id)?)? ?? fail NotFound {}
+            assert catalog.decode_row(table, data)? == [.Int4(a), .Int4(b), .Text("redacted"), .Int4(a+b)]
+        }
+        let extra = rules.columns[0].clone()
+        rules.columns.push(extra)
+        for column in [4u64, 5] {
+            rules.columns[4].column_id = column
+            assert try { let _ = e.read_history(2, access) { source, reader => mask_image(source, reader, rules)? }?; false } catch { catalog.Error.Invalid => true, _ => ? }
+        }
+        let _ = rules.columns.pop()?
+        let _ = rules.columns.pop()?
+        assert try { let _ = e.read_history(2, access) { source, reader => mask_image(source, reader, rules)? }?; false } catch { catalog.Error.Invalid => true, _ => ? }
+    }
+}
+
+@tag("native")
+test "wave5 stage_review skips loading unchanged target tables unless referenced by checks" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        let (e, main, fork, work) = open_review_fork("data", "CREATE TABLE big_u(id int PRIMARY KEY, payload text); INSERT INTO big_u SELECT n, 'row-' || n::text FROM generate_series(1, 500) g(n); CREATE TABLE up(id int PRIMARY KEY); CREATE TABLE uc(id int PRIMARY KEY, pid int REFERENCES up(id)); INSERT INTO up VALUES (1); INSERT INTO uc VALUES (10, 1); CREATE TABLE sc(id int PRIMARY KEY, v text); INSERT INTO sc VALUES (1, 'before')", 2)?
+        defer transactions.Engine.close(move e)
+        diff_query(mut e, mut work, 3, "UPDATE sc SET v = 'after' WHERE id = 1")?
+
+        let p = stage_fork_review(mut e, 4, fork, [])?
+        assert cand_rows(p, "big_u")?.is_empty() && cand_rows(p, "sc")? == [[.Int4(1), .Text("after")]]
+        p.validate()
+        assert p.status == "ready"
+
+        let fk_c = stage_fork_review(mut e, 5, fork, [parser.review_check("SELECT EXISTS (SELECT 1 FROM uc WHERE id = 10)")])?
+        assert cand_rows(fk_c, "big_u")?.is_empty() && cand_rows(fk_c, "up")? == [[.Int4(1)]] && fk_c.checks == [true]
+        fk_c.validate()
+        assert fk_c.status == "ready"
+
+        let chk = stage_fork_review(mut e, 6, fork, [parser.review_check("SELECT EXISTS (SELECT 1 FROM big_u WHERE id = 500)")])?
+        assert cand_rows(chk, "big_u")?.len() == 500 && chk.checks == [true]
+        chk.validate()
+        assert chk.status == "ready"
+
+        diff_query(mut e, mut main, 7, "CREATE TABLE sparse_big(id int PRIMARY KEY, body text); INSERT INTO sparse_big VALUES (1, 'head')")?
+        {
+            let tx = e.begin(0, .ReadCommitted, false)?
+            e.start_at(tx, 8)?
+            let id = object_id(mut e, tx, "sparse_big")?
+            assert id != 0
+            let _ = e.reserve_range(tx, catalog.counter(id), 1000000, true)?
+            e.end_statement(tx)?
+            let _ = e.commit_tx(tx, 8)?
+        }
+        diff_query(mut e, mut main, 9, "INSERT INTO sparse_big SELECT g, repeat('z', 2048) FROM generate_series(2, 200) g")?
+        let cut = e.version()?
+        let (access, _) = e.history(10, .Branch { id: 0, at: .Version(cut) })?
+        defer { e.finish_history(access) ?? () }
+        assert export_bounded(mut e, 10, access, 100000)?.is_none()
+    }
+}

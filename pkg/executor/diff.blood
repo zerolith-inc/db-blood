@@ -42,6 +42,8 @@ priv struct Image {
     indexes: Vec<Secondary>,
     rows: Vec<Vec<keys.Value>>,
     locators: Vec<u64> = [],
+    // Review slots stay stable through the final referential action.
+    deleted: Set<u64> = Set.new(),
     // Committed row locator and generated value positions.
     high: u64 = 0,
     sequences: Map<u64,u64> = Map.new(),
@@ -97,18 +99,30 @@ priv fn table_rows(db: branches.Database, reader: u64, table: catalog.Table, sto
     rows
 }
 
+priv fn heap_delta_range(all_deltas: [branches.Delta], storage: str) -> (u64, u64) fails { catalog.Error } {
+    let heap = catalog.heap_group(storage)?
+    let start = all_deltas.partition_point { entry => std.bytes.cmp(entry.key, heap.lower) == .Less }
+    let end = match heap.upper {
+        .Some(hi) => start + all_deltas[start..].partition_point { entry => std.bytes.cmp(entry.key, hi) == .Less },
+        .None => all_deltas.len(),
+    }
+    (start, end)
+}
+
 priv fn delta_table_edits(db: branches.Database, original: u64, reader: u64,
     has_heap_deltas: bool, all_deltas: [branches.Delta],
     old_storage: str, old_table: catalog.Table, new_storage: str, new_table: catalog.Table)
     -> Vec<catalog.RowChange> fails { branches.Error, catalog.Error } {
     if !new_table.view.is_empty() { return [] }
     let pk = catalog.primary_columns(old_table)?
-    if has_heap_deltas && !pk.is_empty() && old_storage == new_storage && pk == catalog.primary_columns(new_table)? {
-        let heap = catalog.heap_group(new_storage)?
-        let start = all_deltas.partition_point { entry => std.bytes.cmp(entry.key, heap.lower) == .Less }
-        let end = match heap.upper {
-            .Some(hi) => start + all_deltas[start..].partition_point { entry => std.bytes.cmp(entry.key, hi) == .Less },
-            .None => all_deltas.len(),
+    if has_heap_deltas && old_storage == new_storage && pk == catalog.primary_columns(new_table)? {
+        let (start, end) = heap_delta_range(all_deltas, new_storage)?
+        // An unchanged keyless heap has no multiplicity edits. Otherwise
+        // counts must include equal rows outside the changed locators.
+        if start == end && old_table.columns == new_table.columns { return [] }
+        if pk.is_empty() {
+            return catalog.row_diff(old_table, table_rows(db, original, old_table, old_storage)?,
+                new_table, table_rows(db, reader, new_table, new_storage)?)?
         }
         let old_rows: Vec<Vec<keys.Value>> = []
         let new_rows: Vec<Vec<keys.Value>> = []
@@ -126,7 +140,13 @@ priv fn delta_table_edits(db: branches.Database, original: u64, reader: u64,
 
 priv fn images(db: branches.Database, reader: u64) -> (Vec<Image>, u64) fails { branches.Error, catalog.Error } {
     let (result, reserved) = schemas(db, reader)?
+    load_images(db, reader, mut result, Set.new())?
+    (result, reserved)
+}
+
+priv fn load_images(db: branches.Database, reader: u64, mut result: Vec<Image>, skip: Set<str>) fails { branches.Error, catalog.Error } {
     for i in 0..result.len() {
+        if skip.contains(result[i].storage) { continue }
         result[i].high = mark(db, reader, catalog.counter(result[i].id.oid))?
         for pos in sequence_columns(result[i].table) {
             let number = attribute_number(result[i].table,pos)
@@ -141,7 +161,6 @@ priv fn images(db: branches.Database, reader: u64) -> (Vec<Image>, u64) fails { 
             result[i].rows.push(move row)
         }
     }
-    (result, reserved)
 }
 
 // Keep internal lookup keys out of logical records. Escape a dot
@@ -741,7 +760,7 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
         if image.table.view.is_empty() && inherited.get_cloned(image.storage) is .Some(i) &&
             common[i].storage == image.storage {
             let pk = catalog.primary_columns(base[i].table)?
-            if !pk.is_empty() && pk == catalog.primary_columns(image.table)? { break true }
+            if pk == catalog.primary_columns(image.table)? { break true }
         }
     } else { false }
     let (has_heap_deltas, heap_deltas): (bool, Vec<branches.Delta>) = if !any_delta_table {

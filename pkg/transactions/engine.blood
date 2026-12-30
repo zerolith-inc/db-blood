@@ -19,6 +19,7 @@ priv struct Transaction {
     level: Isolation,
     read_only: bool,
     connection: u64 = 0,
+    advisory_keys: Set<(bool, i64)> = Set.new(),
     database: str = "main",
     advisory_wait: Option<AdvisoryTag> = .None,
     snapshot_taken: bool = false,
@@ -51,7 +52,7 @@ priv struct Transaction {
     reservations: Map<(Vec<u8>, u64, bool), u64> = Map.new(),
     scopes: Vec<Savepoint>,
     next_scope: u64,
-    reads: Vec<branches.ReadSpan>,
+    reads: ReadSpanSet = .{},
     ssi: SerializableState = .{},
     // Like reads, durable allocation versions survive ROLLBACK TO.
     own_allocations: std.BTreeSet<u64>,
@@ -71,7 +72,7 @@ pub linear struct Engine {
     priv schedule_head: u64 = 0,
     priv schedule_epoch: u64 = 0,
     priv active: Vec<Transaction>,
-    priv serial: Vec<SerializableCommit> = [],
+    priv serial: Map<u64, SerialHistory> = Map.new(),
     priv slots: Map<u64, u64> = Map.new(),
     priv batching: bool = false,
     priv staging_scope: bool = false,
@@ -83,10 +84,15 @@ pub linear struct Engine {
     priv successor_slots: u64 = 0,
     priv inflight_commit: Option<InFlightCommit> = .None,
     priv pending: PendingCounters = .{},
+    priv highs: Map<(u64, Vec<u8>), CounterHigh> = Map.new(),
+    priv queued_highs: Map<(u64, Vec<u8>), u64> = Map.new(),
+    priv counter_prefix: Vec<branches.BatchPrefix> = [branches.BatchPrefix.new()],
     priv accounts: Vec<Account> = [],
+    priv account_slots: Map<str, u64> = Map.new(),
+    priv unsettled: Set<u64> = Set.new(),
     priv backends: Map<u64,u32> = Map.new(),
     priv listeners: Vec<Listener> = [],
-    priv advisory: Vec<Advisory> = [],
+    priv advisory: Vec<AdvisoryState> = [AdvisoryState {}],
     priv deadlock_lines: Vec<str> = [],
     priv manager: locks.Manager,
     priv next: u64,
@@ -104,13 +110,14 @@ pub fn Engine.new(move db: branches.Database) -> Engine {
 pub fn Engine.instance_id(e: Engine) -> u64 { e.instance }
 
 pub fn Engine.lock_blocked(e: Engine, id: u64) -> bool {
-    for tx in e.active {
-        if tx.id != id { continue }
+    if e.slots.lookup(id) is .Some(i) {
+        let tx = e.active[i]
         if advisory_blocked(e, tx) { return true }
         if !tx.safe_wait.is_empty() && !unsafe_snapshot(e, tx) {
-            for peer in e.active { if waiting_for_writer(tx, peer) { return true } }
+            for writer in tx.safe_wait {
+                if e.slots.lookup(writer) is .Some(j) && serial_peer(e.active[j], tx.branch) { return true }
+            }
         }
-        break
     }
     e.manager.blocked(id)
 }
@@ -132,8 +139,8 @@ pub fn Engine.blocking_pids(e: Engine, id: u64) -> Map<u32,Vec<u32>> fails { Err
         let .Some(pid) = e.backends.get_cloned(tx.connection) else { continue }
         let pids: Vec<u32> = []
         for owner in e.manager.blockers(tx.id) {
-            for other in e.active {
-                if other.id == owner && e.backends.get_cloned(other.connection) is .Some(other_pid) { pids.push(other_pid) }
+            if e.slots.lookup(owner) is .Some(j) && e.backends.lookup(e.active[j].connection) is .Some(other_pid) {
+                pids.push(other_pid)
             }
         }
         for other in e.active {
@@ -150,9 +157,7 @@ pub fn Engine.blocking_pids(e: Engine, id: u64) -> Map<u32,Vec<u32>> fails { Err
 }
 
 priv fn owner_pid(e: Engine, owner: u64) -> u32 {
-    for tx in e.active {
-        if tx.id == owner && e.backends.get_cloned(tx.connection) is .Some(pid) { return pid }
-    }
+    if e.slots.lookup(owner) is .Some(i) && e.backends.lookup(e.active[i].connection) is .Some(pid) { return pid }
     owner.to_u32()
 }
 
@@ -257,7 +262,7 @@ priv fn begin_with(mut e: Engine, level: Isolation, read_only: bool, access: bra
     e.slots.insert(id, e.active.len())
     e.active.push(.{
         id, branch: access.target(), access, level, read_only, reader: access.reader() ?? 0, executing: false, failed: false,
-        visible_edits: 0, prior_edits: 0, prior_ranges: 0, ranges: [], scopes: [], next_scope: 1, reads: [],
+        visible_edits: 0, prior_edits: 0, prior_ranges: 0, ranges: [], scopes: [], next_scope: 1, reads: .{},
         own_allocations: std.BTreeSet.new(), locked: .None, waiting: .None, relation: .None,
     })
     id
@@ -349,6 +354,10 @@ priv fn start_with(mut e: Engine, i: u64, admission: Result<(branches.Access, u6
     e.active[i].probe_mark = .None
     if e.active[i].level is .Serializable && !e.active[i].snapshot_taken {
         e.active[i].ssi.cut = e.db.cut(reader)?
+        let branch = e.active[i].branch
+        let history = e.serial.remove(branch) ?? SerialHistory {}
+        let _ = history.cuts.insert((e.active[i].ssi.cut, e.active[i].id))
+        e.serial.insert(branch, move history)
     }
     e.active[i].snapshot_taken = true
     e.active[i].executing = true
@@ -359,7 +368,7 @@ priv fn finish_reader(mut e: Engine, i: u64) fails { branches.Error } {
         // Borrowed history survives an abort, rollback or read-only commit.
         if e.active[i].access.reader().is_none() { e.db.finish(e.active[i].reader)? }
         e.active[i].reader = 0
-        if e.active[i].level is .Serializable { forget_serial_commits(mut e, e.active[i].branch) }
+        if e.active[i].level is .Serializable && !e.active[i].ssi.safe { forget_serial_commits(mut e, i) }
     }
 }
 
@@ -413,6 +422,9 @@ priv fn remove_transaction(mut e: Engine, i: u64) fails { branches.Error } {
     e.manager.finish(id)
     discard_portals(mut e, i, 0)?
     finish_reader(mut e, i)?
+    for key in e.active[i].counters.keys_view() {
+        update_high(mut e.highs, e.active[i], key, 0)
+    }
     let _ = e.slots.remove(id)
     let _ = e.active.swap_remove(i) ?? fail branches.Error.Corrupt
     if i < e.active.len() { e.slots.insert(e.active[i].id, i) }
@@ -506,7 +518,7 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
     // allocations and other changes still need snapshot validation.
     if e.active[i].level is .Serializable {
         observe_allocations(mut e, i, false)?
-        let stale = e.active[i].ssi.doomed || changed(e, mut e.active[i])?
+        let stale = e.active[i].ssi.doomed || changed(e, e.active[i])?
         if stale {
             e.abort(id)?
             fail .Serialization

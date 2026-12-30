@@ -57,6 +57,17 @@ priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound, Diagno
     fail NotFound {}
 }
 
+priv fn next_sublink_id(data: CatalogData, node: std.json.Value) -> u64 {
+    if data.step_epoch == 0 { return std.sync.next_unique_id() }
+    let buf: Vec<u8> = []
+    buf.push_u64_be(data.step_epoch)
+    buf.push_u32_be(parser.value_location(node).to_u32())
+    buf.push_str(std.json.encode(node))
+    let digest = std.crypto.sha256(buf)
+    let id = std.bytes.load_u64_be(digest, 0)
+    if id == 0 { 1 } else { id }
+}
+
 priv fn missing_operator(a: u64, b: u64, name: str, position: i32) -> Diagnostic {
     let types = catalog_types()
     let left = type_display(types, "$a") ?? "unknown"
@@ -308,50 +319,72 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             // Bind every range and predicate but never evaluate arbitrary
             // target expressions just to establish existence.
             if (try query.get("targetList")) is .Ok(targets) {
-                for i in 0..targets.len() { let _ = targets.at(i)?.get("ResTarget")?.get("val")?.get("A_Const")? }
+                for i in 0..targets.len() {
+                    let val = targets.at(i)?.get("ResTarget")?.get("val")?
+                    if (try val.get("A_Const")).is_err() && (try val.get("ColumnRef")).is_err() { fail NotFound {} }
+                }
             }
             let output = catalog_nested(data, query, columns, [])?
-            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
-            return .{ field: .{ name: "exists", oid: 16 }, op: .Exists(query.clone()), args: move output.bindings, sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
+            let (cacheable, outer_slots) = nested_slots(output)
+            return .{ field: .{ name: "exists", oid: 16 }, op: .Exists(query.clone()), args: move output.bindings, sublink_id: next_sublink_id(data, link), outer_slots, cacheable }
         }
         if kind == "ANY_SUBLINK" {
             let arg = catalog_expr(data, columns, link.get("testexpr")?)?
-            if attribute(query,"op")? == "SETOP_UNION" { return partition_member(data, columns, query, move arg)? }
+            if attribute(query,"op")? == "SETOP_UNION" {
+                let special: Option<Scalar> = try { .Some(partition_member(data, columns, query, arg.clone())?) } catch {
+                    NotFound => .None,
+                    _ => ?,
+                }
+                if special is .Some(partition) { return partition }
+            }
             let output = catalog_nested(data,query,columns,[])?
             if output.columns.len() != 1 { fail Diagnostic { code: "42601" } }
+            for b in output.bindings {
+                if bound_has_outer_aggregate(b, 1) { fail NotFound {} }
+            }
             // Convert each candidate like the operand of an ordinary "=".
             let right = output.columns[0].field.oid
             let (a, b) = catalog_operator(arg.field.oid, right, "=", parser.value_location(link))?
             let item = Scalar { field: .{ name: "", oid: right }, op: .Subject }
-            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            let (cacheable, outer_slots) = nested_slots(output)
             return .{ field: .{ name: "?column?", oid: 16 }, op: .Membership(query.clone()),
                 args: [catalog_coerce(move arg, a, data.time_zone)?, catalog_coerce(move item, b, data.time_zone)?],
-                sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
+                sublink_bindings: move output.bindings,
+                sublink_id: next_sublink_id(data, link), outer_slots, cacheable }
         }
         if kind == "ARRAY_SUBLINK" {
             let output = catalog_nested(data, query, columns, [])?
             if output.columns.len() != 1 || output.columns[0].field.oid != 19 { fail NotFound {} }
-            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
-            return .{ field: .{ name: "array", oid: 1003 }, op: .Subquery(query.clone(), move output.sort), args: move output.bindings, sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
+            let (cacheable, outer_slots) = nested_slots(output)
+            return .{ field: .{ name: "array", oid: 1003 }, op: .Subquery(query.clone(), move output.sort), args: move output.bindings, sublink_id: next_sublink_id(data, link), outer_slots, cacheable }
         }
         if kind != "EXPR_SUBLINK" { fail NotFound {} }
-        if (try query.get("fromClause")) is .Ok(from) && (try from.at(0)?.get("RangeFunction")) is .Ok(series) {
-            return publication_aggregate(data, columns, query, series)?
+        if (try query.get("fromClause")) is .Ok(from) && from.len() == 2 && (try from.at(0)?.get("RangeFunction")) is .Ok(series) {
+            let pub_agg: Option<Scalar> = try { .Some(publication_aggregate(data, columns, query, series)?) } catch {
+                NotFound {} => .None,
+                _ => ?,
+            }
+            if move pub_agg is .Some(special) { return special }
         }
         let output = catalog_nested(data, query, columns, [])?
         if output.columns.len() != 1 { fail NotFound {} }
         let field = output.columns[0].field
         result.field = .{ name: field.name.clone(), oid: field.oid }
-        if !output.bindings.is_empty() && output.bindings[0].op is .Aggregate(_,_) && outer_arguments(output.bindings[0]) {
+        if (try query.get("groupClause")) is .Err(_) && (try query.get("havingClause")) is .Err(_) &&
+            (try query.get("distinctClause")) is .Err(_) && (try query.get("windowClause")) is .Err(_) &&
+            (try query.get("sortClause")) is .Err(_) && (try query.get("limitCount")) is .Err(_) &&
+            (try query.get("limitOffset")) is .Err(_) && (try query.get("withClause")) is .Err(_) &&
+            (try query.get("valuesLists")) is .Err(_) && attribute(query, "op")? == "SETOP_NONE" &&
+            !output.bindings.is_empty() && outer_aggregate_expr(output.bindings[0]) {
             let raw = query.get("targetList")?.at(0)?.get("ResTarget")?.get("val")?
             result.op = .OuterAggregate(query.clone())
             result.args = [catalog_expr(data,columns,raw)?]
             return result
         }
-        let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+        let (cacheable, outer_slots) = nested_slots(output)
         result.op = .Subquery(query.clone(), move output.sort)
         result.args = move output.bindings
-        result.sublink_id = std.sync.next_unique_id()
+        result.sublink_id = next_sublink_id(data, link)
         result.outer_slots = move outer_slots
         result.cacheable = cacheable
         return result
@@ -456,7 +489,7 @@ priv fn catalog_binary(data: CatalogData, op: std.json.Value, kind: str, name: s
         }
     }
     if catalog.element_type(rhs.field.oid) != 0 || catalog.element_type(lhs.field.oid) != 0 {
-        return array_operator(move lhs, move rhs, name, kind, parser.value_location(op))?
+        return array_operator(data, op, move lhs, move rhs, name, kind, parser.value_location(op))?
     }
     if kind == "AEXPR_DISTINCT" || kind == "AEXPR_NOT_DISTINCT" {
         let cmp = catalog_compare(move lhs, move rhs, "=", parser.value_location(op), data.time_zone)?
@@ -567,6 +600,11 @@ priv fn collect_outer_refs(expr: Scalar, inner_width: u64, mut slots: Vec<u64>) 
     true
 }
 
+priv fn nested_slots(output: CatalogRows) -> (bool, Vec<u64>) {
+    if output.independent_set { return (true, []) }
+    sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+}
+
 priv fn sublink_outer_slots(enabled: bool, bindings: [Scalar], inner_width: u64) -> (bool, Vec<u64>) {
     let slots: Vec<u64> = []
     if !enabled { return (false, move slots) }
@@ -584,20 +622,21 @@ priv fn sublink_outer_slots(enabled: bool, bindings: [Scalar], inner_width: u64)
 priv fn catalog_nested(data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>])
     -> CatalogRows fails { NotFound, Diagnostic } {
     let changes = ScalarEffects {}
-    catalog_nested_with(mut changes, data, query, columns, row)?
+    catalog_nested_with(mut changes, data, query, columns, row, .Some(0), row.is_empty())?
 }
 
-priv fn catalog_nested_with(mut changes: ScalarEffects, data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>])
+priv fn catalog_nested_with(mut changes: ScalarEffects, data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>], demand: Option<u64> = .None, bind_only: bool = false, for_exists: bool = false)
     -> CatalogRows fails { NotFound, Diagnostic } {
     let outer: Vec<CatalogColumn> = []
     catalog_add_outer(mut outer, columns)
     if (try query.get("fromClause")) is .Ok(_) || (try query.get("valuesLists")) is .Ok(_) || attribute(query, "op")? != "SETOP_NONE" {
-        return catalog_select_with(mut changes, data, query, outer, row, true)?
+        return catalog_select_with(mut changes, data, query, outer, row, true, false, false, demand, bind_only, for_exists)?
     }
     parser.value_fields(query, ["targetList", "whereClause", "sortClause", "limitOption", "op"])?
+    let missing_outer = !outer.is_empty() && row.is_empty()
     let input = CatalogRows { columns: move outer }
-    if !row.is_empty() { input.rows.push(row.to_vec()) }
-    catalog_project_with(mut changes, data, move input, query, row.is_empty())?
+    if !bind_only && !missing_outer { input.rows.push(row.to_vec()) }
+    catalog_project_with(mut changes, data, move input, query, bind_only || missing_outer, [], false, demand, for_exists)?
 }
 
 // Only the empty publication catalog uses a series over an int2vector.
@@ -1056,6 +1095,10 @@ priv fn catalog_in(data: CatalogData, columns: [CatalogColumn], move lhs: Scalar
             result.args.push(catalog_compare(move subject, move arg, "=", parser.value_location(op), data.time_zone)?)
         }
     }
+    if grouped && constants == args.len() && (for i in 1..result.args.len() {
+        let comparison = result.args[i]
+        if !(comparison.op is .Compare(_)) || !constant_list(comparison.args[1]) { break false }
+    } else { true }) { result.sublink_id = next_sublink_id(data, op) }
     // Share the resolved left operand when every operator uses the same
     // input type. Mixed signatures retain their independent conversions.
     let first = result.args[1]

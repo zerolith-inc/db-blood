@@ -7,12 +7,35 @@ priv fn node_index(c: Catalog, cut: u64) -> u64 {
     c.nodes.view_of().partition_point { node => node.id < cut }
 }
 
-priv fn sorted(changes: Vec<types.Change>) -> Vec<types.Change> {
+priv fn is_strictly_sorted(changes: [types.Change]) -> bool {
+    for i in 1..changes.len() {
+        if std.bytes.cmp(changes[i - 1].key, changes[i].key) != .Less { return false }
+    }
+    true
+}
+
+priv fn latest_change_positions(changes: [types.Change]) -> std.BTreeMap<Vec<u8>, u64> {
     let latest: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new()
     for i in 0..changes.len() {
         latest.insert(changes[i].key.clone(), i)
     }
-    let rows: Vec<types.Change> = []
+    move latest
+}
+
+priv fn sort_changes_owned(move changes: Vec<types.Change>) -> Vec<types.Change> {
+    if is_strictly_sorted(changes) { return move changes }
+    let latest = latest_change_positions(changes)
+    let rows: Vec<types.Change> = Vec.with_capacity(latest.len())
+    latest.for_each { _, i =>
+        rows.push(std.mem.replace(mut changes[i], .{ key: [], value: .None }))
+    }
+    move rows
+}
+
+priv fn sorted(changes: Vec<types.Change>) -> Vec<types.Change> {
+    if is_strictly_sorted(changes) { return changes.clone() }
+    let latest = latest_change_positions(changes)
+    let rows: Vec<types.Change> = Vec.with_capacity(latest.len())
     latest.for_each { _, i => rows.push(changes[i].clone()) }
     rows
 }
@@ -47,6 +70,71 @@ priv fn visit_delta(c: Catalog, cut: u64, base: u64, lower: Vec<u8>, upper: Opti
             let key = rows[j].key
             if upper is .Some(hi) && std.bytes.cmp(key, hi) != .Less { break }
             if visit(key, .{ node: i, row: j }) { return .Stopped }
+        }
+        at = node.prior
+    }
+    if at == base { .Complete } else { .Unrelated }
+}
+
+// Validate an entire transaction read set (point lookups and coalesced sorted
+// spans) in one single traversal from cut down to base.
+priv fn delta_reads_changed(c: Catalog, cut: u64, base: u64, points: Set<Vec<u8>>, spans: [ReadSpan],
+    excluded: std.BTreeSet<u64>) -> RangeResult {
+    let at = cut
+    while at > base {
+        let i = node_index(c, at)
+        let node = c.nodes[i]
+        if !(node.versions.is_empty() && excluded.contains(node.id)) {
+            let rows = node.changes
+            let k = rows.len()
+            if k > 0 && !points.is_empty() {
+                if k <= points.len() {
+                    for j in 0..k {
+                        if points.contains(rows[j].key) {
+                            let version = row_version(node, j)
+                            if version > base && !excluded.contains(version) { return .Stopped }
+                        }
+                    }
+                } else {
+                    for key in points.items_view() {
+                        let j = rows.view_of().partition_point { row => std.bytes.cmp(row.key, key) == .Less }
+                        if j < k && rows[j].key == key {
+                            let version = row_version(node, j)
+                            if version > base && !excluded.contains(version) { return .Stopped }
+                        }
+                    }
+                }
+            }
+            let s_len = spans.len()
+            let r = 0u64
+            let s = 0u64
+            while r < k && s < s_len {
+                if spans[s].upper is .Some(hi) && std.bytes.cmp(hi, rows[r].key) != .Greater {
+                    if s_len - s > 8 {
+                        let step = spans[s..].partition_point { sp =>
+                            sp.upper is .Some(end) && std.bytes.cmp(end, rows[r].key) != .Greater
+                        }
+                        s += std.num.max(step, 1)
+                    } else {
+                        s += 1
+                    }
+                    continue
+                }
+                if std.bytes.cmp(rows[r].key, spans[s].lower) == .Less {
+                    if k - r > 8 {
+                        let step = rows.view_of()[r..].partition_point { row =>
+                            std.bytes.cmp(row.key, spans[s].lower) == .Less
+                        }
+                        r += std.num.max(step, 1)
+                    } else {
+                        r += 1
+                    }
+                    continue
+                }
+                let version = row_version(node, r)
+                if version > base && !excluded.contains(version) { return .Stopped }
+                r += 1
+            }
         }
         at = node.prior
     }

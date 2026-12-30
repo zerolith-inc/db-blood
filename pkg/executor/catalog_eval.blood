@@ -8,6 +8,15 @@ priv fn ordered(oid: u64, value: Option<str>) -> Option<str> fails { Diagnostic 
 priv struct MemberSet { empty: bool = false, has_null: bool = false, members: Set<str> = Set.new() }
 
 priv struct ScalarEffects {
+    types: TypeIndex = .{},
+    zones: Map<str,time.TimeZone> = Map.new(),
+    lists: Map<u64,MemberSet> = Map.new(),
+    recursive_depth: u64 = 0,
+    recursive_deduped: bool = false,
+    recursive_cols: Vec<CatalogColumn> = [],
+    recursive_seen: Set<Vec<u8>> = Set.new(),
+    static_joins: Map<i32,JoinCandidates> = Map.new(),
+    heap_indexes: Map<u64, Map<str, Vec<u64>>> = Map.new(),
     settings: Vec<SettingChange> = [],
     row: u64 = 0,
     calls: u64 = 0,
@@ -98,7 +107,7 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             if unknown { .None } else { .Some("f") }
         },
         .Grouping | .OuterAggregate(_) | .Unavailable | .Window(_) | .Aggregate(_, _) => fail NotFound {},
-        .Choose(name) => evaluate_choice(data, columns, row, expr, name)?,
+        .Choose(name) => evaluate_choice(mut changes, data, columns, row, expr, name)?,
         .NullIf => {
             let a = eval_target(mut changes, data, columns, row, args[0])?
             let b = eval_target(mut changes, data, columns, row, args[1])?
@@ -107,15 +116,19 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Exists(query) => {
             if expr.cacheable && sublink_cache_key(expr.sublink_id, expr.outer_slots, row) is .Some(ckey) {
                 if changes.exists_cache.get_cloned(ckey) is .Some(hit) { return .Some(pg_bool(hit)) }
-                let output = catalog_nested_with(mut changes, data, query, columns, row)?
+                let output = catalog_nested_with(mut changes, data, query, columns, row, .Some(1), false, true)?
                 flatten_catalog_settings(mut changes.settings, mut output)
                 let hit = !output.rows.is_empty()
                 changes.exists_cache.insert(move ckey, hit)
                 return .Some(pg_bool(hit))
             }
-            let output = catalog_nested_with(mut changes, data, query, columns, row)?
+            let output = catalog_nested_with(mut changes, data, query, columns, row, .Some(1), false, true)?
             flatten_catalog_settings(mut changes.settings, mut output)
             .Some(pg_bool(!output.rows.is_empty()))
+        },
+        .Math(_) if catalog_integer(expr.field.oid) => {
+            let .Some(n) = integer_target(mut changes,data,columns,row,expr)? else { return .None }
+            .Some("$n")
         },
         .Bitwise(_) | .Math(_) => {
             let .Some(a) = eval_target(mut changes, data, columns, row, args[0])? else { return .None }
@@ -142,17 +155,6 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 }
                 if expr.field.oid == 1700 { return .Some(decimal_math(a,b,op)?) }
                 if expr.field.oid == 700 || expr.field.oid == 701 { return .Some(float_math(a,b,op,expr.field.oid)?) }
-            }
-            let left = std.num.parse_i64(a) ?? fail NotFound {}
-            let right = std.num.parse_i64(b) ?? fail NotFound {}
-            if expr.op is .Math(op) {
-                let number = try { integer_math(left, right, op, expr.field.oid)? } catch {
-                    Diagnostic { code: "22003", .. } => fail Diagnostic {
-                        code: "22003", message: "${integer_name(expr.field.oid)} out of range",
-                    },
-                    _ => ?,
-                }
-                return .Some("$number")
             }
             fail NotFound {}
         },
@@ -185,7 +187,7 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             let items = vector_items(args[0].field.oid, raw)?
             if items.len() > 1 { fail NotFound {} }
             if !subscripts { return if items.is_empty() { .None } else { items[0].clone() } }
-            if eval_target(mut changes, data, columns, row, args[1])? == .Some("1") { .Some(key_origin(args[0].field.oid)) }
+            if eval_target(mut changes, data, columns, row, args[1])? == .Some("1") && !items.is_empty() { .Some(key_origin(args[0].field.oid)) }
             else { .None }
         },
         .Collate => eval_target(mut changes, data, columns, row, args[0], subject)?,
@@ -247,13 +249,15 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 return .Some(data.qualified.get_cloned(key) ?? fail Diagnostic { code: "42P01", position: expr.position })
             }
             if oid == 2206 && (source == 705 || source == 25) && number.is_none() {
-                return .Some(type_identity(data.types, raw)? ?? fail Diagnostic { code: "42704", position: expr.position })
+                index_types(mut changes.types,data.types)
+                return .Some(type_identity(data.types, raw, changes.types)? ?? fail Diagnostic { code: "42704", position: expr.position })
             }
             if catalog_oid_alias(oid) { return catalog_value(source, value, 26, expr.position)? }
             if oid == 25 && source == 24 { return .Some(bootstrap_procedure(raw) ?? raw.clone()) }
             if oid == 25 && source == 2205 { return .Some(data.names.get_cloned(raw) ?? raw.clone()) }
             if oid == 25 && source == 2206 {
-                return .Some(if raw == "0" { "-" } else { type_display(data.types, raw) ?? raw.clone() })
+                index_types(mut changes.types,data.types)
+                return .Some(if raw == "0" { "-" } else { changes.types.display.get_cloned(raw) ?? raw.clone() })
             }
             if oid == 25 && source == 4089 {
                 if raw == "0" { return .Some("-") }
@@ -273,14 +277,14 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 return .Some(if from == 0 { displayed } else { array_output(displayed,from)? })
             }
             if temporal_type(source) && (oid == 25 || oid == 1043) {
-                return .Some(formatted_time(raw,source,data.time_zone,data.date_style,data.interval_style)?)
+                return .Some(formatted_time_with(mut changes.zones,raw,source,data.time_zone,data.date_style,data.interval_style)?)
             }
             if temporal_type(oid) && (source == 25 || source == 1043) {
                 value = .Some(temporal_input(data,raw,oid,0)?)
             }
             // Execution errors in typed casts carry no parse location.
             let converted = catalog_value(source, value, oid, if source == 705 { expr.position } else { 0 }, data.time_zone)?
-            if temporal_type(oid) && expr.field.modifier >= 0 && converted is .Some(text) { return .Some(round_text(text, oid, expr.field.modifier, data.time_zone)?) }
+            if temporal_type(oid) && expr.field.modifier >= 0 && converted is .Some(text) { return .Some(round_text_with(mut changes.zones, text, oid, expr.field.modifier, data.time_zone)?) }
             converted
         },
         .RowOrder(name) => {
@@ -340,9 +344,17 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             }
             value
         },
-        .ArrayOp(op) => array_operation(data, columns, row, args, op)?,
+        .ArrayOp(op) => array_operation(mut changes, data, columns, row, args, op)?,
         .Quantified(op, all) => {
             let left = eval_target(mut changes, data, columns, row, args[0])?
+            if expr.sublink_id != 0 {
+                if !changes.lists.contains(expr.sublink_id) {
+                    let .Some(raw) = eval_target(mut changes,data,columns,row,args[1])? else { return .None }
+                    let set = member_list(catalog.element_type(args[1].field.oid),vector_items(args[1].field.oid,raw)?)?
+                    changes.lists.insert(expr.sublink_id,move set)
+                }
+                return probe_list(changes.lists,expr.sublink_id,args[0].field.oid,left,false)?
+            }
             let .Some(raw) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
             let oid = args[0].field.oid
             let element = catalog.element_type(args[1].field.oid)
@@ -364,8 +376,16 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             let start = grouped + 1
             if grouped != 0 {
                 let converted = eval_target(mut changes, data, columns, row, args[1].args[0], left)?
+                if expr.sublink_id != 0 && changes.lists.contains(expr.sublink_id) {
+                    return probe_list(changes.lists,expr.sublink_id,args[1].args[0].field.oid,converted,negated)?
+                }
                 let items: Vec<Option<str>> = []
                 for i in 1..start { items.push(eval_target(mut changes, data, columns, row, args[i].args[1])?) }
+                if expr.sublink_id != 0 {
+                    let oid = args[1].args[0].field.oid
+                    changes.lists.insert(expr.sublink_id,member_list(oid,items)?)
+                    return probe_list(changes.lists,expr.sublink_id,oid,converted,negated)?
+                }
                 for item in items {
                     let oid = args[1].args[0].field.oid
                     let comparison = catalog_test(ordered(oid, converted)?, ordered(oid, item)?, "=")?
@@ -394,7 +414,7 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Subquery(query, _) => {
             if expr.cacheable && sublink_cache_key(expr.sublink_id, expr.outer_slots, row) is .Some(ckey) {
                 if changes.scalar_cache.get_cloned(ckey) is .Some(hit) { return hit }
-                let output = catalog_nested_with(mut changes, data, query, columns, row)?
+                let output = catalog_nested_with(mut changes, data, query, columns, row, if expr.field.oid == 1003 { .None } else { .Some(2) })?
                 let computed = if expr.field.oid == 1003 {
                     let items: Vec<str> = []
                     for item in output.rows { items.push(array_item(item[0])) }
@@ -407,7 +427,7 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 changes.scalar_cache.insert(move ckey, computed.clone())
                 return computed
             }
-            let output = catalog_nested_with(mut changes, data, query, columns, row)?
+            let output = catalog_nested_with(mut changes, data, query, columns, row, if expr.field.oid == 1003 { .None } else { .Some(2) })?
             if expr.field.oid == 1003 {
                 flatten_catalog_settings(mut changes.settings, mut output)
                 let items: Vec<str> = []
@@ -488,14 +508,14 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             if name == "uuidv7" || name == "uuidv4" || name == "gen_random_uuid" {
                 let shift: Option<str> = if inputs.is_empty() { .None } else { inputs[0].clone() }
                 changes.calls += 1
-                return .Some(new_uuid(data, name == "uuidv7", shift, expr.position, changes.row, changes.calls)?)
+                return .Some(new_uuid(mut changes.zones, data, name == "uuidv7", shift, expr.position, changes.row, changes.calls)?)
             }
             if name == "now" || name == "clock_timestamp" || name == "current_date" || name == "current_timestamp" || name == "localtimestamp" {
-                return .Some(current_time_value(data,name,expr.field.oid)?)
+                return .Some(current_time_value(mut changes.zones,data,name,expr.field.oid)?)
             }
             if name == "current_setting" || name == "set_config" { return config_call(data, mut changes.settings, name, inputs)? }
             if name == "pg_notify" || name == "pg_notification_queue_usage" { return eval_notify_function(mut changes, data, name, inputs)? }
-            if name.starts_with("time:") { return .Some(temporal_operation(data,name[5..],expr,inputs)?) }
+            if name.starts_with("time:") { return .Some(temporal_operation(mut changes.zones,data,name[5..],expr,inputs)?) }
             if name.starts_with("json:") { return json_operation(name[5..],args,inputs)? }
             if name.starts_with("json_raw:") { return json_raw_operation(name[9..], args, inputs)? }
             let .Some(id) = inputs[0] else { return .None }
@@ -639,7 +659,8 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                     return data.qualified.get_cloned("${identifier(regclass_part(parts[0])?)}.${identifier(regclass_part(parts[1])?)}")
                 },
                 "to_regtype" => {
-                    let found = type_identity(data.types, id)?
+                    index_types(mut changes.types,data.types)
+                    let found = type_identity(data.types, id, changes.types)?
                     return found
                 },
                 "pg_get_expr" => id.clone(),
@@ -649,7 +670,8 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                     let item = catalog.element_type(std.num.parse_u64(id) ?? 0)
                     let target_id = if item != 0 { "$item" } else { id.clone() }
                     let suffix = if item != 0 { "[]" } else { "" }
-                    let label = type_display(data.types, target_id)?
+                    index_types(mut changes.types, data.types)
+                    let label = changes.types.display.get_cloned(target_id) ?? fail NotFound {}
                     if inputs[1] is .Some(modifier) && modifier != "-1" {
                         let n = std.num.parse_i64(modifier) ?? fail NotFound {}
                         if target_id == "1043" && n >= 4 { return .Some("character varying(${n - 4})$suffix") }

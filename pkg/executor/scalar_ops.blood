@@ -21,11 +21,11 @@ priv fn common_call(data: CatalogData, columns: [CatalogColumn], node: std.json.
     expr
 }
 
-priv fn evaluate_choice(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar, name: str)
+priv fn evaluate_choice(mut changes: ScalarEffects, data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar, name: str)
     -> Option<str> fails { NotFound, Diagnostic } {
     let best: Option<str> = .None
     for arg in expr.args {
-        let current = catalog_eval(data, columns, row, arg)?
+        let current = eval_target(mut changes, data, columns, row, arg)?
         if current.is_none() { continue }
         if name == "coalesce" { return current }
         let op = if name == "greatest" { ">" } else { "<" }
@@ -76,13 +76,13 @@ priv struct SqlRuntime {
     locator: u64 = 0, column: u64 = 0,
 }
 
-priv fn current_time_value(data: CatalogData, name: str, oid: u64) -> str fails { Diagnostic } {
+priv fn current_time_value(mut zones: Map<str,time.TimeZone>, data: CatalogData, name: str, oid: u64) -> str fails { Diagnostic } {
     let stamp = if name == "clock_timestamp" { data.runtime.wall_ns / 1000 } else { data.runtime.started_us }
-    if oid != 1184 { stamp += zone_offset(data.time_zone,stamp,false)? }
-    stamp_text(stamp,oid,data.time_zone)?
+    if oid != 1184 { stamp += cached_offset(mut zones,data.time_zone,stamp,false)? }
+    stamp_text_with(mut zones,stamp,oid,data.time_zone)?
 }
 
-priv fn new_uuid(data: CatalogData, version7: bool, shift: Option<str>, position: i32, row: u64, call: u64) -> str fails { Diagnostic } {
+priv fn new_uuid(mut zones: Map<str,time.TimeZone>, data: CatalogData, version7: bool, shift: Option<str>, position: i32, row: u64, call: u64) -> str fails { Diagnostic } {
     let runtime = data.runtime
     let input = "uuid:${runtime.statement}:${runtime.locator}:${runtime.column}:$position:$row:$call"
     let bits = std.crypto.hmac_sha256(runtime.key, input)
@@ -93,7 +93,7 @@ priv fn new_uuid(data: CatalogData, version7: bool, shift: Option<str>, position
         let stamp = ns / 1000
         if shift is .Some(text) {
             if text.ends_with("infinity") { fail Diagnostic { code: "22008" } }
-            stamp = span_add(stamp,data.time_zone,true,span_value(text,0)?,1)?
+            stamp = span_add_with(mut zones,stamp,data.time_zone,true,span_value(text,0)?,1)?
         }
         if stamp < 0 || stamp / 1000 >= 281474976710656 { fail Diagnostic { code: "22008" } }
         // RFC 9562 section 5.7. The 12 bits after the version carry a
@@ -106,4 +106,23 @@ priv fn new_uuid(data: CatalogData, version7: bool, shift: Option<str>, position
     } else { bytes[6] = (bytes[6] & 15) | 64 }
     bytes[8] = (bytes[8] & 63) | 128
     uuid_text(std.enc.hex_str(bytes),0)?
+}
+
+// Keep intermediate arithmetic typed, including each operator's own
+// overflow domain. Only parse leaves and render the outermost result.
+priv fn integer_target(mut changes: ScalarEffects,data: CatalogData,columns: [CatalogColumn],row: [Option<str>],expr: Scalar)
+    -> Option<i64> fails { NotFound, Diagnostic } {
+    if expr.op is .Math(op) && catalog_integer(expr.field.oid) {
+        let .Some(a) = integer_target(mut changes,data,columns,row,expr.args[0])? else { return .None }
+        let .Some(b) = integer_target(mut changes,data,columns,row,expr.args[1])? else { return .None }
+        let n = try { integer_math(a,b,op,expr.field.oid)? } catch {
+            Diagnostic { code: "22003", .. } => fail Diagnostic {
+                code: "22003", message: "${integer_name(expr.field.oid)} out of range",
+            },
+            _ => ?,
+        }
+        return .Some(n)
+    }
+    let .Some(text) = eval_target(mut changes,data,columns,row,expr)? else { return .None }
+    .Some(std.num.parse_i64(text) ?? fail NotFound {})
 }

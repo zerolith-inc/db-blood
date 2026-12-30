@@ -407,21 +407,22 @@ priv fn history_item(event: branches.Activity, f: HistoryFilters) -> Option<Hist
 
 // Save only the next matching version. Its absence on resume means retention
 // crossed the page boundary. Never silently substitute a later event.
-priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64, resume: Option<u64>,
+priv fn history_page(e: transactions.Engine, mut scan: HistoryScan, resume: Option<u64>,
     grants: Option<Vec<branches.Authority>>)
-    -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
+    -> control.Response needs { std.sys.Random } fails { branches.Error } {
     let out = std.json.Writer.new()
     out.begin_object()
     out.field_u64("cut", scan.cut)
     out.key("activity")
     out.begin_array()
+    let targets = history_targets(grants)
     let start = resume ?? (scan.filters.lower ?? 0)
     let after = if start > 0 { start - 1 } else { 0 }
     let end = scan.filters.upper ?? scan.cut
     let count = 0u64
     let next: Option<u64> = .None
     while after < scan.cut && after < end && next.is_none() {
-        let batch = e.activity(now, after, 16)?
+        let batch = e.cached_activity(after, 16)?
         if resume is .Some(version) && count == 0 {
             if batch.is_empty() || batch[0].version != version { return gone() }
         }
@@ -430,7 +431,7 @@ priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64
             after = event.version
             if after > scan.cut || after > end { break }
             let .Some(item) = history_item(event, scan.filters) else { continue }
-            if !event_visible(grants, item) { continue }
+            if !event_visible(targets, item) { continue }
             // Reserve space for the comma, a 32-digit token and JSON framing.
             let empty: Vec<u8> = []
             let size = 0u64
@@ -451,6 +452,7 @@ priv fn history_reply(mut e: transactions.Engine, mut pages: Vec<HistoryScan>, n
     scope: command.Context, admin: bool, query: str, grants: Option<Vec<branches.Authority>> = .None)
     -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
     if !admin && (grants.is_none() || !reads_history(grants)) { return forbidden() }
+    // Query errors observe branch deadlines without moving retention.
     e.observe(now)?
     let .Some((filters, cursor)) = history_query(query) else { return invalid_request() }
     if filters.branch is .Some(id) {
@@ -464,14 +466,15 @@ priv fn history_reply(mut e: transactions.Engine, mut pages: Vec<HistoryScan>, n
                 if key != token { continue }
                 if !same_caller(pages[i].scope, scope) { return missing_resource() }
                 if filters != pages[i].filters { return invalid_request() }
+                let _ = e.activity_cut(now)?
                 pages[i].until = until
-                return history_page(mut e, mut pages[i], now, .Some(version), grants)?
+                return history_page(e, mut pages[i], .Some(version), grants)?
             }
         }
         return gone()
     }
     let scan = HistoryScan { scope: scope.clone(), filters, cut: e.activity_cut(now)?, until }
-    let reply = history_page(mut e, mut scan, now, .None, grants)?
+    let reply = history_page(e, mut scan, .None, grants)?
     if !scan.offsets.is_empty() {
         if pages.len() == MAX_SCANS { let _ = pages.try_remove(0) }
         pages.push(move scan)
@@ -648,11 +651,10 @@ priv fn export_reply(mut e: transactions.Engine, now: u64, mut caller: Caller, b
         _ => ?
     }
     defer e.finish_history(access)?
-    let bytes = try { executor.export_view(mut e, now, access)? } catch {
+    let .Some(bytes) = (try { executor.export_bounded(mut e, now, access, control.IMAGE_LIMIT)? } catch {
         catalog.Error.Invalid | catalog.Error.Corrupt => return control.failure(400, "invalid", .Some(input.request_id), "fix_request"),
         _ => ?
-    }
-    if bytes.len() > control.IMAGE_LIMIT {
+    }) else {
         return control.failure(413, "too_large", .Some(input.request_id), "fix_request")
     }
     let digest = std.enc.hex_str(std.crypto.sha256(bytes))
