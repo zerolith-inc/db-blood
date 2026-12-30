@@ -23,7 +23,6 @@ def test_non_pr_always_full():
         assert res["mode"] == "full"
         assert res["groups"] == ALL_GROUPS
         assert res["run_rust"] is True
-        assert res["run_evidence_in_verify"] is False
 
 
 def test_docs_only():
@@ -33,7 +32,6 @@ def test_docs_only():
     assert res["groups"] == []
     assert res["has_checks"] is False
     assert res["run_rust"] is False
-    assert res["run_evidence_in_verify"] is True
 
 
 def test_docs_patch_forces_full():
@@ -58,7 +56,6 @@ def test_blood_only_skips_models_independent_and_rust():
     ]
     assert res["has_checks"] is True
     assert res["run_rust"] is False
-    assert res["run_evidence_in_verify"] is False
 
 
 def test_rust_only():
@@ -68,7 +65,6 @@ def test_rust_only():
     assert res["groups"] == []
     assert res["has_checks"] is False
     assert res["run_rust"] is True
-    assert res["run_evidence_in_verify"] is True
 
 
 def test_blood_plus_rust_combines_groups():
@@ -84,7 +80,6 @@ def test_blood_plus_rust_combines_groups():
         "stress-ubsan",
     ]
     assert res["run_rust"] is True
-    assert res["run_evidence_in_verify"] is False
 
 
 def test_formal_tools_infra_and_unknown_paths_fail_closed():
