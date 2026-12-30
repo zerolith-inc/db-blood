@@ -289,12 +289,15 @@ class ReviewTest(unittest.TestCase):
             g("config", "user.name", "Test")
             (origin / ".ael").mkdir()
             (origin / "docs").mkdir()
-            (origin / "formal").mkdir()
+            (origin / "formal/postgres/harness").mkdir(parents=True)
+            (origin / "verification/rust/sqlx").mkdir(parents=True)
             (origin / "tools").mkdir()
             (origin / "docs/milestones.md").write_text("# Milestones\n", encoding="utf-8")
             (origin / ".ael/phase1.k").write_text("import ael\n", encoding="utf-8")
             (origin / "formal/local_process.py").write_text("CLIENT = 1\n", encoding="utf-8")
             (origin / "formal/local_workspace.py").write_text("WS = 1\n", encoding="utf-8")
+            (origin / "formal/postgres/harness/local.py").write_text("HARNESS = 1\n", encoding="utf-8")
+            (origin / "verification/rust/sqlx/compare.py").write_text("SQLX = 1\n", encoding="utf-8")
             (origin / "tools/verify").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
             (origin / ".ael/ael.pins").write_text(json.dumps({
                 "entities": {
@@ -568,6 +571,33 @@ class ReviewTest(unittest.TestCase):
             self.assertTrue(all("Incremental review" in title for _, title, _ in patched_tools))
             self.assertEqual(len(tools_payloads), 3)
 
+            # 5) verification/rust/sqlx/compare.py PR vs formal/postgres/harness/local.py advance MUST run Incremental review!
+            g("checkout", "-q", "-b", "rust-pr", base_same_tree)
+            (origin / "verification/rust/sqlx/compare.py").write_text("SQLX = 2\n", encoding="utf-8")
+            g("commit", "-q", "-am", "edit sqlx compare")
+            rust_before = g("rev-parse", "HEAD")
+            rust_before_tree = g("rev-parse", "HEAD^{tree}")
+            g("checkout", "-q", "main")
+            (origin / "formal/postgres/harness/local.py").write_text("HARNESS = 2\n", encoding="utf-8")
+            g("commit", "-q", "-am", "edit harness local")
+            base_harness = g("rev-parse", "HEAD")
+            g("checkout", "-q", "rust-pr")
+            g("merge", "-q", "--no-edit", "main")
+            rust_head = g("rev-parse", "HEAD")
+            rust_runs = [
+                dict(r, external_id=f"42:{rule_policy}:{base_same_tree}:{rust_before_tree}")
+                for r in prior_runs
+            ]
+            rust_payloads = []
+            patched_rust, _ = run_main_case(
+                origin, base_harness, rust_head, rust_before, rust_runs,
+                lambda instructions, data, prebuilt_payload=None: (
+                    rust_payloads.append(dict(data)) or ("success", "    No findings")
+                ),
+            )
+            self.assertTrue(all("Incremental review" in title for _, title, _ in patched_rust))
+            self.assertTrue(all("formal/postgres/harness/local.py" in p["incremental"] for p in rust_payloads))
+
     def test_merge_ael_pins_driver_structural_and_fail_closed(self):
         import tempfile
         from pathlib import Path
@@ -742,17 +772,29 @@ class ReviewTest(unittest.TestCase):
             expected_bytes = "".join(["line 0 feat\n", *base_lines[1:-1], "line 9 main\n"]).encode("utf-8")
             expected_hash = hashlib.sha256(expected_bytes).hexdigest()
 
-            # 1) Clean git merge recomputes the combined file hash!
-            g("checkout", "-q", "-b", "merge-clean", main_sha)
-            mg_clean = g("merge", "--no-edit", feat_sha, check=False)
-            self.assertEqual(mg_clean.returncode, 0, mg_clean.stderr)
-            pins_merged = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
-            self.assertEqual(
-                pins_merged["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
-                expected_hash,
-            )
+            # 1) Clean git merge AND clean git rebase work under BOTH 4-arg (%O %A %B %P) AND 7-arg (%O %A %B %P %S %X %Y)!
+            for idx, drv_cfg in enumerate((f"{driver_path} %O %A %B %P", f"{driver_path} %O %A %B %P %S %X %Y")):
+                g("config", "merge.ael-pins.driver", drv_cfg)
+                g("checkout", "-q", "-b", f"merge-clean-{idx}", main_sha)
+                mg_clean = g("merge", "--no-edit", feat_sha, check=False)
+                self.assertEqual(mg_clean.returncode, 0, mg_clean.stderr)
+                pins_merged = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    pins_merged["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
+                    expected_hash,
+                )
 
-            # 2) Single-commit cherry-pick of non-tip commit `feat_sha` recomputes hash even under 4-arg %O %A %B %P!
+                g("checkout", "-q", "-b", f"rebase-clean-{idx}", feat_sha)
+                rb = g("rebase", "main", check=False)
+                self.assertEqual(rb.returncode, 0, rb.stderr)
+                pins_rebased = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    pins_rebased["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
+                    expected_hash,
+                )
+
+            # 2) Single-commit cherry-pick of non-tip commit `feat_sha` recomputes hash under 4-arg %O %A %B %P,
+            # AND POSIX `ps` fallback works when `/proc` is absent (macOS parity)!
             g("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P")
             g("checkout", "-q", "-b", "cherry-clean", main_sha)
             cp_clean = g("cherry-pick", feat_sha, check=False)
@@ -762,21 +804,69 @@ class ReviewTest(unittest.TestCase):
                 pins_cp["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
                 expected_hash,
             )
+            mod_drv = runpy.run_path(str(driver_path))
+            ppid_ps, argv_ps = mod_drv["process_parent_and_argv"](os.getpid(), use_proc=False)
+            self.assertGreater(ppid_ps, 0)
+            self.assertTrue(len(argv_ps) >= 1)
 
-            # 3) Under 4-arg %O %A %B %P (without %S %X %Y), raw `git merge-tree` must NOT guess from unrelated branch tips!
-            mt_no_labels = g("merge-tree", "--write-tree", main_sha, feat_sha, check=False)
-            self.assertNotEqual(mt_no_labels.returncode, 0)
+            # 3) Under 4-arg %O %A %B %P, raw `git merge-tree HEAD B` MUST NOT use a stale `.git/MERGE_HEAD`!
+            g("checkout", "-q", "-b", "stale-merge-host", base_sha)
+            (repo / ".ael/spec.k").write_text('import ael\nstatement = "host"\n', encoding="utf-8")
+            (repo / "pkg/shared_tests.blood").write_text("".join(main_lines), encoding="utf-8")
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
+            g("commit", "-q", "-am", "host spec and pin")
+            host_sha = g("rev-parse", "HEAD").stdout.strip()
 
-            # Restore 7-arg %O %A %B %P %S %X %Y and verify clean git rebase!
-            g("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P %S %X %Y")
-            g("checkout", "-q", "-b", "rebase-clean", feat_sha)
-            rb = g("rebase", "main", check=False)
-            self.assertEqual(rb.returncode, 0, rb.stderr)
-            pins_rebased = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
-            self.assertEqual(
-                pins_rebased["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
-                expected_hash,
-            )
+            g("checkout", "-q", "-b", "branch-a", base_sha)
+            (repo / "pkg/shared_tests.blood").write_text("".join(feat_lines), encoding="utf-8")
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
+            g("commit", "-q", "-am", "branch a pin")
+            branch_a_sha = g("rev-parse", "HEAD").stdout.strip()
+
+            (repo / ".ael/spec.k").write_text('import ael\nstatement = "branch-b-conflict"\n', encoding="utf-8")
+            g("commit", "-q", "-am", "branch b conflicting spec with same pins as branch a")
+            branch_b_sha = g("rev-parse", "HEAD").stdout.strip()
+
+            g("checkout", "-q", host_sha)
+            (repo / ".git/MERGE_HEAD").write_text(branch_a_sha + "\n", encoding="utf-8")
+            try:
+                mt_stale = g("merge-tree", "--write-tree", "HEAD", branch_b_sha, check=False)
+                self.assertNotEqual(mt_stale.returncode, 0)
+            finally:
+                (repo / ".git/MERGE_HEAD").unlink(missing_ok=True)
+
+            # 4) `git cherry-pick -m 2` of a merge commit whose 2 parents share identical pins but differ in
+            # `.ael/spec.k` MUST select parent 2 and fail closed on the `.ael/spec.k` conflict!
+            g("checkout", "-q", "-b", "mp1", base_sha)
+            (repo / ".ael/spec.k").write_text('import ael\nstatement = "mp1"\n', encoding="utf-8")
+            g("commit", "-q", "-am", "mp1 spec")
+
+            g("checkout", "-q", "-b", "mp2", base_sha)
+            (repo / ".ael/spec.k").write_text('import ael\nstatement = "mp2"\n', encoding="utf-8")
+            g("commit", "-q", "-am", "mp2 spec")
+
+            g("checkout", "-q", "mp1")
+            g("merge", "-q", "-s", "ours", "--no-commit", "mp2")
+            (repo / ".ael/spec.k").write_text('import ael\nstatement = "merged-spec"\n', encoding="utf-8")
+            (repo / "pkg/shared_tests.blood").write_text("".join(feat_lines), encoding="utf-8")
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
+            g("add", ".ael/spec.k", "pkg/shared_tests.blood", ".ael/ael.pins")
+            g("commit", "-q", "-m", "merge mp2 into mp1")
+            merge_commit_sha = g("rev-parse", "HEAD").stdout.strip()
+
+            for idx, drv_cfg in enumerate((f"{driver_path} %O %A %B %P", f"{driver_path} %O %A %B %P %S %X %Y")):
+                g("config", "merge.ael-pins.driver", drv_cfg)
+                g("checkout", "-q", "-b", f"cp-m2-target-{idx}", base_sha)
+                (repo / ".ael/spec.k").write_text('import ael\nstatement = "mp1"\n', encoding="utf-8")
+                (repo / "pkg/shared_tests.blood").write_text("".join(main_lines), encoding="utf-8")
+                subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
+                g("commit", "-q", "-am", "target matching mp1 spec, conflicting with mp2->merged-spec")
+                cp_m2 = g("cherry-pick", "-m", "2", merge_commit_sha, check=False)
+                self.assertNotEqual(cp_m2.returncode, 0)
+                unmerged_m2 = g("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+                self.assertIn(".ael/spec.k", unmerged_m2)
+                self.assertIn(".ael/ael.pins", unmerged_m2)
+                g("cherry-pick", "--abort")
 
             # 4) Two-commit incoming branch where commit 1 edits .ael/spec.k without changing pins and
             # commit 2 changes pins MUST use true merge-base and fail closed on conflicting .ael/spec.k!
@@ -834,7 +924,7 @@ class ReviewTest(unittest.TestCase):
             rg("init", "-q", "-b", "main")
             rg("config", "user.email", "test@example.com")
             rg("config", "user.name", "Test")
-            rg("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P %S %X %Y")
+            rg("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P")
             (rrepo / ".gitattributes").write_text(".ael/ael.pins merge=ael-pins\n", encoding="utf-8")
             (rrepo / ".ael").mkdir()
             shutil.copyfile(".ael/kcl.mod", rrepo / ".ael/kcl.mod")

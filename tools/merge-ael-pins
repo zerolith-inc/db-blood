@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,9 @@ import tempfile
 SECTION_ORDER = ("signatures", "verifier_files", "verifier_symbols")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{7,40}$")
+GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+})
 
 
 def git_text(*args):
@@ -185,7 +189,20 @@ def resolve_commit(ref):
     return sha if SHA_RE.fullmatch(sha) else None
 
 
+def commit_parents(commit):
+    p = subprocess.run(
+        ["git", "rev-list", "--parents", "-n", "1", commit],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0 or not p.stdout.strip():
+        return []
+    parts = p.stdout.strip().split()
+    return [sha for sha in parts[1:] if SHA_RE.fullmatch(sha)]
+
+
 def parse_conflict_label(label):
+    """Return (commit_sha, is_parent_label) without hardcoding first-parent `^`."""
     if not label:
         return None, False
     raw = label.strip()
@@ -197,12 +214,10 @@ def parse_conflict_label(label):
         return None, is_parent
     direct = resolve_commit(raw)
     if direct:
-        return (resolve_commit(f"{direct}^") if is_parent else direct), is_parent
+        return direct, is_parent
     first = raw.split(" ", 1)[0]
     if HEX_PREFIX_RE.fullmatch(first):
-        sha = resolve_commit(first)
-        if sha:
-            return (resolve_commit(f"{sha}^") if is_parent else sha), is_parent
+        return resolve_commit(first), is_parent
     return None, is_parent
 
 
@@ -211,107 +226,186 @@ def git_path(rel):
     return Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
 
 
-def parent_cherry_pick_commits():
+def process_parent_and_argv(pid, use_proc=True):
+    if use_proc:
+        cmdline_path = Path(f"/proc/{pid}/cmdline")
+        status_path = Path(f"/proc/{pid}/status")
+        if cmdline_path.is_file() and status_path.is_file():
+            try:
+                tokens = [t for t in cmdline_path.read_bytes().decode("utf-8", errors="replace").split("\0") if t]
+                ppid = 0
+                for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("PPid:"):
+                        ppid = int(line.split()[1])
+                        break
+                if tokens:
+                    return ppid, tokens
+            except (OSError, ValueError, IndexError):
+                pass
+    p = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "ppid=,args="],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0 or not p.stdout.strip():
+        return 0, []
+    line = p.stdout.strip().splitlines()[0].strip()
+    parts = line.split(None, 1)
+    if len(parts) < 2 or not parts[0].isdigit():
+        return 0, []
+    try:
+        return int(parts[0]), shlex.split(parts[1])
+    except ValueError:
+        return int(parts[0]), parts[1].split()
+
+
+def parse_git_argv(tokens):
+    if not tokens or Path(tokens[0]).name != "git":
+        return None, []
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in GIT_GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok, tokens[i + 1:]
+    return None, []
+
+
+def ancestor_git_invocation(use_proc=True):
     pid = os.getppid()
-    for _ in range(4):
+    for _ in range(5):
         if pid <= 1:
             break
-        cmdline_path = Path(f"/proc/{pid}/cmdline")
-        if not cmdline_path.is_file():
-            break
-        try:
-            tokens = [t for t in cmdline_path.read_bytes().decode("utf-8", errors="replace").split("\0") if t]
-        except OSError:
-            break
-        if tokens and Path(tokens[0]).name == "git" and "cherry-pick" in tokens[1:]:
-            idx = tokens.index("cherry-pick", 1) + 1
-            found = []
-            for tok in tokens[idx:]:
-                if tok.startswith("-"):
-                    continue
-                sha = resolve_commit(tok)
-                if sha and sha not in found:
-                    found.append(sha)
-            if found:
-                return found
-        status_path = Path(f"/proc/{pid}/status")
-        if not status_path.is_file():
-            break
-        next_pid = 0
-        try:
-            for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.startswith("PPid:"):
-                    next_pid = int(line.split()[1])
-                    break
-        except (OSError, ValueError, IndexError):
-            break
-        pid = next_pid
-    return []
+        ppid, tokens = process_parent_and_argv(pid, use_proc=use_proc)
+        subcmd, subargs = parse_git_argv(tokens)
+        if subcmd:
+            return subcmd, subargs
+        pid = ppid
+    return None, []
 
 
-def is_sequencer_pick(base_label=None):
-    if base_label and base_label.strip().startswith("parent of "):
-        return True
-    for rel in ("REBASE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
+def parse_mainline_from_args(subargs):
+    i = 0
+    while i < len(subargs):
+        tok = subargs[i]
+        if tok == "--":
+            break
+        if tok in ("-m", "--mainline") and i + 1 < len(subargs) and subargs[i + 1].isdigit():
+            val = int(subargs[i + 1])
+            return val if val >= 1 else None
+        if tok.startswith("-m") and len(tok) > 2 and tok[2:].isdigit():
+            val = int(tok[2:])
+            return val if val >= 1 else None
+        if tok.startswith("--mainline=") and tok.split("=", 1)[1].isdigit():
+            val = int(tok.split("=", 1)[1])
+            return val if val >= 1 else None
+        i += 1
+    return None
+
+
+def sequencer_mainline(git_info=None):
+    for rel in ("sequencer/opts", "rebase-merge/opts"):
         fp = git_path(rel)
-        if fp and fp.exists():
-            return True
-    return bool(parent_cherry_pick_commits())
-
-
-def active_operation_commits():
-    seen = []
-
-    def add(ref):
-        sha = resolve_commit(ref)
-        if sha and sha not in seen:
-            seen.append(sha)
-
-    for ref in ("HEAD", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"):
-        add(ref)
-    for key in sorted(os.environ):
-        if key.startswith("GITHEAD_"):
-            suffix = key[len("GITHEAD_"):]
-            if SHA_RE.fullmatch(suffix):
-                add(suffix)
-    done_file = git_path("rebase-merge/done")
-    if done_file and done_file.is_file():
-        for line in reversed(done_file.read_text(encoding="utf-8", errors="replace").splitlines()):
-            parts = line.strip().split()
-            if len(parts) >= 2 and parts[0] in ("pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f", "merge", "m"):
-                add(parts[1])
-                break
-    todo_file = git_path("sequencer/todo")
-    if todo_file and todo_file.is_file():
-        for line in todo_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2 and parts[0] in ("pick", "revert"):
-                add(parts[1])
-                break
-    for seq_path in ("rebase-merge/stopped-sha", "rebase-apply/original-commit"):
-        fp = git_path(seq_path)
         if fp and fp.is_file():
-            add(fp.read_text(encoding="utf-8", errors="replace").strip())
-    for sha in parent_cherry_pick_commits():
-        if sha not in seen:
-            seen.append(sha)
-    return seen
+            m = re.search(r"^\s*mainline\s*=\s*(\d+)\s*$", fp.read_text(encoding="utf-8", errors="replace"), re.M)
+            if m and int(m.group(1)) >= 1:
+                return int(m.group(1))
+    subcmd, subargs = git_info if git_info is not None else ancestor_git_invocation()
+    if subcmd in ("cherry-pick", "revert"):
+        return parse_mainline_from_args(subargs)
+    return None
+
+
+def single_pick_target_from_args(subargs):
+    refs = []
+    i = 0
+    after_dd = False
+    while i < len(subargs):
+        tok = subargs[i]
+        if not after_dd and tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if not after_dd and tok in ("-m", "--mainline", "-s", "--strategy", "-X", "--strategy-option"):
+            i += 2
+            continue
+        if not after_dd and tok.startswith("-"):
+            i += 1
+            continue
+        refs.append(tok)
+        if len(refs) > 1:
+            return None
+        i += 1
+    return resolve_commit(refs[0]) if len(refs) == 1 else None
+
+
+def sequencer_parent_commit(theirs_commit, git_info=None):
+    parents = commit_parents(theirs_commit)
+    if len(parents) == 1:
+        return parents[0]
+    if len(parents) >= 2:
+        ml = sequencer_mainline(git_info=git_info)
+        if ml is not None and 1 <= ml <= len(parents):
+            return parents[ml - 1]
+    return None
 
 
 def identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path, labels=None):
     base_label, ours_label, theirs_label = labels if labels else (None, None, None)
+    git_info = None
+    if labels is None:
+        git_info = ancestor_git_invocation()
+        if git_info[0] == "merge-tree":
+            return None
+
     commits = []
+
+    def add_sha(sha):
+        if sha and SHA_RE.fullmatch(sha) and sha not in commits:
+            commits.append(sha)
+
     labeled_base = None
     labeled_is_parent = False
     if base_label:
         labeled_base, labeled_is_parent = parse_conflict_label(base_label)
     for lbl in (ours_label, theirs_label):
         sha, _ = parse_conflict_label(lbl)
-        if sha and sha not in commits:
-            commits.append(sha)
-    for sha in active_operation_commits():
-        if sha not in commits:
-            commits.append(sha)
+        add_sha(sha)
+    add_sha(resolve_commit("HEAD"))
+
+    if len(commits) < 2:
+        for key in sorted(os.environ):
+            if key.startswith("GITHEAD_"):
+                suffix = key[len("GITHEAD_"):]
+                if SHA_RE.fullmatch(suffix):
+                    add_sha(suffix)
+        done_file = git_path("rebase-merge/done")
+        if done_file and done_file.is_file():
+            for line in reversed(done_file.read_text(encoding="utf-8", errors="replace").splitlines()):
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] in ("pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f", "merge", "m"):
+                    add_sha(resolve_commit(parts[1]))
+                    break
+        for seq_path in ("rebase-merge/stopped-sha", "rebase-apply/original-commit"):
+            fp = git_path(seq_path)
+            if fp and fp.is_file():
+                add_sha(resolve_commit(fp.read_text(encoding="utf-8", errors="replace").strip()))
+        todo_file = git_path("sequencer/todo")
+        if todo_file and todo_file.is_file():
+            for line in todo_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] in ("pick", "revert"):
+                    add_sha(resolve_commit(parts[1]))
+                    break
+        elif len(commits) < 2:
+            if git_info is None:
+                git_info = ancestor_git_invocation()
+            if git_info[0] in ("cherry-pick", "revert"):
+                add_sha(single_pick_target_from_args(git_info[1]))
 
     blobs = batch_commit_blobs(commits, rel_path)
     ours_commit = next((c for c in commits if blobs.get(c) == ours_oid), None)
@@ -324,15 +418,25 @@ def identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path, labels=None
     if not theirs_commit:
         return None
 
-    base_candidates = []
-    if labeled_base:
-        base_candidates.append(labeled_base)
-    if labeled_is_parent or is_sequencer_pick(base_label):
-        for ref in (f"{theirs_commit}^", "REBASE_HEAD^", "CHERRY_PICK_HEAD^"):
-            sha = resolve_commit(ref)
-            if sha and sha not in base_candidates:
-                base_candidates.append(sha)
+    if labels is not None:
+        is_pick = labeled_is_parent
     else:
+        if git_info is None:
+            git_info = ancestor_git_invocation()
+        has_githead = any(k.startswith("GITHEAD_") and SHA_RE.fullmatch(k[len("GITHEAD_"):]) for k in os.environ)
+        has_seq_dir = any((git_path(p) and git_path(p).exists()) for p in ("rebase-merge", "rebase-apply", "sequencer"))
+        is_pick = git_info[0] in ("rebase", "cherry-pick", "revert") or (
+            git_info[0] != "merge" and not has_githead and has_seq_dir
+        )
+
+    base_candidates = []
+    if is_pick:
+        parent = sequencer_parent_commit(theirs_commit, git_info=git_info)
+        if parent:
+            base_candidates.append(parent)
+    else:
+        if labeled_base and not labeled_is_parent:
+            base_candidates.append(labeled_base)
         p = subprocess.run(
             ["git", "merge-base", ours_commit, theirs_commit],
             capture_output=True,

@@ -472,6 +472,7 @@ def blood_dependency_graph(revisions):
             deps = {f"pkg:{d}" for d in dep_re.findall(text) if d != pkg_name}
             edges.setdefault(unit, set()).update(deps)
     edges.setdefault("formal", set()).add("pkg:zerolith")
+    edges.setdefault("verification:rust", set()).add("formal")
     return dir_to_pkg, edges
 
 
