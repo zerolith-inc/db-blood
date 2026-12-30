@@ -163,6 +163,17 @@ FORBIDDEN_FUNC_NAMES = (
 FORBIDDEN_JQ_TOKENS_RE = re.compile(
     r"\b(?:import|include|env|debug|stderr|halt|halt_error|input|inputs)\b|\$ENV\b"
 )
+REQUIRED_JQ_OUTER = frozenset({
+    ".ok", ".sanitizer == $sanitizer", ".failed == 0", ".skipped == 0", ".refused == 0",
+    ".picked >= $minimum", ".passed == .picked", "(.choices | length) == .picked",
+})
+REQUIRED_JQ_CHOICE = frozenset({
+    ".observation.engine == $engine", '.observation.stop == "Complete"',
+    ".observation.ran == .cases", ".observation.ran >= $cases",
+})
+JQ_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+JQ_GROUP_RE = re.compile(r"\([^()[\]]*\)|\[[^()[\]]*\]")
+JQ_WEAK_TOP_RE = re.compile(r"(?<!\.)\b(?:or|try|if|def|catch)\b|//|[,;?|]")
 EXPECTED_BLOOD_TEST_FN = """blood_test() {
     local name=$1 minimum=$2 cases=$3 report="target/evidence/blood-$1.json"
     local engine=native sanitizer=none
@@ -248,10 +259,35 @@ def word_text(word, env=()):
     return "".join(out)
 
 
+def jq_top_and(expr):
+    norm = " ".join(expr.strip().split())
+    masked = JQ_STR_RE.sub(lambda m: "@" * len(m.group(0)), norm)
+    if '"' in masked or "'" in masked:
+        raise ValueError("unclosed string in blood_test jq filter")
+    prev = None
+    while masked != prev:
+        prev, masked = masked, JQ_GROUP_RE.sub(lambda m: "#" * len(m.group(0)), masked)
+    if any(ch in masked for ch in "()[]"):
+        raise ValueError("unbalanced group in blood_test jq filter")
+    if JQ_WEAK_TOP_RE.search(masked):
+        raise ValueError("weakened top-level operator in blood_test jq filter")
+    out, pos = [], 0
+    for m in re.finditer(r"(?<!\.)\band\b", masked):
+        out.append(norm[pos:m.start()].strip())
+        pos = m.end()
+    out.append(norm[pos:].strip())
+    return [p for p in out if p]
+
+
 @cache
 def verify_jq_filter_semantics(jq_filter):
     if FORBIDDEN_JQ_TOKENS_RE.search(jq_filter):
         raise ValueError("disallowed builtin or directive in blood_test jq filter")
+    outer = set(jq_top_and(jq_filter))
+    if not REQUIRED_JQ_OUTER <= outer or not any(
+            c.startswith("all(.choices[];") and c.endswith(")")
+            and REQUIRED_JQ_CHOICE <= set(jq_top_and(c[len("all(.choices[];"):-1])) for c in outer):
+        raise ValueError("blood_test jq filter missing required predicates")
 
     def choice(engine="native", stop="Complete", ran=4, cases=4):
         return dict(cases=cases, observation=dict(engine=engine, stop=stop, ran=ran))
@@ -265,9 +301,13 @@ def verify_jq_filter_semantics(jq_filter):
 
     good = dict(ok=True, sanitizer="none", failed=0, skipped=0, refused=0, picked=2,
                 executed=2, passed=2, choices=[choice(), choice()])
-    good_alt = dict(ok=True, sanitizer="tsan", failed=0, skipped=0, refused=0, picked=1,
-                    executed=1, passed=1, choices=[choice(engine="vm", ran=1, cases=1)])
-    for rep, params in ((good, ("native", "none", 2, 3)), (good_alt, ("vm", "tsan", 1, 1))):
+    good_san = dict(ok=True, sanitizer="tsan", failed=0, skipped=0, refused=0, picked=1,
+                    executed=1, passed=1, choices=[choice(engine="native", ran=1, cases=1)])
+    good_vm = dict(ok=True, sanitizer="none", failed=0, skipped=0, refused=0, picked=15,
+                   executed=15, passed=15, choices=[choice(engine="vm", ran=1, cases=1)] * 15)
+    for rep, params in ((good, ("native", "none", 2, 3)),
+                        (good_san, ("native", "tsan", 1, 1)),
+                        (good_vm, ("vm", "none", 15, 1))):
         res = run_jq(rep, *params)
         if res.returncode != 0 or res.stdout != "true\n":
             raise ValueError("blood_test jq filter rejected valid report or emitted non-boolean output")
@@ -279,11 +319,11 @@ def verify_jq_filter_semantics(jq_filter):
         dict(good, choices=[choice()]),
         dict(good, choices=[choice(), choice(), choice()]),
         dict(good, picked=1, executed=1, passed=1, choices=[choice()]),
-        *(dict(good, choices=[choice(), c]) for c in (
-            choice(engine="vm"), choice(stop="Failed"),
-            choice(ran=3, cases=4), choice(ran=5, cases=4), choice(ran=2, cases=2),
-        )),
     ))
+    for c in (choice(engine="vm"), choice(stop="Failed"),
+              choice(ran=3, cases=4), choice(ran=5, cases=4), choice(ran=2, cases=2)):
+        bad.append(dict(good, choices=[c, choice()]))
+        bad.append(dict(good, choices=[choice(), c]))
     for rep in bad:
         res = run_jq(rep)
         if res.returncode != 1 or res.stdout != "false\n":
@@ -429,39 +469,45 @@ def calls_any(node, targets):
     return isinstance(node, list) and any(calls_any(x, targets) for x in node)
 
 
-def iter_subst_stmts(node, protected_vars=frozenset()):
+def iter_subst_stmts(node, protected_vars=frozenset(), written_vars=None):
     if isinstance(node, dict):
         if node.get("Type") in ("ProcSubst", "ArithmExp"):
             raise ValueError("process substitution or arithmetic expansion is not allowed in verification script")
-        if (protected_vars and node.get("Type") == "ParamExp" and node.get("Exp")
-                and ((node.get("Param") or {}).get("Value")) in protected_vars):
-            raise ValueError("parameter expansion operator on protected variable")
+        if node.get("Type") == "ParamExp" and node.get("Exp"):
+            pname = (node.get("Param") or {}).get("Value")
+            if pname in protected_vars:
+                raise ValueError("parameter expansion operator on protected variable")
+            if written_vars is not None and pname:
+                written_vars.add(pname)
         if node.get("Type") == "CmdSubst":
             yield node.get("Stmts") or ()
+            return
         for v in node.values():
-            yield from iter_subst_stmts(v, protected_vars)
+            yield from iter_subst_stmts(v, protected_vars, written_vars)
     elif isinstance(node, list):
         for x in node:
-            yield from iter_subst_stmts(x, protected_vars)
+            yield from iter_subst_stmts(x, protected_vars, written_vars)
 
 
-def check_var_write(vname, protected):
+def check_var_write(vname, protected, written_vars=None):
     if not vname or not IDENT_RE.fullmatch(vname) or vname in protected:
         raise ValueError(f"modifying {vname!r} is not allowed in verification suite")
+    if written_vars is not None:
+        written_vars.add(vname)
 
 
 def analyze_suite(stmts, suite_names, helper_names, *, active_vars=frozenset(),
                   conditional=False, is_helper=False):
-    lanes, callees, helpers, seen_lanes = [], [], [], set()
+    lanes, callees, helpers, seen_lanes, writes = [], [], [], set(), set()
     base_protected = frozenset({"PATH", "IFS", "blood_test"}) | suite_names | helper_names
 
     def walk(cur_stmts, env, cur_vars, cond):
         protected = base_protected | cur_vars
         for stmt in cur_stmts:
             cmd = stmt.get("Cmd") or {}
-            for sub_stmts in iter_subst_stmts(cmd, protected):
+            for sub_stmts in iter_subst_stmts(cmd, protected, writes):
                 walk(sub_stmts, env, cur_vars, True)
-            for sub_stmts in iter_subst_stmts(stmt.get("Redirs") or (), protected):
+            for sub_stmts in iter_subst_stmts(stmt.get("Redirs") or (), protected, writes):
                 walk(sub_stmts, env, cur_vars, True)
             if stmt.get("Background"):
                 raise ValueError("background execution is not allowed in verification suite")
@@ -469,7 +515,7 @@ def analyze_suite(stmts, suite_names, helper_names, *, active_vars=frozenset(),
             neg = bool(stmt.get("Negated"))
             if kind == "CallExpr":
                 for assign in cmd.get("Assigns") or ():
-                    check_var_write((assign.get("Name") or {}).get("Value"), protected)
+                    check_var_write((assign.get("Name") or {}).get("Value"), protected, writes)
                 raw_args = cmd.get("Args") or ()
                 if not raw_args:
                     continue
@@ -502,7 +548,7 @@ def analyze_suite(stmts, suite_names, helper_names, *, active_vars=frozenset(),
                             if a != "--" and ("f" in a[1:] or "n" in a[1:]):
                                 raise ValueError(f"disallowed unset flag {a}")
                         else:
-                            check_var_write(a, protected)
+                            check_var_write(a, protected, writes)
                     continue
                 if head == "printf" and any(a is None or a == "-v" or a.startswith("-v") for a in args[1:]):
                     raise ValueError("printf -v is not allowed in verification suite")
@@ -529,7 +575,7 @@ def analyze_suite(stmts, suite_names, helper_names, *, active_vars=frozenset(),
             elif kind == "DeclClause":
                 for darg in cmd.get("Args") or ():
                     if darg.get("Name"):
-                        check_var_write(darg["Name"]["Value"], protected)
+                        check_var_write(darg["Name"]["Value"], protected, writes)
                     else:
                         dval = word_text(darg.get("Value"), env)
                         if dval is None:
@@ -538,7 +584,7 @@ def analyze_suite(stmts, suite_names, helper_names, *, active_vars=frozenset(),
                             if dval != "--" and ("f" in dval[1:] or "n" in dval[1:]):
                                 raise ValueError(f"disallowed declaration flag {dval}")
                         else:
-                            check_var_write(dval.split("=", 1)[0].rstrip("+"), protected)
+                            check_var_write(dval.split("=", 1)[0].rstrip("+"), protected, writes)
             elif kind in ("Block", "Subshell"):
                 walk(cmd.get("Stmts") or (), env, cur_vars, True)
             elif kind == "BinaryCmd":
@@ -561,7 +607,7 @@ def analyze_suite(stmts, suite_names, helper_names, *, active_vars=frozenset(),
                 if loop.get("Type") != "WordIter" or neg or stmt.get("Redirs"):
                     raise ValueError("unsupported for loop in verification suite")
                 var = loop["Name"]["Value"]
-                check_var_write(var, protected)
+                check_var_write(var, protected, writes)
                 raw_items = loop.get("Items") or ()
                 items = [word_text(w, env) for w in raw_items]
                 body = cmd.get("Do") or ()
@@ -579,7 +625,7 @@ def analyze_suite(stmts, suite_names, helper_names, *, active_vars=frozenset(),
                 raise ValueError(f"unsupported shell statement {kind}")
 
     walk(stmts, (), frozenset(active_vars), conditional)
-    return lanes, callees, helpers
+    return lanes, callees, helpers, writes
 
 
 def unique_lanes(lanes):
@@ -633,7 +679,7 @@ def blood_lanes(verify_script):
         else:
             top_stmts.append(stmt)
     if not funcs:
-        lanes, _, _ = analyze_suite(top_stmts, frozenset(), frozenset())
+        lanes, _, _, _ = analyze_suite(top_stmts, frozenset(), frozenset())
         return unique_lanes(lanes)
     if any(calls_any(s, {"blood_test"}) for s in top_stmts):
         raise ValueError("blood_test must only be called from verification suite functions")
@@ -658,7 +704,7 @@ def blood_lanes(verify_script):
 
     has_strict_set = False
     case_cmd = None
-    helper_work = []
+    call_guards = set()
     for stmt in top_stmts:
         cmd = stmt.get("Cmd") or {}
         if stmt.get("Negated") or stmt.get("Background"):
@@ -669,11 +715,11 @@ def blood_lanes(verify_script):
             for assign in cmd.get("Assigns") or ():
                 check_var_write((assign.get("Name") or {}).get("Value"), top_protected)
             for sub in iter_subst_stmts(cmd, top_protected):
-                _, _, sub_h = analyze_suite(sub, suite_names, helper_names, conditional=True, is_helper=True)
-                helper_work.extend(sub_h)
+                _, _, sub_h, _ = analyze_suite(sub, suite_names, helper_names, conditional=True, is_helper=True)
+                call_guards.update(sub_h)
             for sub in iter_subst_stmts(stmt.get("Redirs") or (), top_protected):
-                _, _, sub_h = analyze_suite(sub, suite_names, helper_names, conditional=True, is_helper=True)
-                helper_work.extend(sub_h)
+                _, _, sub_h, _ = analyze_suite(sub, suite_names, helper_names, conditional=True, is_helper=True)
+                call_guards.update(sub_h)
             raw_args = cmd.get("Args") or ()
             if not raw_args:
                 continue
@@ -691,7 +737,7 @@ def blood_lanes(verify_script):
             elif args[0] in suite_names:
                 raise ValueError("verification suite called before case dispatch in tools/verify")
             elif args[0] in helper_names:
-                helper_work.append((args[0], frozenset()))
+                call_guards.add((args[0], frozenset()))
         elif cmd.get("Type") == "CaseClause":
             if case_cmd is not None or stmt.get("Redirs"):
                 raise ValueError("duplicate or redirected top-level case block in tools/verify")
@@ -718,26 +764,41 @@ def blood_lanes(verify_script):
     if set(dispatched) != {"engine", "stress"}:
         raise ValueError("tools/verify must dispatch engine and stress explicitly")
 
-    helper_work.extend(check_dispatch_arm(dispatched["engine"], "engine_checks", suite_names, helper_names))
-    helper_work.extend(check_dispatch_arm(dispatched["stress"], "stress", suite_names, helper_names))
+    call_guards.update(check_dispatch_arm(dispatched["engine"], "engine_checks", suite_names, helper_names))
+    call_guards.update(check_dispatch_arm(dispatched["stress"], "stress", suite_names, helper_names))
     parsed, reachable, work = {}, set(), ["engine_checks", "stress"]
     while work:
         fn = work.pop()
         if fn in reachable or fn not in suite_names:
             continue
         reachable.add(fn)
-        fn_lanes, fn_callees, fn_helpers = analyze_suite(non_bt[fn], suite_names, helper_names)
+        fn_lanes, fn_callees, fn_helpers, _ = analyze_suite(non_bt[fn], suite_names, helper_names)
         parsed[fn] = fn_lanes
         work.extend(fn_callees)
-        helper_work.extend(fn_helpers)
-    checked_helpers = set()
+        call_guards.update(fn_helpers)
+    helper_work = [hfn for hfn, _ in call_guards]
+    helper_writes, helper_edges = {}, {}
     while helper_work:
-        hfn, hvars = helper_work.pop()
-        if (hfn, hvars) in checked_helpers or hfn not in helper_names:
+        hfn = helper_work.pop()
+        if hfn in helper_writes or hfn not in helper_names:
             continue
-        checked_helpers.add((hfn, hvars))
-        _, _, more = analyze_suite(non_bt[hfn], suite_names, helper_names, active_vars=hvars, is_helper=True)
-        helper_work.extend(more)
+        _, _, more_h, h_writes = analyze_suite(non_bt[hfn], suite_names, helper_names, is_helper=True)
+        helper_writes[hfn] = set(h_writes)
+        helper_edges[hfn] = {ch for ch, _ in more_h if ch in helper_names}
+        call_guards.update(more_h)
+        helper_work.extend(helper_edges[hfn])
+    changed = True
+    while changed:
+        changed = False
+        for hfn, callees_h in helper_edges.items():
+            before_len = len(helper_writes[hfn])
+            for ch in callees_h:
+                helper_writes[hfn] |= helper_writes[ch]
+            if len(helper_writes[hfn]) != before_len:
+                changed = True
+    for callee_h, active_v in call_guards:
+        if callee_h in helper_writes and (active_v & helper_writes[callee_h]):
+            raise ValueError(f"helper {callee_h} modifies active loop variable")
     for fn in non_bt.keys() - reachable:
         if calls_any(non_bt[fn], {"blood_test"}):
             raise ValueError(f"uncalled blood_test in {fn}")
@@ -1176,6 +1237,8 @@ def self_test():
         full_suite.replace("13 1 --engine vm", "13 1 \\\n  --engine vm"),
         full_suite.replace('cat "$report" >&2', 'tail -c 65536 "$report" >&2\n        echo "failed: $name" >&2'),
         full_suite.replace(".passed == .picked and", ".passed == .picked and .executed == .picked and"),
+        full_suite.replace(".sanitizer == $sanitizer and",
+                           '.sanitizer == $sanitizer and (.sanitizer == "none" or $engine == "native") and'),
         full_suite.replace("cases\"'", "cases, \\(.failed) failures\"'"),
         valid_verify.replace(
             "for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "done\n",
@@ -1213,6 +1276,9 @@ def self_test():
         'tail() { return 0; }\n' + full_suite.replace('cat "$report" >&2', 'tail "$report" >&2'),
         full_suite.replace("shift 3\n", "shift 3\n    cases=1\n    set -- --tag generated --fuzz 1\n"),
         full_suite.replace(".picked >= $minimum and", ""),
+        full_suite.replace(".picked >= $minimum", ".picked >= ([$minimum, 2] | min)"),
+        full_suite.replace("all(.choices[];", "all(.choices[-1];"),
+        full_suite.replace("all(.choices[];", "all(.choices[1:][];"),
         full_suite.replace(".passed == .picked and", ".passed == .picked or"),
         full_suite.replace("ran >= $cases)", "ran >= $cases) and true | true"),
         full_suite.replace("        return 1\n", ""),
@@ -1263,9 +1329,13 @@ def self_test():
         full_suite.replace("  sub # don't skip\n", "  export IFS=:\n  sub\n"),
         full_suite.replace("  sub # don't skip\n", "  unset -f blood_test\n  sub\n"),
         full_suite.replace(loop_call, "  declare -n ref=sanitizer\n" + loop_call),
+        "h2() { sanitizer=asan; }\nh1() { h2; }\n" + full_suite.replace(loop_call, "  h1\n" + loop_call),
     ):
         assert bad_script != full_suite
         rejected(blood_floor, bad_script)
+    deep_subst = "x=" + "$(echo " * 21 + "release kvcheck" + ")" * 21 + "\n"
+    chain_fns = "".join(f'c{i}() {{ c{i + 1}; for v{i} in "$@"; do c{i + 1}; done; }}\n' for i in range(20)) + "c20() { true; }\n"
+    blood_floor(chain_fns + full_suite.replace("  sub # don't skip\n", "  " + deep_subst + "  c0\n  sub\n"))
 
     std_cov = {(m, m): (1, 0, 0) for m in ("vm", "native", "guard", "asan", "tsan", "ubsan")}
     bytes_cov = std_cov | {("bytes", m): (1, 0, 0) for m in ("bytes", "native")}

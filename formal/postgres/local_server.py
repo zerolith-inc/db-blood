@@ -18,7 +18,6 @@ from harness.reference import reference_dsn
 from harness.sql import check as compare, check_mutations, expect_raises, local_dsn, observe, psql
 
 HERE = Path(__file__).resolve().parent
-wire = runpy.run_path(str(HERE / "simple_frames.py"))
 
 # Keep the psql input identical to the M5 demonstration, including the
 # deliberately failing batch. The second CREATE proves the first rolled back.
@@ -250,6 +249,7 @@ def reference(dsn):
             client = local_dsn(admin.info.host, admin.info.port)
             check_client(client)
             detected = controls(transcript)
+            wire = runpy.run_path(str(HERE / "simple_frames.py"))
             wire["check_negotiation"](admin.info.host, admin.info.port, "3.2")
             frames = wire["check_connection"](pq.PGconn.connect(client.encode()))
             rejected = wire["controls"](frames)
