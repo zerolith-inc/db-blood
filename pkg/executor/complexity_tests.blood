@@ -1,0 +1,94 @@
+namespace executor
+
+@tag("native")
+test "complexity: repeated prepared portals advance without rescanning across schema cache eviction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        for i in 0..12 {
+            let setup = s.query_live(mut e, "CREATE TABLE t$i(k int PRIMARY KEY,v int); INSERT INTO t$i VALUES(5,$i),(1,$i),(4,$i),(2,$i),(6,$i),(3,$i)")?
+            assert setup.results == [.Command("CREATE TABLE"), .Command("INSERT 0 6")]
+        }
+        assert s.query_live(mut e, "BEGIN")?.state == .InTrans
+        // Each pass exceeds the eight-table schema cache. Rebind the same named
+        // statements, including exact terminal batches and a short final page.
+        for limit in [1u64, 2, 4] {
+            for i in 0..12 {
+                let sql = "SELECT k,v FROM t$i ORDER BY k"
+                let .Rows { rows: all, tag: "SELECT 6", .. } = s.query_live(mut e, sql)?.results[0] else { fail NotFound {} }
+                assert all.len() == 6
+                for j in 0..6 { assert all[j] == [.Some("${j+1}"), .Some("$i")] }
+                if limit == 1 { let _ = s.parse_live(mut e, sql, [], "q$i")? }
+                let _ = s.resolve_live(mut e, .Some(0), .{}, "q$i")?
+                let offset = 0u64
+                while offset < 6 {
+                    e.trace_scans()
+                    let page = s.execute_live(mut e, limit)?
+                    let spans = e.take_scans()
+                    if offset == 0 { assert spans.len() <= 2 } else { assert spans.is_empty() }
+                    let n = std.num.min(limit, 6 - offset)
+                    let .Rows { rows, tag, .. } = page.results[0] else { fail NotFound {} }
+                    assert tag == "SELECT $n" && rows == all.slice(offset, offset + n)
+                    assert page.suspended == (n == limit)
+                    offset += n
+                    if offset < 6 {
+                        assert s.portals.get_view("") is .Some(p) && p.execution is .Suspended(f) && f.next == offset
+                    }
+                }
+                let done = s.execute_live(mut e, limit)?
+                assert !done.suspended && done.results == [.Command("SELECT 0")]
+                let _ = s.close_live(mut e, true, "")?
+            }
+        }
+        // Change physical column order while retaining the prepared result type.
+        let ddl = s.query_live(mut e, "SAVEPOINT sp; DROP TABLE t0; CREATE TABLE t0(v int,k int PRIMARY KEY); INSERT INTO t0 VALUES(99,8)")?
+        assert ddl.results[3] == .Command("INSERT 0 1")
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "q0")?
+        assert s.execute_live(mut e)?.results[0] is .Rows { rows, .. } && rows == [[.Some("8"), .Some("99")]]
+        assert s.query_live(mut e, "ROLLBACK TO SAVEPOINT sp")?.state == .InTrans
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "q0")?
+        let .Rows { rows: restored, .. } = s.execute_live(mut e)?.results[0] else { fail NotFound {} }
+        assert restored.len() == 6
+        for i in 0..6 { assert restored[i] == [.Some("${i+1}"), .Some("0")] }
+        assert s.query_live(mut e, "ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "complexity: indexed top four and point seeks match general filters over 256 rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let values: Vec<str> = []
+        for i in 0..256 { values.push("(${256-i},$i)") }
+        let setup = s.query(mut e, 1, "CREATE TABLE t(k int,v int); CREATE INDEX ix ON t(k); INSERT INTO t VALUES ${std.text.join(values,",")}")?
+        assert setup.results[2] == .Command("INSERT 0 256")
+        let sql = "SELECT v FROM t ORDER BY k ASC LIMIT 4"
+        e.trace_scans()
+        let .Rows { rows: top, path: .Index("ix"), .. } = s.query(mut e, 2, sql)?.results[0] else { fail NotFound {} }
+        assert top == [[.Some("255")], [.Some("254")], [.Some("253")], [.Some("252")]]
+        let ordered = e.take_scans()
+        let postings = catalog.postings("t", "ix", .Int4)?
+        let defs = catalog.definitions("t")?
+        assert ordered.len() == 1 || (ordered.len() == 2 && ordered[0].lower == defs.lower)
+        let last = ordered.len() - 1
+        assert ordered[last].lower == postings.lower && ordered[last].upper == postings.upper
+        let .Rows { rows: sorted, .. } = s.execute(mut e, 3, sql, .Heap)?.results[0] else { fail NotFound {} }
+        assert sorted == top
+        e.trace_scans()
+        let .Rows { rows: point, path: .Index("ix"), .. } = s.query(mut e, 4, "SELECT v FROM t WHERE k=129")?.results[0] else { fail NotFound {} }
+        assert point == [[.Some("127")]]
+        let reads = e.take_scans()
+        let group = catalog.index_group("t", "ix", .Int4, .Int4(129))?
+        assert reads.len() == 1 || (reads.len() == 2 && reads[0].lower == defs.lower)
+        let seek = reads.len() - 1
+        assert reads[seek].lower == group.lower && reads[seek].upper == group.upper
+        let .Rows { rows: ranged, .. } = s.query(mut e, 5, "SELECT v FROM t WHERE k>=129 AND k<=129")?.results[0] else { fail NotFound {} }
+        let .Rows { rows: scan, path: .Heap, .. } = s.query(mut e, 6, "SELECT v FROM t WHERE k+0=129")?.results[0] else { fail NotFound {} }
+        assert ranged == point && scan == point
+    }
+}
