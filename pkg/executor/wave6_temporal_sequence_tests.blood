@@ -1,0 +1,77 @@
+namespace executor
+
+test "timetz preserves wall time and seconds west in comparison and binary I/O" {
+    let east = zoned_clock("12:00+01","UTC",0)?
+    let utc = zoned_clock("11:00+00","UTC",0)?
+    assert clock_order(east) < clock_order(utc)
+    assert zoned_text(ordered_clock(clock_order(east))) == "12:00:00+01"
+    assert zoned_text(zoned_clock("23:59:60+02","UTC",0)?) == "24:00:00+02"
+    let bytes = std.text.from_hex("0000000a8be6261400003138")?
+    assert output_binary(1266,"12:34:56.789012-03:30")? == bytes
+    assert binary_input(1266,bytes,"UTC")? == "12:34:56.789012-03:30"
+}
+
+test "calendar endpoints and date bins before the origin match PostgreSQL" {
+    assert calendar_input(.{},"J0",1082,0)? == "4714-11-24 BC"
+    assert calendar_input(.{},"1999-12-31 23:59:59.9999999",1114,0)? == "2000-01-01 00:00:00"
+    assert calendar_bin("15 minutes","1999-12-31 23:59:59","2000-01-01 00:00:00")? == "1999-12-31 23:45:00"
+    assert calendar_part("isoyear","-infinity",1082,false)? == .Some("-Infinity")
+}
+
+test "sequence reservations stop at the signed boundary before cycling" {
+    let seq = Sequence { oid: 1, start: std.i64.MAX-2, last: std.i64.MAX-2, cache: 10, step: 2, cycle: true }
+    assert reserve_sequence(mut seq,"counter")? == std.i64.MAX-2
+    assert seq.last == std.i64.MAX
+    assert reserve_sequence(mut seq,"counter")? == 1
+    assert seq.last == 19 && valid_sequence(seq)
+    assert decode_sequence(std.bytes.of_str(std.json.encode(seq)))? == seq
+}
+
+@tag("live")
+test "temporary sequence draws survive read-only rollback and discard forgets cached values" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = open_engine(path,.Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e,1,"CREATE TEMP SEQUENCE tickets CACHE 3")?.results == [.Command("CREATE SEQUENCE")]
+        let tx = s.query(mut e,2,"BEGIN READ ONLY; SELECT nextval('tickets'); ROLLBACK")?
+        assert tx.results[1] is .Rows { rows: first, .. } && first == [[.Some("1")]]
+        assert s.query(mut e,3,"SELECT nextval('tickets')")?.results[0] is .Rows { rows: second, .. } && second == [[.Some("2")]]
+        assert s.query(mut e,4,"DISCARD SEQUENCES")?.results == [.Command("DISCARD SEQUENCES")]
+        assert s.query(mut e,5,"SELECT nextval('tickets')")?.results[0] is .Rows { rows: fourth, .. } && fourth == [[.Some("4")]]
+    }
+}
+
+@tag("native")
+test "rollback to a savepoint discards draws reserved by ALTER SEQUENCE RESTART" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("counters")?
+        let e = open_engine("counters",.Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let tx = s.query(mut e,1,"BEGIN; CREATE SEQUENCE tickets CACHE 3; SELECT nextval('tickets'); SAVEPOINT mark; ALTER SEQUENCE tickets RESTART WITH 100; SELECT nextval('tickets'); ROLLBACK TO mark")?
+        assert tx.results[5] is .Rows { rows: restarted, .. } && restarted == [[.Some("100")]]
+        assert s.query(mut e,2,"SELECT currval('tickets')")?.results[0] is .Rows { rows: current, .. } && current == [[.Some("100")]]
+        assert s.query(mut e,3,"SELECT nextval('tickets')")?.results[0] is .Rows { rows: resumed, .. } && resumed == [[.Some("4")]]
+        let _ = s.query(mut e,4,"COMMIT")?
+    }
+}
+
+@tag("native")
+test "owned sequences follow the table lifetime and expose the column dependency" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("owned")?
+        let e = open_engine("owned",.Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        diff_query(mut e,mut s,1,"CREATE TABLE issued (id bigint); CREATE SEQUENCE counters OWNED BY issued.id")?
+        let link = s.query(mut e,2,"SELECT pg_get_serial_sequence('issued','id')")?
+        assert link.results[0] is .Rows { rows, .. } && rows == [[.Some("public.counters")]]
+        diff_query(mut e,mut s,3,"DROP TABLE issued")?
+        assert s.query(mut e,4,"SELECT to_regclass('counters')")?.results[0] is .Rows { rows: missing, .. } && missing == [[.None]]
+    }
+}

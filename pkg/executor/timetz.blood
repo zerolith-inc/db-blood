@@ -3,28 +3,343 @@ namespace executor
 // Track 6B domain module: timetz (1266), extended date/timestamp constructors and
 // arithmetic, and sequence inspection functions / table-valued generators.
 
-priv fn bind_temporal_seq_call(_data: CatalogData, _columns: [CatalogColumn], _call: std.json.Value, _name: str)
+priv fn bind_temporal_seq_call(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
     -> Option<Scalar> fails { NotFound, Diagnostic } {
-    .None
+    let arity = match name {
+        "pg_sequence_last_value" | "nextval" | "isfinite" => 1u64,
+        "make_date" | "make_time" | "date_bin" => 3u64,
+        "make_timestamp" => 6u64,
+        "date_trunc" => 2u64,
+        "age" | "pg_get_viewdef" => if call.get("args")?.len() == 1 { 1u64 } else { 2u64 },
+        _ => return .None,
+    }
+    let args = catalog_arguments(call,name,arity)?
+    let values: Vec<Scalar> = []
+    for i in 0..arity { values.push(catalog_expr(data,columns,args.at(i)?)?) }
+    let oid = match name {
+        "pg_sequence_last_value" | "nextval" => 20u64, "pg_get_viewdef" => 25u64, "make_date" => 1082u64, "make_time" => 1083u64, "isfinite" => 16u64,
+        "age" => 1186u64, "date_trunc" if values[1].field.oid == 1082 => 1184u64, _ => 1114u64,
+    }
+    .Some(.{ field: .{ name: name.clone(), oid }, op: .Call("calendar:$name"), args: move values })
 }
 
-priv fn eval_temporal_seq_call(mut _changes: ScalarEffects, _data: CatalogData, _columns: [CatalogColumn], _row: [Option<str>],
-    _expr: Scalar, _name: str, _inputs: [Option<str>]) -> Option<Option<str>> fails { NotFound, Diagnostic } {
-    .None
+priv fn eval_temporal_seq_call(mut _changes: ScalarEffects, data: CatalogData, _columns: [CatalogColumn], _row: [Option<str>],
+    expr: Scalar, name: str, inputs: [Option<str>]) -> Option<Option<str>> fails { NotFound, Diagnostic } {
+    if (name == "time:extract" || name == "time:date_part") && (expr.args[1].field.oid == 1082 || expr.args[1].field.oid == 1114) {
+        return .Some(calendar_part(inputs[0].clone() ?? fail NotFound {},inputs[1].clone() ?? fail NotFound {},
+            expr.args[1].field.oid,name == "time:date_part")?)
+    }
+    if name == "time:to_char" && (inputs[0].clone() ?? fail NotFound {}).ends_with("infinity") { return .Some(.None) }
+    if !name.starts_with("calendar:") { return .None }
+    let a = inputs[0].clone() ?? fail NotFound {}
+    if name == "calendar:pg_sequence_last_value" {
+        let seq = catalog_sequence(data,a)?
+        return .Some(if seq.called { .Some("${seq.last}") } else { .None })
+    }
+    if name == "calendar:pg_get_viewdef" {
+        let id = data.visible.get_cloned(identifier(regclass_part(a)?)) ?? data.qualified.get_cloned(a) ?? a.clone()
+        let .Some(query) = data.view_queries.get_cloned(id) else { return .Some(.None) }
+        return .Some(.Some(view_definition(data,query)?))
+    }
+    let result = match name[9..] {
+        "isfinite" => pg_bool(!a.ends_with("infinity")),
+        "make_time" | "make_date" | "make_timestamp" => construct_calendar(name[9..],inputs)?,
+        "date_bin" => calendar_bin(a,inputs[1].clone() ?? fail NotFound {},inputs[2].clone() ?? fail NotFound {})?,
+        "age" => if inputs.len() == 1 { calendar_age(calendar_input(data,"today",1114,0)?,a)? }
+            else { calendar_age(a,inputs[1].clone() ?? fail NotFound {})? },
+        "date_trunc" => truncate_calendar(a,inputs[1].clone() ?? fail NotFound {},expr.field.oid,data.time_zone)?,
+        _ => fail NotFound {},
+    }
+    .Some(.Some(result))
 }
 
-priv fn temporal_seq_rows(_data: CatalogData, _series: std.json.Value, _call: std.json.Value, mut _aliases: Set<str>)
-    -> Option<CatalogRows> fails { NotFound, Diagnostic } {
-    .None
+priv fn temporal_seq_rows(data: CatalogData, series: std.json.Value, call: std.json.Value, mut aliases: Set<str>,
+    limit: u64 = 100001) -> Option<CatalogRows> fails { NotFound, Diagnostic } {
+    let function = catalog_name(call.get("funcname")?)?
+    if function == "pg_sequence_parameters" || function == "pg_get_sequence_data" {
+        return .Some(sequence_rows(data,series,call,function,mut aliases)?)
+    }
+    if function != "generate_series" || call.get("args")?.len() != 3 { return .None }
+    let args = catalog_arguments(call,"generate_series",3)?
+    let start = catalog_expr(data,[],args.at(0)?)?
+    if start.field.oid != 1114 { return .None }
+    let stop = catalog_coerce(catalog_expr(data,[],args.at(1)?)?,1114)?
+    let step = catalog_coerce(catalog_expr(data,[],args.at(2)?)?,1186)?
+    let alias = "generate_series"
+    let name = alias.clone()
+    if (try series.get("alias")) is .Ok(spec) {
+        alias = attribute(spec,"aliasname")?
+        name = alias.clone()
+        if (try spec.get("colnames")) is .Ok(names) { name = attribute(names.at(0)?.get("String")?,"sval")? }
+    }
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let output = CatalogRows { columns: [.{ alias, field: .{ name, oid: 1114 } }] }
+    if data.describing { return .Some(output) }
+    let .Some(a) = catalog_eval(data,[],[],start)? else { return .Some(output) }
+    let .Some(b) = catalog_eval(data,[],[],stop)? else { return .Some(output) }
+    let .Some(delta) = catalog_eval(data,[],[],step)? else { return .Some(output) }
+    if delta.ends_with("infinity") { fail Diagnostic { code: "22023", message: "step size cannot be infinite" } }
+    let span = span_value(delta,0)?
+    let days = span.months*30+span.days+span.micros/DAY_US
+    if days == 0 && span.micros%DAY_US == 0 { fail Diagnostic { code: "22023", message: "step size cannot equal zero" } }
+    let positive = days > 0 || (days == 0 && span.micros > 0)
+    let value = stamp_value(a,1114,"UTC",0)?
+    let end = if b == "infinity" { std.i64.MAX } else if b == "-infinity" { std.i64.MIN } else { stamp_value(b,1114,"UTC",0)? }
+    while (if positive { value <= end } else { value >= end }) && output.rows.len() < limit {
+        if output.rows.len() >= 100000 { fail Diagnostic { code: "54000" } }
+        output.rows.push([.Some(stamp_text(value,1114,"UTC")?)])
+        if value == end || output.rows.len() == limit { break }
+        value = span_add(value,"UTC",false,span,1)?
+    }
+    .Some(output)
 }
 
-priv fn temporal_input_issue(_data: CatalogData, _text: str, _ty: InputType)
+priv fn temporal_input_issue(data: CatalogData, text: str, ty: InputType)
     -> Option<Option<InputIssue>> fails { Diagnostic } {
-    .None
+    if ty.oid != 1082 && ty.oid != 1114 && ty.oid != 1266 { return .None }
+    let .Err(err) = try temporal_input(data,text,ty.oid,0) else { return .Some(.None) }
+    if !err.code.starts_with("22") { fail err }
+    .Some(.Some(.{ code: err.code.clone(), message: err.message.clone(),
+        hint: if err.hint.is_empty() { .None } else { .Some(err.hint.clone()) } }))
 }
 
-priv fn temporal_target_series(mut _e: transactions.Engine, mut _s: Session, _now: u64, _query: std.json.Value,
-    _analyzing: bool, mut _params: Parameters, mut _fetch: Fetch)
-    -> Option<Output> needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
-    .None
+// Preserve the wall clock separately from the displacement. PostgreSQL
+// orders by an unwrapped UTC time, breaking ties by seconds west of UTC.
+@derive(Copy)
+priv struct ZonedClock { wall: i64, east: i64 }
+
+priv fn clock_order(t: ZonedClock) -> i64 {
+    (t.wall-t.east+16*HOUR_US)*115201 + 57600-t.east/1000000
+}
+
+priv fn ordered_clock(key: i64) -> ZonedClock {
+    let east = (57600-key%115201)*1000000
+    .{ wall: key/115201-16*HOUR_US+east, east }
+}
+
+priv fn zone_text(offset: i64) -> str {
+    let sign = if offset < 0 { "-" } else { "+" }
+    let n = if offset < 0 { -offset } else { offset }
+    let result = "$sign${two_digits(n/HOUR_US)}"
+    if n%HOUR_US != 0 { result = "$result:${two_digits(n/MINUTE_US%60)}" }
+    if n%MINUTE_US != 0 { result = "$result:${two_digits(n/1000000%60)}" }
+    result
+}
+
+priv fn zoned_text(t: ZonedClock) -> str { "${clock_text(t.wall)}${zone_text(t.east)}" }
+
+priv fn literal_zone(token: str, stamp: i64, dated: bool, invalid: Diagnostic) -> i64 fails { Diagnostic } {
+    let zone = std.text.ascii_lower_str(token)
+    if zone.contains("/") || zone == "pst8pdt" {
+        if !dated { fail invalid.clone() }
+        if zone == "america/new_york" { return us_offset(stamp,true,5)? }
+        if zone == "asia/tokyo" || zone == "america/los_angeles" || zone == "pst8pdt" {
+            return zone_offset(zone,stamp,true)?
+        }
+        fail Diagnostic { code: "22023", position: invalid.position, message: "time zone \"$zone\" not recognized" }
+    }
+    if zone == "zulu" { return 0 }
+    if zone == "msk" { return 3*HOUR_US }
+    let start = 0u64
+    while start < zone.len() && zone.byte(start) >= 'a' && zone.byte(start) <= 'z' { start += 1 }
+    if start > 0 && start < zone.len() && (zone.byte(start) == '+' || zone.byte(start) == '-') {
+        return -zone_offset(zone[start..],stamp,true,true)?
+    }
+    let offset = zone_abbreviation_offset(zone) ?? fail invalid.clone()
+    zone_offset(offset,stamp,true,true)?
+}
+
+priv fn zoned_clock(raw: str, zone: str, position: i32, now: i64 = 0) -> ZonedClock fails { Diagnostic } {
+    let text = raw.trim()
+    let invalid = temporal_error("22007",raw,1266,position)
+    if std.text.eq_ignore_ascii_case(text,"now") {
+        let east = zone_offset(zone,now,false)?
+        return .{ wall: ((now+east)%DAY_US+DAY_US)%DAY_US, east }
+    }
+    if text.len() > 10 && (text.byte(10) == 'T' || text.byte(10) == 't') && text.byte(4) == '-' && text.byte(7) == '-' {
+        text = "${text[..10]} ${text[11..]}"
+    }
+    let parts = text.split(" ")
+    let dated = !parts[0].contains(":") && parts.len() > 1
+    let day = if dated { stamp_value(parts[0],1082,zone,position)? } else { civil_day(now)*DAY_US }
+    let rest = if dated { text[parts[0].len()..].trim() } else { text.clone() }
+    let end = 0u64
+    while end < rest.len() {
+        let ch = rest.byte(end)
+        if ch != ':' && ch != '.' && !std.text.is_ascii_digit(ch) { break }
+        end += 1
+    }
+    let wall = match try clock_value(rest[..end],position,false) {
+        .Ok(value) => value,
+        .Err(err) => fail temporal_error(err.code,raw,1266,position),
+    }
+    let suffix = std.text.ascii_lower_str(rest[end..].trim())
+    if suffix == "am" || suffix == "pm" || suffix.starts_with("am ") || suffix.starts_with("pm ") {
+        let hour = std.num.parse_i64(rest.split(":")[0]) ?? fail invalid
+        if hour > 12 { fail temporal_error("22008",raw,1266,position) }
+        if hour == 12 { wall -= 12*HOUR_US }
+        if suffix.starts_with("pm") { wall += 12*HOUR_US }
+        suffix = suffix[2..].trim()
+    }
+    let east = if suffix.is_empty() { zone_offset(zone,day+wall,true)? }
+        else { match try literal_zone(suffix,day+wall,dated,invalid) {
+            .Ok(value) => value,
+            .Err(err) if err.code == "22009" => fail Diagnostic { code: "22009", position,
+                message: "time zone displacement out of range: \"$raw\"" },
+            .Err(err) => fail err,
+        } }
+    .{ wall, east }
+}
+
+priv fn zoned_part(unit: str, t: ZonedClock) -> str fails { Diagnostic } {
+    match unit {
+        "timezone" => "${t.east/1000000}",
+        "timezone_hour" | "timezone_h" => "${t.east/HOUR_US}",
+        "timezone_minute" | "timezone_m" => "${t.east/MINUTE_US%60}",
+        "epoch" => decimal_cast("${t.wall-t.east}e-6",-1,0)?,
+        _ => match try time_part(unit,t.wall) {
+            .Ok(value) => value,
+            .Err(err) => fail Diagnostic { code: err.code.clone(), message: std.text.replace(err.message,"without","with") },
+        },
+    }
+}
+
+priv fn at_zone(data: CatalogData, expr: Scalar, inputs: [Option<str>]) -> str fails { Diagnostic, NotFound } {
+    let raw = inputs[inputs.len()-1].clone() ?? fail NotFound {}
+    let clock = zoned_clock(raw,data.time_zone,0)?
+    let name = if inputs.len() == 1 { data.time_zone.clone() } else { inputs[0].clone() ?? fail NotFound {} }
+    let east = if inputs.len() == 2 && expr.args[0].field.oid == 1186 {
+        let span = span_value(name,0)?
+        if span.days != 0 || span.months != 0 { fail Diagnostic { code: "22023", message: "invalid time zone interval: $name" } }
+        span.micros/1000000*1000000
+    } else if name.starts_with("UTC+") || name.starts_with("UTC-") {
+        -zone_offset(name[3..],0,true,true)?
+    } else { zone_offset(name,data.runtime.started_us,false)? }
+    zoned_text(.{ wall: ((clock.wall-clock.east+east)%DAY_US+DAY_US)%DAY_US, east })
+}
+
+// A target-list series is bounded by the SELECT's demand. Do not
+// materialize a potentially infinite range before applying LIMIT.
+priv fn single_target_call(query: std.json.Value) -> (std.json.Value,str,str) fails { NotFound } {
+    parser.value_fields(query,["targetList","limitCount","limitOption","op"])?
+    let list = query.get("targetList")?
+    if list.len() != 1 { fail NotFound {} }
+    let target = list.at(0)?.get("ResTarget")?
+    let call = target.get("val")?.get("FuncCall")?
+    let name = catalog_name(call.get("funcname")?)?
+    (move call,name.clone(),attribute(target,"name") ?? name)
+}
+
+priv fn temporal_target_series(mut e: transactions.Engine, mut s: Session, _now: u64, query: std.json.Value,
+    analyzing: bool, mut _params: Parameters, mut fetch: Fetch)
+    -> Option<Output> needs { std.sys.Clock } fails { Diagnostic, catalog.Error } {
+    let .Ok((call,name,label)) = try single_target_call(query) else { return .None }
+    if name != "generate_series" && name != "pg_sleep" { return .None }
+    let data = CatalogData { runtime: s.runtime.clone(), time_zone: session_zone(s), date_style: date_style(s), describing: analyzing }
+    let limit = 100001u64
+    if (try query.get("limitCount")) is .Ok(bound) {
+        let .Ok(node) = try bound.get("A_Const") else { return .None }
+        let count = try { catalog_literal(node)? } catch { NotFound {} => return .None, _ => ? }
+        limit = std.num.parse_u64(count.value ?? return .None) ?? return .None
+    }
+    let field = Field { name: label, oid: if name == "pg_sleep" { 2278 } else { 1114 } }
+    let rows: Vec<Vec<Option<str>>> = []
+    if name == "pg_sleep" {
+        let arg = try { catalog_expr(data,[],catalog_arguments(call,name,1)?.at(0)?)? }
+            catch { NotFound {} => return .None, _ => ? }
+        if !analyzing && limit > 0 {
+            let raw = try { catalog_eval(data,[],[],arg)? } catch { NotFound {} => return .None, _ => ? }
+            if raw is .Some(seconds) {
+                let duration = decimal_input(decimal_math(seconds,"1000000000","*")?)?
+                decimal_round(mut duration,0)
+                let ns = std.num.parse_i64(decimal_output(duration)?) ?? fail Diagnostic { code: "22003" }
+                while ns > 0 {
+                    check_time(e.deadline())?
+                    let chunk = std.num.min(ns,100000000i64)
+                    std.sys.Clock.sleep(std.time.Duration { ns: chunk })
+                    ns -= chunk
+                }
+                rows.push([.Some("")])
+            } else { rows.push([.None]) }
+        }
+    } else {
+        let aliases: Set<str> = Set.new()
+        let found = try { temporal_seq_rows(data,.Null,call,mut aliases,limit)? }
+            catch { NotFound {} => return .None, _ => ? }
+        let .Some(output) = move found else { return .None }
+        rows = move output.rows
+    }
+    let fields: Vec<Field> = [move field]
+    if analyzing { return .Some(.Rows { tag: "", fields, rows: [], path: .Heap }) }
+    fetch.sources = [0]
+    for row in move rows { fetch.data.push(.{ id: 0, values: scalar_cells(move row) }) }
+    .Some(take_rows(mut fetch,fields)?)
+}
+
+// Preserve SQL-syntax coercions in the saved tree. An explicit timezone()
+// call and AT LOCAL have the same signature but different SQL spellings.
+priv fn view_expression(data: CatalogData, node: std.json.Value) -> str fails { NotFound, Diagnostic } {
+    if (try node.get("ColumnRef")) is .Ok(col) {
+        let fields = col.get("fields")?
+        let text = ""
+        for i in 0..fields.len() {
+            if i > 0 { text = "$text." }
+            text = "$text${identifier(attribute(fields.at(i)?.get("String")?,"sval")?)}"
+        }
+        return text
+    }
+    if (try node.get("A_Const")) is .Ok(constant) {
+        return "${quoted_text(.Some(attribute(constant.get("sval")?,"sval")?),'L')?}::text"
+    }
+    if (try node.get("TypeCast")) is .Ok(cast) {
+        let name = catalog_name(cast.get("typeName")?.get("names")?)?
+        let literal = attribute(cast.get("arg")?.get("A_Const")?.get("sval")?,"sval")?
+        if name == "interval" {
+            let value = temporal_input(data,literal,1186,0)?
+            literal = formatted_time(value,1186,data.time_zone,data.date_style,data.interval_style)?
+        }
+        return "${quoted_text(.Some(literal),'L')?}::$name"
+    }
+    let call = node.get("FuncCall")?
+    let name = catalog_name(call.get("funcname")?)?
+    let args = call.get("args")?
+    if name == "timezone" && attribute(call,"funcformat")? == "COERCE_SQL_SYNTAX" {
+        if args.len() == 1 { return "(${view_expression(data,args.at(0)?)?} AT LOCAL)" }
+        return "(${view_expression(data,args.at(1)?)?} AT TIME ZONE ${view_expression(data,args.at(0)?)?})"
+    }
+    let text = "$name("
+    for i in 0..args.len() {
+        if i > 0 { text = "$text, " }
+        text = "$text${view_expression(data,args.at(i)?)?}"
+    }
+    "$text)"
+}
+
+priv fn view_definition(data: CatalogData, query: std.json.Value) -> str fails { NotFound, Diagnostic } {
+    parser.value_fields(query,["targetList","fromClause","sortClause","op","limitOption"])?
+    let text = " SELECT "
+    let targets = query.get("targetList")?
+    for i in 0..targets.len() {
+        let target = targets.at(i)?.get("ResTarget")?
+        if i > 0 { text = "$text,\n    " }
+        text = "$text${view_expression(data,target.get("val")?)?}"
+        if (try attribute(target,"name")) is .Ok(label) { text = "$text AS ${identifier(label)}" }
+    }
+    if (try query.get("fromClause")) is .Ok(from) {
+        for i in 0..from.len() {
+            let rel = from.at(i)?.get("RangeVar")?
+            if i == 0 { text = "$text\n   FROM " } else { text = "$text, " }
+            if (try attribute(rel,"schemaname")) is .Ok(schema) { text = "$text${identifier(schema)}." }
+            text = "$text${identifier(attribute(rel,"relname")?)}"
+        }
+    }
+    if (try query.get("sortClause")) is .Ok(order) {
+        for i in 0..order.len() {
+            let sort = order.at(i)?.get("SortBy")?
+            if i == 0 { text = "$text\n  ORDER BY " } else { text = "$text, " }
+            text = "$text${view_expression(data,sort.get("node")?)?}"
+            if attribute(sort,"sortby_dir")? == "SORTBY_DESC" { text = "$text DESC" }
+        }
+    }
+    "$text;"
 }

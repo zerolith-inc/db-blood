@@ -23,6 +23,15 @@ priv fn remove_table(mut e: transactions.Engine, tx: u64, table: catalog.Table)
         edges.retain { edge => edge.child != name && edge.parent != name }
         store_inheritance(mut e,tx,edges)?
     }
+    let sequences = catalog.sequences()
+    for entry in e.scan(tx,sequences.lower,sequences.upper)? {
+        let seq = decode_sequence(entry.value.clone() ?? fail catalog.Error.Corrupt)?
+        if seq.owner_table != 0 && seq.owner_table == object_id(mut e,tx,name)? {
+            let label = catalog.sequence_name(entry.key)?
+            remove_sequence(mut e,tx,label)?
+            change_sequence_acl(mut e,tx,label,.None)?
+        }
+    }
     if e.get(tx, catalog.referenced(name)?)?.is_some() { put(mut e, tx, catalog.referenced(name)?, .None)? }
     for item in table_indexes(mut e, tx, table)? { remove_index(mut e, tx, table, item)? }
     if e.get(tx, catalog.authorization_key())?.is_some() {
@@ -173,6 +182,7 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
                         owned_target = true
                         (owner, local_owner)
                     } else if cmd.missing_ok { continue }
+                    else if cmd.tag == "DROP SEQUENCE" { fail Diagnostic { code: "42P01", message: "sequence \"$input\" does not exist" } }
                     else { fail Diagnostic { code: if index { "42704" } else { "42P01" } } }
                 },
                 _ => ?,
@@ -222,6 +232,17 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
                 let _ = row_access(mut e, s, table, "owner", false, space.is_empty(), 0)?
             } else if cmd.tag == "DROP SEQUENCE" {
                 if e.get(tx, catalog.sequence_key(name)?)?.is_none() { fail Diagnostic { code: "42809" } }
+                if !temporary && current_user(s) != login_name(s) && !catalog.owns(catalog.authorization(e.get(tx,catalog.authorization_key())?)?,current_user(s),name) { fail Diagnostic { code: "42501" } }
+                if !cmd.cascade {
+                    for table in all_tables(mut e,tx)? {
+                        for pos in 0..table.columns.len() {
+                            let raw = table.columns[pos].default_expr
+                            if !raw.is_empty() && (try nextval_default(raw)) is .Ok((target,true)) && regclass_part(target)? == name {
+                                fail sequence_dependency(table,pos,input,cmd.targets.len()>1)
+                            }
+                        }
+                    }
+                }
             } else {
                 let table = read_schema(mut e, tx, name, key, 0)?
                 if (cmd.tag == "DROP VIEW") == table.view.is_empty() { fail Diagnostic { code: "42809" } }
@@ -339,8 +360,11 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
             if cmd.tag == "DROP INDEX" {
                 for name in names { drop_index(mut e, s, name, temporary, cmd.cascade)? }
             } else if cmd.tag == "DROP SEQUENCE" {
-                for (owner, seq_name) in owned { drop_owned_sequence(mut e, s, owner, seq_name, temporary, cmd.cascade)? }
-                for name in names { remove_sequence(mut e, tx, name)? }
+                for (owner, seq_name) in owned { drop_owned_sequence(mut e, s, owner, seq_name, temporary, cmd.cascade,cmd.targets.len()>1)? }
+                for name in names {
+                    remove_sequence(mut e,tx,name)?
+                    change_sequence_acl(mut e,tx,name,.None)?
+                }
             } else { remove_drop_tables(mut e, s, names, temporary, cmd.cascade)? }
         }
     }
@@ -349,7 +373,7 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
     .Some(.Command(cmd.tag.clone()))
 }
 
-priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, seq_name: str, temporary: bool, cascade: bool)
+priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, seq_name: str, temporary: bool, cascade: bool, multiple: bool)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
     if in_use(s, owner, temporary) { fail Diagnostic { code: "55006" } }
@@ -358,8 +382,9 @@ priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, 
     if bytes.is_empty() { fail Diagnostic { code: "42809" } }
     let table = decode_table_schema(owner, bytes)?
     let .Some(pos) = find_owned_sequence(table, seq_name) else { return }
-    if !table.columns[pos].identity.is_empty() || (!cascade && !table.columns[pos].no_default && table.columns[pos].default_expr.is_empty()) {
-        fail Diagnostic { code: "2BP01" }
+    if !table.columns[pos].identity.is_empty() { fail Diagnostic { code: "2BP01" } }
+    if !cascade && !table.columns[pos].no_default && table.columns[pos].default_expr.is_empty() {
+        fail sequence_dependency(table,pos,seq_name,multiple)
     }
     let oid = relation_identity(mut e, tx, owner)?.oid
     put(mut e, tx, sequence_key(table, oid, pos), .None)?

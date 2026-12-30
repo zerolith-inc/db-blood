@@ -209,6 +209,8 @@ pub struct Session {
     priv settings: Settings = .{},
     priv saved_settings: Vec<Settings> = [],
     priv peer: Option<Connection> = .None,
+    priv sequence_cache: Map<u32,SequenceCache> = Map.new(),
+    priv last_sequence_temp: bool = false,
 }
 
 pub fn Session.new(branch: u64) -> Session {
@@ -315,7 +317,7 @@ priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
         .CopyFile { input, .. } => if input { branches.WRITE } else { branches.READ },
         .SequenceDdl(_, _, _, _) => branches.SCHEMA,
         // currval only repeats a value this session already generated.
-        .SequenceCall(op, _, _, _, _) => if op == "currval" { branches.READ } else { branches.WRITE },
+        .SequenceCall(op, _, _, _, _) => if op == "currval" || op == "lastval" { branches.READ } else { branches.WRITE },
         .Select { .. } | .JoinRows(_) | .Catalog(_) => if locking { branches.READ | branches.WRITE } else { branches.READ },
         .ObjectIds(_) | .DeclareCursor(_, _, _) | .FetchCursor(_, _, _, _) | .Prepare(_, _) | .Execute(_, _) => branches.READ,
         // A temporary table belongs to the session but still allocates OIDs.
@@ -391,6 +393,7 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     s.cursors.clear()
     e.backend(s.connection, 0)
     s.connection = 0
+    s.sequence_cache.clear()
     s.current_values.clear()
     s.last_sequence_oid = 0
     s.prepared.clear()
@@ -464,6 +467,7 @@ pub fn Session.deferred_commit_item(s: Session) -> Option<(u64, u64)> {
 }
 
 priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
+    forget_private_draws(mut s)
     if std.mem.replace(mut s.deferred, .None) is .Some(d) {
         if !e.cancel_queued_commit(d.tx) {
             e.abort(d.tx)?
@@ -484,6 +488,7 @@ priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transacti
 }
 
 priv fn restore_settings(mut s: Session) {
+    forget_private_draws(mut s)
     let depth = s.saved_settings.len()
     s.settings = if depth == 0 { Settings {} } else { s.saved_settings[depth - 1].clone() }
 }
@@ -1546,6 +1551,8 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 lock_table(mut e, s, targets, mode, nowait, fixed.is_none(), mut batch.deadlock_at)?
             } else if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
+            } else if stmt is .Select { table,schema, .. } && sequence_relation(mut e,s,schema,table)? is .Some((label,local)) {
+                .Some(select_sequence(mut e,s,now,label,local,stmt,located.at,analyzing(batch.phase),mut batch.params,mut batch.fetch)?)
             } else if stmt is .Catalog(query) && (try sequence_series(query)) is .Ok((name,label,series)) {
                 .Some(draw_series(mut e,mut s,now,name,label,series,analyzing(batch.phase),mut batch.fetch)?)
             } else if stmt is .Catalog(query) && temporal_target_series(mut e, mut s, now, query, analyzing(batch.phase), mut batch.params, mut batch.fetch)? is .Some(series_out) {
@@ -1562,7 +1569,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             } else if stmt is .Maintenance(cmd) {
                 .Some(maintain(mut e, s, now, cmd, statements.len() != 1 || s.executed)?)
             } else if stmt is .SequenceDdl(tag,schema,name,node) {
-                .Some(sequence_ddl(mut e,s,now,tag,schema,name,node)?)
+                .Some(sequence_ddl(mut e,mut s,now,tag,schema,name,node)?)
             } else if stmt is .SetTransaction(options, defaults) {
                 set_transaction(mut s, mut e, options, defaults)?
                 .Some(.Command("SET"))
@@ -1582,11 +1589,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 e.unlisten_all(s.connection)
                 s.cursors.clear()
                 s.prepared.clear()
+                s.sequence_cache.clear()
                 s.current_values.clear()
                 s.last_sequence_oid = 0
                 .Some(.Command("DISCARD ALL"))
             } else if stmt is .DiscardSequences {
-                discard_sequences(mut s, s.state != .Idle || statements.len() != 1 || s.executed)?
+                discard_sequences(mut s)
             } else if stmt is .AdvisoryCalls(calls) {
                 .Some(advisory_select(mut e, mut s, now, calls, analyzing(batch.phase), mut batch.params, mut batch.advisory, batch.fetch.formats)?)
             } else if stmt is .Deallocate(name) {
