@@ -101,25 +101,58 @@ test "statement admission and fork separate shared advances from private edits" 
 }
 
 @tag("native")
-test "serializable batched counters exempt clean keys independently of foreign advances" {
+test "serializable batched counters preserve reservation order and budget refunds across SSI splits" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
         std.sys.Fs.make_dir_all("data")?
-        let e = open_store(.Create)?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let t1 = e.begin(0, .Serializable, false)?
+            e.start_at(t1, 1)?
+            assert e.get(t1, [1])? == .None
+            let t2 = e.begin(0, .ReadCommitted, false)?
+            e.start_at(t2, 1)?
+            assert e.reserve_shared(t2, 1, [2], 1, 10)? == .Some(0)
+            e.abort(t2)?
+            let before = e.version()?
+            e.batch_allocations { db =>
+                assert db.reserve_shared(t1, 1, [2], 1, 10)? == .Some(1)
+                assert db.reserve_shared(t1, 1, [1], 1, 10)? == .Some(0)
+                // The non-exempt advance on [2] flushed before [1] was reserved.
+                assert db.version()? == before + 1
+                assert db.db.latest(0, [2])? == .Some(counter_bytes(2))
+                assert db.db.latest(0, [1])? == .None
+                put(mut db, t1, 3, 30)?
+                db.end_statement(t1)?
+            }?
+            assert e.commit_tx(t1, 2)? is .Published(_)
+
+            // A failure after the split retains only the earlier reservation and leaks no hold.
+            let cost_one = sequence_record(0, [4], 2)?.len()
+            let work = e.set_work_budget("split", .{ write_bytes: .Some(cost_one) })?
+            let t3 = e.begin_work_at(0, work, 3)?
+            e.start_at(t3, 3)?
+            assert e.get(t3, [5])? == .None
+            let t4 = e.begin(0, .ReadCommitted, false)?
+            e.start_at(t4, 3)?
+            assert e.reserve_shared(t4, 3, [4], 1, 10)? == .Some(0)
+            e.abort(t4)?
+            let failed = try {
+                e.batch_allocations { db =>
+                    assert db.reserve_shared(t3, 3, [4], 1, 10)? == .Some(1)
+                    let _ = db.reserve_shared(t3, 3, [5], 1, 10)?
+                }?
+                false
+            } catch { Error.BudgetExceeded => true, _ => ? }
+            assert failed
+            e.abort(t3)?
+            assert e.work_usage(work)?.spent == LogicalCost { write_bytes: cost_one }
+            assert e.work_usage(work)?.reserved == LogicalCost {}
+        }
+        let e = open_store(.Recover)?
         defer Engine.close(move e)
-        let t1 = e.begin(0, .Serializable, false)?
-        e.start_at(t1, 1)?
-        assert e.get(t1, [1])? == .None
-        let t2 = e.begin(0, .ReadCommitted, false)?
-        e.start_at(t2, 1)?
-        assert e.reserve_shared(t2, 1, [2], 1, 10)? == .Some(0)
-        e.abort(t2)?
-        e.batch_allocations { db =>
-            assert db.reserve_shared(t1, 1, [1], 1, 10)? == .Some(0)
-            assert db.reserve_shared(t1, 1, [2], 1, 10)? == .Some(1)
-            put(mut db, t1, 3, 30)?
-            db.end_statement(t1)?
-        }?
-        assert e.commit_tx(t1, 2)? is .Published(_)
+        assert e.db.latest(0, [4])? == .Some(counter_bytes(2))
+        assert e.db.latest(0, [5])? == .None
     }
 }
 
