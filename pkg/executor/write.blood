@@ -111,6 +111,14 @@ priv fn serial_limit(field: catalog.Field) -> u64 {
     else { std.i32.MAX.to_u64() }
 }
 
+priv fn uses_wall_clock(expr: Scalar) -> bool {
+    if expr.op is .Call(name) && name == "clock_timestamp" { return true }
+    for arg in expr.args {
+        if uses_wall_clock(arg) { return true }
+    }
+    false
+}
+
 priv fn row_default(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, oid: u32,
     pos: u64, locator: u64, params: Parameters) -> keys.Value needs { std.sys.Fs, commit.Events, std.sys.Clock }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
@@ -125,8 +133,8 @@ priv fn row_default(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
     let runtime = params.runtime.clone()
     runtime.locator = locator
     runtime.column = pos+1
-    runtime.wall_ns = std.sys.Clock.wall().ns
-    default_value(field,params.time_zone,runtime)?
+    if field.default_expr.contains("clock_timestamp") { runtime.wall_ns = std.sys.Clock.wall().ns }
+    default_value(field,params.time_zone,runtime,false,params.date_style,params.interval_style)?
 }
 
 // None denotes a numeric assignment cast that overflows after analysis.
@@ -384,9 +392,16 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     let expression: Option<Scalar> = if assignment is .Some(set) && set.value is .Expression(raw) {
         .Some(bind_expression(table, raw, viewer(params))?)
     } else { .None }
+    let cond_wall = !at.condition.is_empty() && uses_wall_clock(condition)
+    let expr_wall = if expression is .Some(ex) { uses_wall_clock(ex) } else { false }
     for candidate in candidates {
         check_time(e.deadline())?
-        if !at.condition.is_empty() && evaluate_column(table,candidate.values,condition,params.time_zone)? != .Some("t") { continue }
+        if !at.condition.is_empty() {
+            let cand_rt = params.runtime.clone()
+            cand_rt.locator = candidate.id
+            if cond_wall { cand_rt.wall_ns = std.sys.Clock.wall().ns }
+            if evaluate_column(table,candidate.values,condition,params.time_zone,cand_rt,params.date_style,params.interval_style)? != .Some("t") { continue }
+        }
         for i in 0..changes.len() {
             let use_default = if i == extra.len { assignment is .Some(set) && set.value is .Default }
                 else { let (_,item,_,_) = extra[i]; item is .Default }
@@ -407,7 +422,13 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         let .Some(bytes) = locked(mut e, tx, key)? else { continue }
         let old = Record { id: candidate.id, values: catalog.decode_row(table, bytes)? }
         // Recheck the predicate against the latest locked row.
-        if !at.condition.is_empty() && evaluate_column(table,old.values,condition,params.time_zone)? != .Some("t") { continue }
+        if !at.condition.is_empty() {
+            let row_rt = params.runtime.clone()
+            row_rt.locator = old.id
+            row_rt.column = pos + 1
+            if cond_wall { row_rt.wall_ns = std.sys.Clock.wall().ns }
+            if evaluate_column(table,old.values,condition,params.time_zone,row_rt,params.date_style,params.interval_style)? != .Some("t") { continue }
+        }
         if !accepts(filter, old.values)? || !permits_row(access, old.values, action)? { continue }
         if joined is .Some(source) {
             if old.values != candidate.values {
@@ -420,8 +441,12 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             changes[changes.len()-1] = (pos,assign_subscript(table.columns[pos],old.values[pos],at.subscripts,set.value)?)
         }
         if expression is .Some(expr) {
-            let result = evaluate_column(table,old.values,expr,params.time_zone)?
-            changes[changes.len()-1] = (pos,assign_cell(table.columns[pos],expr.field.oid,result,params.time_zone,0)?)
+            let row_rt = params.runtime.clone()
+            row_rt.locator = old.id
+            row_rt.column = pos + 1
+            if expr_wall { row_rt.wall_ns = std.sys.Clock.wall().ns }
+            let result = evaluate_column(table,old.values,expr,params.time_zone,row_rt,params.date_style,params.interval_style)?
+            changes[changes.len()-1] = (pos,assign_cell(table.columns[pos],expr.field.oid,result,params.time_zone,0,params.date_style,params.interval_style)?)
         }
         let previous: Option<Vec<keys.Value>> = if primary is .Some(i) { .Some(key_values(old.values, i, table.primary_tail)) } else { .None }
         let prior: Vec<keys.Value> = if list.is_some() && assignment.is_some() { old.values.clone() } else { [] }
