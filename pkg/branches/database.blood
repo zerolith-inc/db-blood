@@ -26,6 +26,8 @@ pub linear struct Database {
     priv observed: u64,
     priv instance: u64,
     priv live_generation: u64 = 0,
+    priv batching: bool = false,
+    priv staged_frames: Vec<Vec<u8>> = [],
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
@@ -160,6 +162,31 @@ pub fn Database.write_charged(mut db: Database, now: u64, branch: u64, changes: 
     db.catalog.version
 }
 
+pub fn Database.begin_batch(mut db: Database) {
+    if db.ready && (db.journal is .Local(_)) { db.batching = true }
+}
+
+pub fn Database.staged_count(db: Database) -> u64 { db.staged_frames.len() }
+
+priv fn flush_staged(mut db: Database)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    if db.staged_frames.is_empty() { return }
+    let frames = std.mem.replace(mut db.staged_frames, [])
+    db.ready = false
+    if frames.len() == 1 {
+        db.journal.append(frames[0])?
+    } else {
+        db.journal.append_batch(frames)?
+    }
+    db.ready = true
+}
+
+pub fn Database.flush_batch(mut db: Database)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    db.batching = false
+    flush_staged(mut db)?
+}
+
 // The caller supplies authoritative UTC seconds. The exclusive mutable
 // borrow orders writes, branch events, reader registration and reclamation.
 pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Option<Actor> = .None) -> u64
@@ -180,6 +207,7 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
     }
     let version = db.catalog.version + 1
     if command is .Checkpoint {
+        flush_staged(mut db)?
         let next = checkpoint(db.catalog, now)?
         let blocks = encode_blocks(next)?
         if !admit_rotation(db.journal, blocks, deadline_wal(next, now)) { fail Error.Capacity }
@@ -209,7 +237,20 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
         .Some(.Created { expires_at: .Some(_), .. }) | .Some(.Changed(.Some(_))) => 1u64,
         _ => 0u64,
     }
-    if !admit_append(db.journal, data.len(), deadline_wal(db.catalog, now, extra)) { fail Error.Capacity }
+    let reserved = deadline_wal(db.catalog, now, extra)
+    if db.batching && (db.journal is .Local(_)) {
+        db.staged_frames.push(data.clone())
+        if !admit_append_batch(db.journal, db.staged_frames, reserved) {
+            db.staged_frames.truncate(db.staged_frames.len() - 1)
+            flush_staged(mut db)?
+            if !admit_append(db.journal, data.len(), reserved) { fail Error.Capacity }
+            db.staged_frames.push(move data)
+        }
+        publish_validated(mut db.catalog, version, now, edit)?
+        db.observed = now
+        return
+    }
+    if !admit_append(db.journal, data.len(), reserved) { fail Error.Capacity }
     db.ready = false
     db.journal.append(data)?
     publish_validated(mut db.catalog, version, now, edit)?

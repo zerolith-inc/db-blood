@@ -508,7 +508,7 @@ priv fn process_frame(mut c: Client, mut e: transactions.Engine)
         dispatch(mut c, mut e)?
         if c.query is .Waiting && start_meter(mut c, mut e)? is .Some(code) { stop_work(mut c, mut e, code)? }
     } catch {
-        commit.Error.Unknown | branches.Error.Unavailable if !e.majority_log() => fail branches.Error.Unavailable,
+        std.sys.IoError { .. } | commit.Error.Corrupt | commit.Error.Unavailable | commit.Error.Unknown | branches.Error.Unavailable if !e.majority_log() => fail branches.Error.Unavailable,
         commit.Error.Unknown => end_session(mut c, mut e, "08007", "transaction outcome unknown")?,
         branches.Error.Unavailable => end_session(mut c, mut e, "57P03", "WAL majority unavailable")?,
         branches.Error.Invalid => reject_target(mut c, mut e)?,
@@ -961,47 +961,79 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             _ => ?,
         }
         immediate = next.is_some()
-        if next is .Some((j, branch)) {
-            clients[j].queued = 0
-            let tag: Option<u8> = if clients[j].query is .Idle { clients[j].cycle.buffered(clients[j].input.view_of()) } else { .None }
-            let granted = service_frame(mut clients[j], mut engine)?
-            // The socket is already paused. Before a new cancellation
-            // target, probe admission without rearming the SQL socket.
-            // Yield to the regular intake on any new event or pressure.
-            // Only this client can acquire a queue slot during the burst.
-            // Any new poll event yields to intake before another admission.
-            let contended = for k in active {
-                if k != j && !clients[k].closing &&
-                    (clients[k].queued != 0 || clients[k].query is .Waiting || clients[k].query is .Copying) {
-                    break true
+        if next is .Some((first_j, first_branch)) {
+            if !replicated { engine.begin_group_commit() }
+            let batched: Vec<u64> = []
+            let current = Option<(u64, Option<u64>)>.Some((first_j, first_branch))
+            let current_expired = expired
+            let first_protected = first_branch.is_some()
+            while current is .Some((j, branch)) {
+                clients[j].queued = 0
+                batched.push(j)
+                let tag: Option<u8> = if clients[j].query is .Idle { clients[j].cycle.buffered(clients[j].input.view_of()) } else { .None }
+                let granted = service_frame(mut clients[j], mut engine)?
+                // The socket is already paused. Before a new cancellation
+                // target, probe admission without rearming the SQL socket.
+                // Yield to the regular intake on any new event or pressure.
+                // Only this client can acquire a queue slot during the burst.
+                // Any new poll event yields to intake before another admission.
+                let client_branch = clients[j].session.branch_id()
+                let other_branch_contended = for k in active {
+                    if k != j && !clients[k].closing &&
+                        (clients[k].query is .Waiting || clients[k].query is .Copying ||
+                         (clients[k].queued != 0 && clients[k].session.branch_id() != client_branch)) {
+                        break true
+                    }
+                } else { false }
+                let same_branch_contended = !other_branch_contended && (for k in active {
+                    if k != j && !clients[k].closing && clients[k].queued != 0 { break true }
+                } else { false })
+                let steps = 0u64
+                while !other_branch_contended && (!same_branch_contended || steps < 5) &&
+                    granted && tag.is_some() && tag != .Some('S') && tag != .Some('H') &&
+                    !clients[j].closing && clients[j].query is .Complete &&
+                    clients[j].output.len() < 65536 && clients[j].meter.is_none() {
+                    tag = clients[j].cycle.buffered(clients[j].input.view_of())
+                    if tag.is_none() { break }
+                    if needs_admission(clients[j]) {
+                        // A denied grant needs a fresh output buffer for its
+                        // diagnostic. Keep timed work on its own send cycle.
+                        if metered(clients[j]) && engine.policy(clients[j].principal) is .Some((_, policy)) &&
+                            policy.time_limit.is_some() { break }
+                        if same_branch_contended || deferred || slot.is_some() ||
+                            poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? ||
+                            clients[j].closing { break }
+                        let other = for event in events {
+                            if event.token.raw != clients[j].pid.to_u64() { break true }
+                        } else { false }
+                        if other { break }
+                    }
+                    clients[j].query = .Idle
+                    if !service_frame(mut clients[j], mut engine)? { break }
+                    steps += 1
                 }
-            } else { false }
-            while !contended && granted && tag.is_some() && tag != .Some('S') && tag != .Some('H') &&
-                !clients[j].closing && clients[j].query is .Complete &&
-                clients[j].output.len() < 65536 && clients[j].meter.is_none() {
-                tag = clients[j].cycle.buffered(clients[j].input.view_of())
-                if tag.is_none() { break }
-                if needs_admission(clients[j]) {
-                    // A denied grant needs a fresh output buffer for its
-                    // diagnostic. Keep timed work on its own send cycle.
-                    if metered(clients[j]) && engine.policy(clients[j].principal) is .Some((_, policy)) &&
-                        policy.time_limit.is_some() { break }
-                    if deferred || slot.is_some() || poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? ||
-                        clients[j].closing { break }
-                    let other = for event in events {
-                        if event.token.raw != clients[j].pid.to_u64() { break true }
-                    } else { false }
-                    if other { break }
+                if granted {
+                    turn += 1
+                    served_expired = current_expired
+                    if branch is .Some(id) { last = id }
                 }
-                clients[j].query = .Idle
-                if !service_frame(mut clients[j], mut engine)? { break }
+                if replicated || !granted || deferred || slot.is_some() ||
+                    clients[j].meter.is_some() || clients[j].input.len() != 0 ||
+                    engine.staged_commits() == 0 || engine.staged_commits() >= 32 {
+                    break
+                }
+                let next_expired = served_expired
+                let candidate = next_client(clients, active, deferred, last, mut next_expired, mut schedule, mut engine)?
+                let .Some((k, next_branch)) = candidate else { break }
+                if next_branch.is_some() != first_protected || !(clients[k].query is .Idle) ||
+                    clients[k].meter.is_some() || pgwire.buffered_query_size(clients[k].input.view_of()).is_none() {
+                    break
+                }
+                current_expired = next_expired
+                current = .Some((k, next_branch))
             }
-            update_watch(mut clients[j], mut poll)?
-            if granted {
-                turn += 1
-                served_expired = expired
-                if branch is .Some(id) { last = id }
-            }
+            if !replicated { engine.flush_group_commit()? }
+            for idx in batched { update_watch(mut clients[idx], mut poll)? }
         }
         service_operator(mut admin, mut poll, mut engine)?
         let now = wall_seconds()
