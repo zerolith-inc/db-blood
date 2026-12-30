@@ -1,0 +1,191 @@
+namespace transactions
+
+@tag("native")
+test "batched allocation persists only the consumed prefix across a failed statement and recovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let work = e.set_work_budget("p", .{ write_bytes: .Some(310) })?
+            let tx = e.begin_work_at(0, work, 1)?
+            e.savepoint(tx, "s")?
+            e.start_at(tx, 1)?
+            e.batch_allocations { db =>
+                for i in 0..10 {
+                    assert db.reserve_shared(tx, 1, [1], 1, 64, i)? == .Some(i)
+                    put(mut db, tx, 2, i.to_u8())?
+                }
+                db.reject(tx)?
+            }?
+            assert e.version()? == 1
+            e.rollback_to(tx, "s")?
+            e.abort(tx)?
+            assert e.work_usage(work)?.spent == LogicalCost { write_bytes: 310 }
+        }
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(10))
+        assert e.db.latest(0, [2])? == .None
+        assert e.db.work_spent("p") == (0, 310)
+    }
+}
+
+@tag("native")
+test "waiting dispatch syncs all counters and retries slots once after a client swap" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let holder = e.begin(0, .ReadCommitted, false)?
+        e.start_at(holder, 1)?
+        put(mut e, holder, 3, 30)?
+        let work = e.set_work_budget("p", .{ write_bytes: .Some(124) })?
+        let tx = e.begin_work_at(0, work, 1)?
+        e.start_at(tx, 1)?
+        let waiting = e.batch_allocations { db =>
+            assert db.reserve_shared(tx, 1, [1], 1, 10, 1)? == .Some(0)
+            assert db.reserve_shared(tx, 1, [2], 1, 10, 1)? == .Some(0)
+            assert db.reserve_shared(tx, 1, [1], 1, 10, 2)? == .Some(1)
+            db.lock(tx, [3], .Wait)?
+        }?
+        assert waiting is .Waiting && e.version()? == 1
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(2))
+        assert e.db.latest(0, [2])? == .Some(counter_bytes(1))
+        e.abort(holder)?
+        e.batch_allocations { db =>
+            assert db.resume_write(tx)?
+            assert db.reserve_shared(tx, 2, [1], 1, 10, 1)? == .Some(0)
+            assert db.reserve_shared(tx, 2, [1], 1, 10, 2)? == .Some(1)
+            assert db.reserve_shared(tx, 2, [1], 1, 10, 3)? == .Some(2)
+            db.abort(tx)?
+        }?
+        assert e.active.is_empty() && e.version()? == 2
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(3))
+        assert e.work_usage(work)?.spent == LogicalCost { write_bytes: 124 }
+    }
+}
+
+@tag("native")
+test "statement admission and fork separate shared advances from private edits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let tx = e.begin(0, .Serializable, false)?
+        e.savepoint(tx, "s")?
+        let child = e.batch_allocations { db =>
+            db.start_at(tx, 1)?
+            assert db.get(tx, [1])? == .None
+            for slot in 0..4 {
+                assert db.reserve_shared(tx, 1, [1], 1, 10, slot)? == .Some(slot)
+            }
+            put(mut db, tx, 2, 20)?
+            db.end_statement(tx)?
+            assert try { db.start(tx, 2)?; false } catch { Error.Invalid => true, _ => ? }
+            assert try { let _ = db.begin(0, .ReadCommitted, false)?; false } catch { Error.Invalid => true, _ => ? }
+            let child = db.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+            db.rollback_to(tx, "s")?
+            db.start_at(tx, 2)?
+            assert db.reserve_shared(tx, 2, [1], 1, 10)? == .Some(4)
+            db.end_statement(tx)?
+            db.observe(2)?
+            assert db.version()? == 3
+            child
+        }?
+        e.abort(tx)?
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(5))
+        assert e.db.latest(child, [1])? == .Some(counter_bytes(4))
+        assert e.db.latest(child, [2])? == .None
+    }
+}
+
+@tag("native")
+test "serializable batched counters preserve reservation order and budget refunds across SSI splits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let t1 = e.begin(0, .Serializable, false)?
+            e.start_at(t1, 1)?
+            assert e.get(t1, [1])? == .None
+            let t2 = e.begin(0, .ReadCommitted, false)?
+            e.start_at(t2, 1)?
+            assert e.reserve_shared(t2, 1, [2], 1, 10)? == .Some(0)
+            e.abort(t2)?
+            let before = e.version()?
+            e.batch_allocations { db =>
+                assert db.reserve_shared(t1, 1, [2], 1, 10)? == .Some(1)
+                assert db.reserve_shared(t1, 1, [1], 1, 10)? == .Some(0)
+                // The non-exempt advance on [2] flushed before [1] was reserved.
+                assert db.version()? == before + 1
+                assert db.db.latest(0, [2])? == .Some(counter_bytes(2))
+                assert db.db.latest(0, [1])? == .None
+                put(mut db, t1, 3, 30)?
+                db.end_statement(t1)?
+            }?
+            assert e.commit_tx(t1, 2)? is .Published(_)
+
+            // A failure after the split retains only the earlier reservation and leaks no hold.
+            let cost_one = sequence_record(0, [4], 2)?.len()
+            let work = e.set_work_budget("split", .{ write_bytes: .Some(cost_one) })?
+            let t3 = e.begin_work_at(0, work, 3)?
+            e.start_at(t3, 3)?
+            assert e.get(t3, [5])? == .None
+            let t4 = e.begin(0, .ReadCommitted, false)?
+            e.start_at(t4, 3)?
+            assert e.reserve_shared(t4, 3, [4], 1, 10)? == .Some(0)
+            e.abort(t4)?
+            let failed = try {
+                e.batch_allocations { db =>
+                    assert db.reserve_shared(t3, 3, [4], 1, 10)? == .Some(1)
+                    let _ = db.reserve_shared(t3, 3, [5], 1, 10)?
+                }?
+                false
+            } catch { Error.BudgetExceeded => true, _ => ? }
+            assert failed
+            e.abort(t3)?
+            assert e.work_usage(work)?.spent == LogicalCost { write_bytes: cost_one }
+            assert e.work_usage(work)?.reserved == LogicalCost {}
+        }
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert e.db.latest(0, [4])? == .Some(counter_bytes(2))
+        assert e.db.latest(0, [5])? == .None
+    }
+}
+
+@tag("native")
+test "temporary tombstone rollback restores the prior value at a bound portal cut" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let tx = e.begin(0, .ReadCommitted, false)?
+        e.start(tx, 1)?
+        e.use_temporary(tx, true)?
+        put(mut e, tx, 1, 10)?
+        e.end_statement(tx)?
+        e.start(tx, 1)?
+        e.hold_portal(tx)?
+        e.savepoint(tx, "s")?
+        e.start(tx, 1)?
+        e.use_temporary(tx, true)?
+        put(mut e, tx, 1, 11)?
+        assert e.lock(tx, [1], .Wait)? == .Locked(.Some([11]))
+        e.stage(tx, .{ key: [1], value: .None })?
+        e.end_statement(tx)?
+        assert !e.temporary_exists(tx, [1])?
+        e.start_portal_at(tx, 1)?
+        e.use_temporary(tx, true)?
+        assert e.get(tx, [1])? == .Some([10])
+        e.end_statement(tx)?
+        e.rollback_to(tx, "s")?
+        assert e.temporary_exists(tx, [1])?
+        e.start(tx, 2)?
+        e.use_temporary(tx, true)?
+        assert e.lock(tx, [1], .Wait)? == .Locked(.Some([10]))
+        e.abort(tx)?
+    }
+}

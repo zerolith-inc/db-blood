@@ -71,7 +71,7 @@ priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.V
 
 // Any and Column compare the ordered form of the named type. Zero selects
 // the stored value of a type with its own key kind.
-priv enum RowFilter { All, Never, Any(u64, u64, Vec<keys.Value>), NullTest(u64, bool), Column(u64, u64, keys.Value, parser.Operator) }
+priv enum RowFilter { All, Never, Any(u64, u64, Vec<keys.Value>, bool), NullTest(u64, bool), Column(u64, u64, keys.Value, parser.Operator) }
 
 // A lower bound below the column minimum must still exclude NULL.
 priv fn outside_range(pos: u64, kind: keys.Kind, negative: bool, op: parser.Operator) -> RowFilter {
@@ -99,15 +99,16 @@ priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison,
     if filter.op is .In {
         let values: Vec<keys.Value> = []
         let oid = 0u64
+        let widened = false
         for i in 0..filter.alternatives.len()+1 {
             let (item, location) = if i == 0 { (filter.value.clone(), at.operand) } else { filter.alternatives[i-1].clone() }
             let bound = single_filter(pos, field, item, .Equal, location, at, mut params)?
             if bound is .Column(_, form, cell, _) {
                 oid = form
                 if !(cell is .Null) { values.push(cell.clone()) }
-            }
+            } else { widened = true }
         }
-        return .Any(pos, oid, values)
+        return .Any(pos, oid, values, widened)
     }
     single_filter(pos, field, filter.value, filter.op, at.operand, at, mut params)?
 }
@@ -163,52 +164,84 @@ priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool fails { Diagnos
         .All => true,
         .Never => false,
         .Column(pos, oid, target, op) => matches_bound(filter_cell(oid, values[pos])?, target, op),
-        .Any(pos, oid, items) => items.contains(filter_cell(oid, values[pos])?),
+        .Any(pos, oid, items, _) => items.contains(filter_cell(oid, values[pos])?),
         .NullTest(pos, is_null) => (values[pos] is .Null) == is_null,
     }
 }
 
-priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant, access: RowAccess = .{}, command: str = "select")
+priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant, access: RowAccess = .{}, command: str = "select", forced_heap: bool = false)
     -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if filter is .Never { return [] }
+    let (rows, _) = read_records(mut e, tx, table, filter, path, order, access, command, .None, std.u64.MAX, false, false, forced_heap)?
+    rows
+}
+
+priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path,
+    order: SortKey, access: RowAccess, command: str, move candidates: Option<Candidates> = .None,
+    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false, forced_heap: bool = false)
+    -> (Vec<Record>, u64) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if filter is .Never { return ([],0) }
     if !table.view.is_empty() {
         if command != "select" { fail Diagnostic { code: "0A000" } }
-        return view_rows(mut e,tx,table,filter,access)?
+        return view_rows(mut e,tx,table,filter,access,limit,counting)?
     }
-    let group = match path {
-        .Heap => catalog.heap_group(table.name)?,
-        .Index(name) => {
-            let key = catalog.definition(table.name, name)?
-            let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
-            let idx = catalog.read_index(table, key, bytes)?
-            if filter is .Column(pos, _, target, op) && pos == idx.column {
-                let kind = table.columns[pos].kind
-                let group = catalog.index_group(table.name, name, kind, target)?
-                if op is .AtLeast {
-                    // NULL sorts last. Stop before the first NULL posting.
-                    group.upper = .Some(catalog.index_group(table.name, name, kind, .Null)?.lower)
-                }
-                group
-            } else if filter is .All && order is .Column(pos) && pos == idx.column {
-                catalog.postings(table.name, name, table.columns[pos].kind)?
-            } else { fail Diagnostic { code: "0A000" } }
-        },
-    }
-    let entries = e.scan(tx, group.lower, group.upper)?
+    let input = if candidates is .Some(rows) { move rows }
+        else { row_candidates(mut e, tx, table, filter, path, order, forced_heap)? }
+    if reverse { input.entries.reverse() }
     let out: Vec<Record> = []
-    for entry in move entries {
+    let count = 0u64
+    for entry in move input.entries {
         check_time(e.deadline())?
-        let id = catalog.locator(entry.key)?
-        let data = match path {
-            .Heap => std.mem.replace(mut entry.value, .None),
-            .Index(_) => e.get(tx, catalog.heap(table.name, id)?)?,
-        }
+        let key = if input.kind is .Mapping { entry.value.clone() ?? fail catalog.Error.Corrupt } else { entry.key }
+        let id = catalog.locator(key)?
+        let data = if input.kind is .Heap { std.mem.replace(mut entry.value, .None) }
+            else { e.get(tx, catalog.heap(table.name, id)?)? }
         let .Some(bytes) = data else { fail catalog.Error.Corrupt }
         let values = catalog.decode_row(table, bytes)?
         if !accepts(filter, values)? || !permits_row(access, values, command)? { continue }
-        out.push(.{ id, values: move values })
+        count += 1
+        if !counting { out.push(.{ id, values: move values }) }
+        if count >= limit { break }
     }
-    out
+    (move out, count)
+}
+
+priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter,
+    path: Path, order: SortKey, forced_heap: bool = false) -> Candidates fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if path is .Heap {
+        if !forced_heap {
+            let cache = SchemaCache {}
+            if filter is .Column(pos, _, value, op) && table.columns[pos].primary {
+                if value is .Null { return .{} }
+                let terms = [BoundTerm { slot: pos, op: if op is .Equal { "=" } else { ">=" }, values: [value.clone()] }]
+                return scan_candidates(mut e, tx, table, terms, mut cache)? ?? fail catalog.Error.Corrupt
+            }
+            if filter is .Any(pos, _, values, _) && table.columns[pos].primary {
+                let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
+                if scan_candidates(mut e, tx, table, terms, mut cache)? is .Some(rows) { return rows }
+            }
+        }
+        return heap_entries(mut e, tx, table)?
+    }
+    let .Index(name) = path else { fail Diagnostic { code: "0A000" } }
+    let key = catalog.definition(table.name, name)?
+    let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
+    let idx = catalog.read_index(table, key, bytes)?
+    if filter is .Column(pos, _, target, op) && pos == idx.column {
+        if target is .Null { return .{} }
+        let terms = [BoundTerm { slot: pos, op: if op is .Equal { "=" } else { ">=" }, values: [target.clone()] }]
+        return bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
+    }
+    if filter is .Any(pos, _, values, _) && pos == idx.column {
+        if values.is_empty() { return .{} }
+        let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
+        if idx.unique && !idx.deferrable && idx.tail.is_empty() {
+            if point_rows(mut e, tx, table, name, [pos], terms)? is .Some(rows) { return rows }
+        }
+        return bounded_entries(mut e, tx, table, pos, .Some(name.clone()), terms)?
+    }
+    if !(filter is .All && order is .Column(pos) && pos == idx.column) { fail Diagnostic { code: "0A000" } }
+    let group = catalog.postings(table.name, name, table.columns[idx.column].kind)?
+    .{ kind: .Posting, entries: e.scan(tx, group.lower, group.upper)? }
 }
 
 priv struct Tuple { key: Vec<u8>, index: u64 }
@@ -287,7 +320,7 @@ priv fn count_rows(mut fetch: Fetch, size: u64, path: Path, label: str) -> Outpu
 }
 
 priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess, targets: [parser.ResultTarget], predicate: Option<parser.Comparison>, excluded: bool,
-    order: Option<str>, descending: bool, page: parser.Page, count: bool, path: Path, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch) -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    order: Option<str>, descending: bool, page: parser.Page, count: bool, path: Path, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch, forced_heap: bool = false) -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let (projection, filter, sort) = analyze_select(table, targets, predicate, order, at, mut params)?
     let oid = if origins || filter is .TableOid(_) { object_id(mut e, tx, table.name)? } else { 0u32 }
     let scan: RowFilter = match filter {
@@ -306,14 +339,25 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         return take_rows(mut fetch, if count { count_fields(at.count_name) } else { fields })?
     }
     if excluded { scan = .Never }
-    let data = records(mut e, tx, table, scan, path, sort, access)?
-    if count { return count_rows(mut fetch, data.len(), path, at.count_name)? }
+    let primary_order = !forced_heap && scan is .All && path is .Heap && sort is .Column(slot) && table.columns[slot].primary &&
+        table.view.is_empty() && slice.limit != std.u64.MAX && at.update_lock.is_none()
+    let input: Option<Candidates> = if primary_order {
+        let group = catalog.primary_group(table.name)?
+        .Some(.{ kind: .Mapping, entries: e.scan(tx,group.lower,group.upper)? })
+    } else { .None }
+    let ordered = primary_order || (sort is .Column(slot) && ((scan is .All && path is .Index(_)) ||
+        (scan is .Column(pos,_,_,_) && pos == slot &&
+            (path is .Index(_) || (!forced_heap && table.columns[pos].primary)))))
+    let early = !count && at.update_lock.is_none() && (ordered || sort is .Constant) && slice.limit != std.u64.MAX
+    let stop = if early { slice.offset + slice.limit } else { std.u64.MAX }
+    let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending, forced_heap)?
+    if count { return count_rows(mut fetch, total, path, at.count_name)? }
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
     let columns: Vec<keys.Column> = []
     if sort is .WholeRow {
         for field in table.columns { columns.push(.{ kind: field.kind, desc: descending }) }
-    } else if sort is .Column(pos) && !(scan is .All && path is .Index(_)) {
+    } else if sort is .Column(pos) && !ordered {
         first = pos
         columns.push(.{ kind: table.columns[first].kind, desc: descending })
     }
@@ -333,7 +377,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         for tuple in tuples { fetch.order.push(tuple.index) }
     } else {
         // An ordered index traversal already has ascending NULLS LAST order.
-        if descending { fetch.data.reverse() }
+        if descending && !ordered { fetch.data.reverse() }
     }
     if at.update_lock is .Some(policy) { lock_candidates(mut e, tx, table, access, scan, policy, slice, mut fetch)? }
     apply_page(mut fetch, slice)

@@ -60,8 +60,8 @@ def stale_checkpoint(db, version):
 def short_write(db, frame, version):
     # Cap the actual append just before the second encoded heap row. The
     # writer must observe a short write, with no commit marker or ACK.
-    assert frame.count(b"ZCR1") == 2
-    limit = frame.rindex(b"ZCR1")
+    assert frame.count(b"ZCR2") == 2
+    limit = frame.rindex(b"ZCR2")
     prefix = frame[:limit]
     assert b"wal_only" in prefix and b"CMIT" not in prefix
     manifest, head, wal = db / "current.v3", db / "log2-1/head.v2", db / "log2-1/wal.v2"

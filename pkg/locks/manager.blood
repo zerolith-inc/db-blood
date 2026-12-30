@@ -2,46 +2,56 @@ namespace locks
 
 @derive(Eq)
 priv struct Request { owner: u64, branch: u64, key: Vec<u8>, mode: Mode }
-priv struct Grant { request: Request, scope_id: u64, released: bool = false, written: bool = false }
+priv struct Grant { request: Request, scope_id: u64, mark: u64 = 0, released: bool = false, written: bool = false }
 
 // A nonzero mark identifies the grant within its owner's acquisition log.
 // Zero waits for the top-level transaction even if the grant is rolled back.
 @derive(Copy)
 priv struct Xid { owner: u64, mark: u64 }
 @derive(Copy)
-priv struct Assignment { owner: u64, scope_id: u64 }
+priv struct Assignment { order: u64, scope_id: u64 }
 priv struct Wait { request: Request, xid: Option<Xid> }
 
 pub struct Manager {
     priv held: Vec<Grant>,
-    // Positions in held by key. Grants on other keys never conflict.
-    priv places: Map<Vec<u8>, Vec<u64>> = Map.new(),
+    // Stable slots let one owner rewind without renumbering anyone
+    // else's grants. Both indexes preserve acquisition order.
+    priv free: Vec<u64> = [],
+    priv places: Map<(u64, Vec<u8>), Vec<u64>> = Map.new(),
+    priv owners: Map<u64, Vec<u64>> = Map.new(),
     priv queue: Vec<Wait>,
-    priv assignments: Vec<Assignment>,
+    priv assignments: Map<u64, Vec<Assignment>> = Map.new(),
+    priv next_order: u64 = 0,
 }
 
-pub fn Manager.new() -> Manager {
-    Manager { held: [], queue: [], assignments: [] }
-}
+pub fn Manager.new() -> Manager { Manager { held: [], queue: [] } }
 
-priv fn granted(m: Manager, key: Vec<u8>) -> Vec<u64> { m.places.get_cloned(key) ?? [] }
+priv fn resource(request: Request) -> (u64, Vec<u8>) { (request.branch, request.key.clone()) }
+
+priv fn granted(m: Manager, request: Request) -> Vec<u64> {
+    m.places.get_cloned(resource(request)) ?? []
+}
 
 priv fn add_grant(mut m: Manager, move grant: Grant) {
-    let positions = m.places.remove(grant.request.key) ?? []
-    positions.push(m.held.len())
-    m.places.insert(grant.request.key.clone(), move positions)
-    m.held.push(move grant)
+    let key = resource(grant.request)
+    let owner = grant.request.owner
+    let position = m.free.pop() ?? m.held.len()
+    let positions = m.places.remove(key) ?? []
+    positions.push(position)
+    m.places.insert(move key, move positions)
+    let log = m.owners.remove(owner) ?? []
+    log.push(position)
+    grant.mark = log.len()
+    m.owners.insert(owner, move log)
+    if position == m.held.len() { m.held.push(move grant) }
+    else { m.held[position] = move grant }
 }
 
-// Grants are in acquisition order. Count only this owner's entries so
-// unrelated releases cannot invalidate a savepoint. A first write after a lock
-// is logged separately so rollback can restore the lock-only state.
+// A first write after a lock is logged separately so rollback can
+// restore the lock-only state.
 pub fn Manager.mark(m: Manager, owner: u64) -> u64 {
-    let count = 0u64
-    for grant in m.held {
-        if grant.request.owner == owner { count += 1 }
-    }
-    count
+    let .Some(log) = m.owners.get_view(owner) else { return 0 }
+    log.len()
 }
 
 // For an exclusive lock the original tuple can have both a locker and
@@ -49,7 +59,7 @@ pub fn Manager.mark(m: Manager, owner: u64) -> u64 {
 // updates affect private successors, not the contested tuple.
 pub fn Manager.written(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, scope_id: u64) {
     let request = Request { owner, branch, key: key.clone(), mode: .Update }
-    for i in granted(m, key) {
+    for i in granted(m, request) {
         if m.held[i].request == request && m.held[i].written { return }
     }
     assign(mut m, owner, scope_id)
@@ -57,11 +67,8 @@ pub fn Manager.written(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, sc
 }
 
 pub fn Manager.release(mut m: Manager, owner: u64, mark: u64) {
-    let count = 0u64
-    for i in 0..m.held.len() {
-        if m.held[i].request.owner != owner { continue }
-        count += 1
-        if count > mark { m.held[i].released = true }
+    if m.owners.get_view(owner) is .Some(log) {
+        for j in mark..log.len() { m.held[log[j]].released = true }
     }
     for i in 0..m.queue.len() {
         if m.queue[i].xid is .Some(xid) && xid.owner == owner && xid.mark > mark {
@@ -72,16 +79,20 @@ pub fn Manager.release(mut m: Manager, owner: u64, mark: u64) {
 
 pub fn Manager.rollback(mut m: Manager, owner: u64, mark: u64) {
     m.queue.retain { waiter => waiter.request.owner != owner }
-    let count = 0u64
-    let before = m.held.len()
-    m.held.retain { grant =>
-        if grant.request.owner == owner { count += 1 }
-        grant.request.owner != owner || count <= mark
-    }
-    if m.held.len() != before {
-        m.places.clear()
-        let grants = std.mem.replace(mut m.held, [])
-        for grant in move grants { add_grant(mut m, move grant) }
+    if m.owners.remove(owner) is .Some(log) {
+        for j in mark..log.len() {
+            let slot = log[j]
+            let key = resource(m.held[slot].request)
+            let positions = m.places.remove(key) ?? []
+            positions.retain { i => i != slot }
+            if !positions.is_empty() { m.places.insert(move key, move positions) }
+            m.held[slot].request.key = []
+            m.free.push(slot)
+        }
+        if mark != 0 {
+            log.truncate(std.num.min(mark, log.len()))
+            m.owners.insert(owner, move log)
+        }
     }
     for i in 0..m.queue.len() {
         if m.queue[i].xid is .Some(xid) && xid.owner == owner && xid.mark > mark {
@@ -94,7 +105,7 @@ pub fn Manager.rollback(mut m: Manager, owner: u64, mark: u64) {
 // survives even if an earlier ROLLBACK TO already removed the grant.
 pub fn Manager.finish(mut m: Manager, owner: u64) {
     m.rollback(owner, 0)
-    m.assignments.retain { item => item.owner != owner }
+    let _ = m.assignments.remove(owner)
     for i in 0..m.queue.len() {
         if m.queue[i].xid is .Some(xid) && xid.owner == owner { m.queue[i].xid = .None }
     }
@@ -115,7 +126,8 @@ priv fn position(m: Manager, request: Request) -> u64 {
     }
     for i in 0..m.queue.len() {
         if !conflicts(request, m.queue[i].request) { continue }
-        for grant in m.held {
+        for slot in granted(m, request) {
+            let grant = m.held[slot]
             if grant.request.owner == request.owner && conflicts(grant.request, m.queue[i].request) { return i }
         }
     }
@@ -139,25 +151,27 @@ priv fn queued_behind(m: Manager, request: Request, at: u64) -> bool {
 // its first row lock. A child's first assignment also assigns its as
 // yet unassigned ancestors. Scope IDs increase on entry and restart.
 priv fn assigned(m: Manager, owner: u64, scope_id: u64) -> u64 {
-    for i in 0..m.assignments.len() {
-        let item = m.assignments[i]
-        if item.owner == owner && item.scope_id >= scope_id { return i }
+    let .Some(log) = m.assignments.get_view(owner) else { return m.next_order }
+    for item in log {
+        if item.scope_id >= scope_id { return item.order }
     }
-    m.assignments.len()
+    m.next_order
 }
 
 priv fn assign(mut m: Manager, owner: u64, scope_id: u64) {
-    if assigned(m, owner, scope_id) == m.assignments.len() {
-        m.assignments.push(.{ owner, scope_id })
-    }
+    if m.assignments.get_view(owner) is .Some(log) && log[log.len()-1].scope_id >= scope_id { return }
+    let log = m.assignments.remove(owner) ?? []
+    log.push(.{ order: m.next_order, scope_id })
+    m.next_order += 1
+    m.assignments.insert(owner, move log)
 }
 
 // Only the earliest conflicting member is a live XID dependency.
 // Break ties within the same assignment by enclosing scope first.
 priv fn target(m: Manager, request: Request) -> Option<Xid> {
     let selected = m.held.len()
-    let earliest = m.assignments.len()
-    for i in 0..m.held.len() {
+    let earliest = m.next_order
+    for i in granted(m, request) {
         if !conflicts(request, m.held[i].request) { continue }
         let order = assigned(m, m.held[i].request.owner, m.held[i].scope_id)
         if order < earliest || (order == earliest && m.held[i].scope_id < m.held[selected].scope_id) {
@@ -167,12 +181,7 @@ priv fn target(m: Manager, request: Request) -> Option<Xid> {
     }
     if selected == m.held.len() { return .None }
     let owner = m.held[selected].request.owner
-    let mark = 0u64
-    if !m.held[selected].released {
-        for i in 0..(selected + 1) {
-            if m.held[i].request.owner == owner { mark += 1 }
-        }
-    }
+    let mark = if m.held[selected].released { 0u64 } else { m.held[selected].mark }
     .Some(.{ owner, mark })
 }
 
@@ -200,7 +209,8 @@ priv fn follow(m: Manager, i: u64, path: Path, omitted: Vec<u64>, mut pending: V
             return
         }
     } else {
-        for grant in m.held {
+        for slot in granted(m, request) {
+            let grant = m.held[slot]
             if conflicts(request, grant.request) {
                 pending.push(.{ owner: grant.request.owner, table })
             }
@@ -317,7 +327,7 @@ pub fn Manager.acquire(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, mo
 pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, mode: Mode, policy: Policy, scope_id: u64) -> Outcome {
     let request = Request { owner, branch, key: key.clone(), mode }
     let contested = false
-    for i in granted(m, key) {
+    for i in granted(m, request) {
         let grant = m.held[i]
         if grant.request == request { return .Granted }
         // A weaker row request reuses the existing acquisition, including

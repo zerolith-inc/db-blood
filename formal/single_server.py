@@ -506,7 +506,7 @@ def transfer_progress(root, port):
     with log.open("wb") as out, s3["forwarding"](port, lambda *_: True, read_body=throttle(uploads, started)) as relay, \
             running(data, relay, stderr=out) as (proc, conn):
         conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
-        conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (4 * 1024 * 1024)}')")
+        conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (8 * 1024 * 1024)}')")
         database = (data / "identity.v2").read_bytes()[5:21].hex()
         selected = root / f"store/zdb/database-v2/{database}/selected-v2"
         deadline = time.monotonic() + 15
