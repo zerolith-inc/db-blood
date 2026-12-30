@@ -7,7 +7,9 @@ priv struct CatalogColumn {
     missing: Vec<str> = [], partial: bool = false,
 }
 priv struct CatalogRows {
-    settings: Vec<SettingChange> = [],
+    lead_settings: Vec<SettingChange> = [],
+    row_settings: Vec<Vec<SettingChange>> = [],
+    tail_settings: Vec<SettingChange> = [],
     late_error: Option<Diagnostic> = .None,
     order_keys: Vec<Vec<u8>> = [],
     columns: Vec<CatalogColumn> = [],
@@ -135,6 +137,17 @@ priv fn pre_sort_slot(slot: u64, sort: [CatalogSort], distinct_slots: [u64]) -> 
         if term.slot == slot { return true }
     }
     false
+}
+
+priv fn flatten_catalog_settings(mut out: Vec<SettingChange>, mut rows: CatalogRows) {
+    let lead = std.mem.replace(mut rows.lead_settings, [])
+    for ch in move lead { out.push(move ch) }
+    let all_rows = std.mem.replace(mut rows.row_settings, [])
+    for per_row in move all_rows {
+        for ch in per_row { out.push(ch.clone()) }
+    }
+    let tail = std.mem.replace(mut rows.tail_settings, [])
+    for ch in move tail { out.push(move ch) }
 }
 
 priv fn try_heap_eq_pair(data: CatalogData, loc: i32, local_cols: [CatalogColumn], combined: [CatalogColumn],
@@ -370,14 +383,14 @@ priv fn catalog_prune(data: CatalogData, mut input: CatalogRows, mut pending: Sc
 }
 
 priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.json.Value,
-    bind_only: bool, rest: [CatalogRows] = [], defer_errors: bool = false) -> CatalogRows
+    bind_only: bool, rest: [CatalogRows] = [], defer_errors: bool = false, demand: Option<u64> = .None) -> CatalogRows
     fails { NotFound, Diagnostic } {
     let effects = ScalarEffects {}
-    catalog_project_with(mut effects, data, move input, query, bind_only, rest, defer_errors)?
+    catalog_project_with(mut effects, data, move input, query, bind_only, rest, defer_errors, demand)?
 }
 
 priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move input: CatalogRows, query: std.json.Value,
-    bind_only: bool, rest: [CatalogRows] = [], defer_errors: bool = false) -> CatalogRows
+    bind_only: bool, rest: [CatalogRows] = [], defer_errors: bool = false, demand: Option<u64> = .None) -> CatalogRows
     fails { NotFound, Diagnostic } {
     // Bind against every source before filtering even an empty prefix.
     let columns = input.columns.clone()
@@ -471,10 +484,14 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     }
     let order: Vec<Tuple> = []
     let (page_limit, page_offset) = query_page_bounds(query)?
-    let stream_limit: Option<u64> = if sort.is_empty() && distinct_slots.is_empty() &&
-        (try query.get("distinctClause")) is .Err(_) && attribute(query, "limitOption")? != "LIMIT_OPTION_WITH_TIES" {
-        if page_limit is .Some(lim) { .Some(if lim > std.u64.MAX - page_offset { std.u64.MAX } else { page_offset + lim }) }
-        else { .None }
+    let can_stream = sort.is_empty() && distinct_slots.is_empty() &&
+        (try query.get("distinctClause")) is .Err(_) && attribute(query, "limitOption")? != "LIMIT_OPTION_WITH_TIES"
+    let stream_limit: Option<u64> = if can_stream {
+        let own: Option<u64> = if page_limit is .Some(lim) { .Some(if lim > std.u64.MAX - page_offset { std.u64.MAX } else { page_offset + lim }) } else { .None }
+        if demand is .Some(req) {
+            let total = if req > std.u64.MAX - page_offset { std.u64.MAX } else { page_offset + req }
+            .Some(if own is .Some(lim) { std.num.min(lim, total) } else { total })
+        } else { own }
     } else { .None }
     let having: Option<Scalar> = .None
     if (try query.get("havingClause")) is .Ok(clause) { having = .Some(catalog_truth(catalog_expr(data, columns, clause)?)?) }
@@ -504,6 +521,7 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     } else if for expr in values { if expr.op is .Window(_) { break true } } else { false } {
         window_rows(data, move input, filters, values, mut output)?
     } else {
+        let consumed = prior_settings
         for row in input.rows {
             if stream_limit is .Some(bound) && output.rows.len() >= bound { break }
             effects.row += 1
@@ -534,21 +552,37 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 projected.push(move cell)
             }
             if generators && !emitted { continue }
-            if defer_post_sort { kept_inputs.push(row.clone()) }
+            if defer_post_sort {
+                kept_inputs.push(row.clone())
+            } else {
+                let row_changes: Vec<SettingChange> = []
+                while consumed < effects.settings.len() {
+                    row_changes.push(effects.settings[consumed].clone())
+                    consumed += 1
+                }
+                output.row_settings.push(move row_changes)
+            }
             output.rows.push(move projected)
         }
-        if !defer_post_sort {
-            while effects.settings.len() > prior_settings {
-                let s_idx = prior_settings
-                output.settings.push(effects.settings[s_idx].clone())
-                prior_settings += 1
+        if defer_post_sort {
+            while consumed < effects.settings.len() {
+                output.lead_settings.push(effects.settings[consumed].clone())
+                consumed += 1
             }
-            effects.settings.clear()
+        } else {
+            while consumed < effects.settings.len() {
+                output.tail_settings.push(effects.settings[consumed].clone())
+                consumed += 1
+            }
+            effects.settings.truncate(prior_settings)
         }
     }
     if distinct_slots.is_empty() && (try query.get("distinctClause")) is .Ok(distinct) {
         if distinct.len() != 1 || distinct.at(0)?.len() != 0 { fail NotFound {} }
         if values.len() > output.columns.len() { fail Diagnostic { code: "42P10", position: values[output.columns.len()].position } }
+        let merged: Vec<SettingChange> = []
+        flatten_catalog_settings(mut merged, mut output)
+        output.lead_settings = move merged
         distinct_rows(mut output)?
     }
     if !sort.is_empty() {
@@ -560,6 +594,11 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     // An empty set-operation arm still needs its uncoerced literals and
     // source locations until the parent resolves the common output type.
     output.bindings = move values
+    if !defer_post_sort && (!order.is_empty() || !distinct_slots.is_empty()) {
+        let merged: Vec<SettingChange> = []
+        flatten_catalog_settings(mut merged, mut output)
+        output.lead_settings = move merged
+    }
     if !order.is_empty() {
         order.sort_by { a, b => a.key.cmp(b.key) }
         let rows = std.mem.replace(mut output.rows, [])
@@ -598,6 +637,7 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 eval_bound += 1
             }
         }
+        let consumed = effects.settings.len()
         for r_idx in 0..eval_bound {
             effects.row += 1
             for slot in 0..output.columns.len() {
@@ -612,13 +652,17 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 }
                 output.rows[r_idx][slot] = move cell
             }
+            let row_changes: Vec<SettingChange> = []
+            while consumed < effects.settings.len() {
+                row_changes.push(effects.settings[consumed].clone())
+                consumed += 1
+            }
+            output.row_settings.push(move row_changes)
         }
-        while effects.settings.len() > prior_settings {
-            let s_idx = prior_settings
-            output.settings.push(effects.settings[s_idx].clone())
-            prior_settings += 1
+        while output.row_settings.len() < output.rows.len() {
+            output.row_settings.push([])
         }
-        effects.settings.clear()
+        effects.settings.truncate(prior_settings)
     }
     output
 }
@@ -778,11 +822,40 @@ priv fn catalog_set(data: CatalogData, query: std.json.Value, move left: Catalog
     }
     if !left.rows.is_empty() || !right.rows.is_empty() {
         let all = (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true)
+        let op = attribute(query, "op")?
+        if all && op == "SETOP_UNION" && (try query.get("sortClause")) is .Err(_) {
+            output.lead_settings = std.mem.replace(mut left.lead_settings, [])
+            output.row_settings = std.mem.replace(mut left.row_settings, [])
+            while output.row_settings.len() < left.rows.len() { output.row_settings.push([]) }
+            let bridge: Vec<SettingChange> = std.mem.replace(mut left.tail_settings, [])
+            let r_lead = std.mem.replace(mut right.lead_settings, [])
+            for ch in move r_lead { bridge.push(move ch) }
+            if !right.rows.is_empty() {
+                let r_settings = std.mem.replace(mut right.row_settings, [])
+                for idx in 0..right.rows.len() {
+                    let item: Vec<SettingChange> = if idx == 0 { std.mem.replace(mut bridge, []) } else { [] }
+                    if idx < r_settings.len() {
+                        for ch in r_settings[idx] { item.push(ch.clone()) }
+                    }
+                    output.row_settings.push(move item)
+                }
+                output.tail_settings = std.mem.replace(mut right.tail_settings, [])
+            } else {
+                let r_tail = std.mem.replace(mut right.tail_settings, [])
+                for ch in move r_tail { bridge.push(move ch) }
+                output.tail_settings = move bridge
+            }
+        } else {
+            flatten_catalog_settings(mut output.lead_settings, mut left)
+            flatten_catalog_settings(mut output.lead_settings, mut right)
+        }
         output.rows = move left.rows
-        combine_set(mut output, move right, attribute(query, "op")?, all)?
+        combine_set(mut output, move right, op, all)?
         order_set(data, query, mut output)?
         return output
     }
+    flatten_catalog_settings(mut output.lead_settings, mut left)
+    flatten_catalog_settings(mut output.lead_settings, mut right)
     if (try query.get("sortClause")) is .Ok(terms) {
         output.sort = catalog_sort(data, output.columns, output.columns, mut output.bindings, terms)?
         if output.bindings.len() > output.columns.len() { fail NotFound {} }
@@ -816,24 +889,40 @@ priv fn catalog_page(move result: CatalogRows, query: std.json.Value) -> Catalog
         }
     }
     result.order_keys = []
-    if offset >= result.rows.len() { result.rows.clear() }
+    let prior_rows = result.rows.len()
+    if !result.row_settings.is_empty() {
+        let skip = std.num.min(offset, result.row_settings.len())
+        for idx in 0..skip {
+            let skipped = std.mem.replace(mut result.row_settings[idx], [])
+            for ch in move skipped { result.lead_settings.push(move ch) }
+        }
+        if offset >= result.row_settings.len() { result.row_settings.clear() }
+        else if offset != 0 { result.row_settings = result.row_settings[offset..].to_vec() }
+        if result.row_settings.len() > limit { result.row_settings.truncate(limit) }
+    }
+    if offset >= prior_rows { result.rows.clear() }
     else if offset != 0 { result.rows = result.rows[offset..].to_vec() }
-    if result.rows.len() > limit { result.rows.truncate(limit) }
+    if result.rows.len() > limit {
+        result.rows.truncate(limit)
+        result.tail_settings.clear()
+    } else if explicit_limit is .Some(lim) && offset + lim < prior_rows {
+        result.tail_settings.clear()
+    }
     result
 }
 
-priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false)
+priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None)
     -> CatalogRows fails { NotFound, Diagnostic } {
     let effects = ScalarEffects {}
-    catalog_select_with(mut effects, data, query, outer, row, implicit, scoped, defer_errors)?
+    catalog_select_with(mut effects, data, query, outer, row, implicit, scoped, defer_errors, demand)?
 }
 
-priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false)
+priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None)
     -> CatalogRows fails { NotFound, Diagnostic } {
     if !scoped && (try query.get("withClause")) is .Ok(clause) {
         return with_query(data, query, clause, outer, row, implicit)?
     }
-    if (try query.get("valuesLists")) is .Ok(lists) { return value_rows(data, query, lists)? }
+    if (try query.get("valuesLists")) is .Ok(lists) { return value_rows(data, query, lists, demand)? }
     let operation = attribute(query, "op")?
     if operation == "SETOP_UNION" || operation == "SETOP_INTERSECT" || operation == "SETOP_EXCEPT" {
         parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "sortClause", "all"])?
@@ -850,7 +939,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
             input.columns = outer.to_vec()
             input.rows = if row.is_empty() { [] } else { [row.to_vec()] }
         }
-        let result = catalog_project_with(mut effects, data, move input, query, !outer.is_empty() && row.is_empty())?
+        let result = catalog_project_with(mut effects, data, move input, query, !outer.is_empty() && row.is_empty(), [], false, demand)?
         return catalog_page(move result, query)?
     }
     let from = query.get("fromClause")?
@@ -881,7 +970,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
     }
     let result = catalog_project_with(mut effects, data, move input, query, !outer.is_empty() && row.is_empty(), rest,
         defer_errors && (try query.get("sortClause")) is .Err(_) && (try query.get("limitCount")) is .Err(_) &&
-        (try query.get("limitOffset")) is .Err(_) && (try query.get("distinctClause")) is .Err(_))?
+        (try query.get("limitOffset")) is .Err(_) && (try query.get("distinctClause")) is .Err(_), demand)?
     catalog_page(move result, query)?
 }
 
@@ -1098,8 +1187,8 @@ priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Va
         }
         fetch.data.push(.{ id: 0, values: move cells })
     }
-    let result = take_rows(mut fetch, fields)?
-    if output.settings.is_empty() { return result }
-    let .Rows { tag, fields: labels, rows, path, .. } = move result else { fail catalog.Error.Corrupt }
-    .Rows { tag, fields: labels, rows, path, settings: move output.settings }
+    fetch.lead_settings = move output.lead_settings
+    fetch.row_settings = move output.row_settings
+    fetch.tail_settings = move output.tail_settings
+    take_rows(mut fetch, fields)?
 }

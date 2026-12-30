@@ -69,12 +69,104 @@ priv fn temporal_error(code: str, raw: str, oid: u64, position: i32, ambiguous: 
     .{ code: "22008", position, message: "date/time field value out of range: \"$raw\"", hint }
 }
 
+priv fn iso_interval_value(trimmed: str, raw: str, position: i32) -> Span fails { Diagnostic } {
+    let invalid = temporal_error("22007", raw, 1186, position)
+    let outer = if trimmed.starts_with("-") { -1i64 } else { 1i64 }
+    let i = if trimmed.starts_with("-") || trimmed.starts_with("+") { 1u64 } else { 0u64 }
+    if i >= trimmed.len() || (trimmed.byte(i) != 'P' && trimmed.byte(i) != 'p') { fail invalid }
+    i += 1
+    if i >= trimmed.len() { fail invalid }
+    let in_time = false
+    let parsed_any = false
+    let span = Span {}
+    while i < trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch == 'T' || ch == 't' {
+            if in_time || i + 1 >= trimmed.len() { fail invalid }
+            in_time = true
+            i += 1
+            continue
+        }
+        let fsign = 1i64
+        if ch == '-' || ch == '+' {
+            if ch == '-' { fsign = -1i64 }
+            i += 1
+        }
+        let d_start = i
+        while i < trimmed.len() && trimmed.byte(i) >= '0' && trimmed.byte(i) <= '9' { i += 1 }
+        if i == d_start { fail invalid }
+        let whole = std.num.parse_i64(trimmed[d_start..i]) ?? fail invalid
+        let frac_us = 0i64
+        let has_frac = false
+        if i < trimmed.len() && trimmed.byte(i) == '.' {
+            has_frac = true
+            i += 1
+            let f_start = i
+            while i < trimmed.len() && trimmed.byte(i) >= '0' && trimmed.byte(i) <= '9' { i += 1 }
+            if i == f_start { fail invalid }
+            let digits = trimmed[f_start..i].clone()
+            if digits.len() > 6 { fail Diagnostic { code: "0A000" } }
+            let padded = "${digits}000000"
+            frac_us = std.num.parse_i64(padded[..6]) ?? fail invalid
+        }
+        if i >= trimmed.len() { fail invalid }
+        let unit = trimmed.byte(i)
+        i += 1
+        parsed_any = true
+        let sign = outer * fsign
+        if !in_time {
+            if has_frac { fail invalid }
+            match unit {
+                'Y' | 'y' => span.months += sign * whole * 12,
+                'M' | 'm' => span.months += sign * whole,
+                'W' | 'w' => span.days += sign * whole * 7,
+                'D' | 'd' => span.days += sign * whole,
+                _ => fail invalid,
+            }
+        } else {
+            match unit {
+                'H' | 'h' if !has_frac => span.micros += sign * whole * HOUR_US,
+                'M' | 'm' if !has_frac => span.micros += sign * whole * MINUTE_US,
+                'S' | 's' => span.micros += sign * (whole * 1000000 + frac_us),
+                _ => fail invalid,
+            }
+        }
+    }
+    if !parsed_any { fail invalid }
+    if span.months < -120000 || span.months > 120000 || span.days < -4000000 || span.days > 4000000 {
+        fail Diagnostic { code: "0A000" }
+    }
+    span
+}
+
 priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
-    let parts = std.text.ascii_lower_str(text.trim()).split(" ")
+    let trimmed = text.trim()
+    let invalid = temporal_error("22007", text, 1186, position)
+    if trimmed.is_empty() { fail invalid }
+    if trimmed.starts_with("P") || trimmed.starts_with("p") ||
+        trimmed.starts_with("+P") || trimmed.starts_with("+p") ||
+        trimmed.starts_with("-P") || trimmed.starts_with("-p") {
+        return iso_interval_value(trimmed, text, position)?
+    }
+    let parts: Vec<str> = []
+    for raw_part in std.text.ascii_lower_str(trimmed).split(" ") {
+        if !raw_part.is_empty() { parts.push(raw_part.clone()) }
+    }
+    if parts.is_empty() { fail invalid }
     let at = 0u64
     let span = Span {}
-    if parts.len() > 24 { fail Diagnostic { code: "0A000" } }
-    while at < parts.len() {
+    if parts.len() > 26 { fail Diagnostic { code: "0A000" } }
+    if parts[0] == "@" {
+        if parts.len() == 1 { fail invalid }
+        at = 1
+    }
+    let end = parts.len()
+    let ago = false
+    if end > at + 1 && parts[end - 1] == "ago" {
+        end -= 1
+        ago = true
+    }
+    while at < end {
         let part = parts[at]
         at += 1
         if part.contains(":") {
@@ -84,9 +176,41 @@ priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
             span.micros += if neg { -us } else { us }
             continue
         }
-        let n = std.num.parse_i64(part) ?? fail temporal_error("22007", text, 1186, position)
+        let sign_off = if part.starts_with("-") || part.starts_with("+") { 1u64 } else { 0u64 }
+        if sign_off < part.len() && part[sign_off..].contains("-") {
+            let ym = part[sign_off..].clone().split("-")
+            if ym.len() != 2 || ym[0].is_empty() || ym[1].is_empty() { fail invalid }
+            let yrs = std.num.parse_i64(ym[0]) ?? fail invalid
+            let mos = std.num.parse_i64(ym[1]) ?? fail invalid
+            if yrs < 0 || mos < 0 || mos >= 12 || yrs > 10000 { fail temporal_error("22008", text, 1186, position) }
+            let ym_sign = if part.starts_with("-") { -1i64 } else { 1i64 }
+            span.months += ym_sign * (yrs * 12 + mos)
+            continue
+        }
+        if part.contains(".") {
+            let neg = part.starts_with("-")
+            let start = if neg || part.starts_with("+") { 1u64 } else { 0u64 }
+            let fields = part[start..].clone().split(".")
+            if fields.len() != 2 || fields[0].is_empty() || fields[1].is_empty() { fail invalid }
+            let sec = std.num.parse_i64(fields[0]) ?? fail invalid
+            if sec < 0 || sec > 1000000 { fail Diagnostic { code: "22015", position } }
+            for ch in std.bytes.of_str(fields[1]) { if ch < '0' || ch > '9' { fail invalid } }
+            if fields[1].len() > 6 { fail Diagnostic { code: "0A000" } }
+            let padded = "${fields[1]}000000"
+            let micros = std.num.parse_i64(padded[..6]) ?? fail invalid
+            let total = (sec * 1000000 + micros) * (if neg { -1i64 } else { 1i64 })
+            if at == end { span.micros += total; break }
+            match parts[at] {
+                "second" | "seconds" | "sec" | "secs" => span.micros += total,
+                _ => fail invalid,
+            }
+            at += 1
+            continue
+        }
+        let n = std.num.parse_i64(part) ?? fail invalid
         if n < -1000000 || n > 1000000 { fail Diagnostic { code: "22015", position } }
-        if at == parts.len() { span.micros += n*1000000; break }
+        if at == end { span.micros += n*1000000; break }
+        if parts[at].contains(":") { span.days += n; continue }
         match parts[at] {
             "year" | "years" => span.months += n*12,
             "month" | "months" | "mon" | "mons" => span.months += n,
@@ -95,9 +219,14 @@ priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
             "hour" | "hours" => span.micros += n*HOUR_US,
             "minute" | "minutes" | "min" | "mins" => span.micros += n*MINUTE_US,
             "second" | "seconds" | "sec" | "secs" => span.micros += n*1000000,
-            _ => fail temporal_error("22007", text, 1186, position),
+            _ => fail invalid,
         }
         at += 1
+    }
+    if ago {
+        span.months = -span.months
+        span.days = -span.days
+        span.micros = -span.micros
     }
     if span.months < -120000 || span.months > 120000 || span.days < -4000000 || span.days > 4000000 {
         fail Diagnostic { code: "0A000" }

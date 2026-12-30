@@ -59,7 +59,7 @@ priv fn order_set(data: CatalogData, query: std.json.Value, mut output: CatalogR
     for item in order { output.rows.push(std.mem.replace(mut rows[item.index], [])) }
 }
 
-priv fn value_rows(data: CatalogData, query: std.json.Value, lists: std.json.Value)
+priv fn value_rows(data: CatalogData, query: std.json.Value, lists: std.json.Value, demand: Option<u64> = .None)
     -> CatalogRows fails { NotFound, Diagnostic } {
     parser.value_fields(query, ["valuesLists", "limitOption", "op", "sortClause"])?
     let result = CatalogRows {}
@@ -80,7 +80,9 @@ priv fn value_rows(data: CatalogData, query: std.json.Value, lists: std.json.Val
         rows.push(move values)
     }
     for col in mut result.columns { col.field.oid = catalog_output_type(col.field.oid) }
+    let can_bound = (try query.get("sortClause")) is .Err(_)
     for row in move rows {
+        if can_bound && demand is .Some(bound) && result.rows.len() >= bound { break }
         let values: Vec<Option<str>> = []
         for cell in move row {
             let expr = catalog_coerce(move cell, result.columns[values.len()].field.oid, data.time_zone)?
@@ -219,6 +221,25 @@ priv fn simple_cte_limit(query: std.json.Value, list: std.json.Value, index: u64
     .Some((lim + off).to_u64())
 }
 
+priv fn row_streaming_step(step: std.json.Value) -> bool {
+    if (attribute(step, "op") ?? "") != "SETOP_NONE" { return false }
+    if (try step.get("withClause")) is .Ok(_) || (try step.get("valuesLists")) is .Ok(_) { return false }
+    for forbidden in ["sortClause", "groupClause", "havingClause", "windowClause", "limitCount", "limitOffset"] {
+        if (try step.get(forbidden)) is .Ok(_) { return false }
+    }
+    true
+}
+
+priv fn validate_recursive_step_columns(step_cols: [CatalogColumn], target_cols: [CatalogColumn], larg: std.json.Value)
+    fails { NotFound, Diagnostic } {
+    if step_cols.len != target_cols.len { fail Diagnostic { code: "42601" } }
+    for i in 0..step_cols.len {
+        if step_cols[i].field.oid != target_cols[i].field.oid {
+            fail Diagnostic { code: "42804", position: parser.value_location(larg.get("targetList")?.at(i)?.get("ResTarget")?) }
+        }
+    }
+}
+
 priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value, query: std.json.Value, cap: Option<u64>)
     -> CatalogRows fails { NotFound, Diagnostic } {
     parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "all"])?
@@ -232,36 +253,64 @@ priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value
     check_recursive_refs(step, name, mut ref_count, false, false, false)?
     let all = (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true)
     let seen: Set<Vec<u8>> = Set.new()
-    let seed = catalog_select(data, larg, [], [], true)?
+    let seed = catalog_select(data, larg, [], [], true, false, false, if all { cap } else { .None })?
     rename_columns(mut seed, aliases)?
     let result = CatalogRows { columns: seed.columns.clone() }
     let validated_step = false
+    let deduped = false
+    if cap == .Some(0) {
+        data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone() })
+        let check = catalog_select(data, step, [], [], true, false, false, .Some(0))?
+        validate_recursive_step_columns(check.columns, result.columns, larg)?
+        return result
+    }
     while !seed.rows.is_empty() {
-        if !all { filter_seen(mut seed, mut seen)? }
+        if !all && !deduped { filter_seen(mut seed, mut seen)? }
+        deduped = false
         if seed.rows.is_empty() { break }
-        if seed.rows.len() > 100000 - result.rows.len() { fail Diagnostic { code: "54000" } }
-        for row in seed.rows { result.rows.push(row.clone()) }
+        let working: Vec<Vec<Option<str>>> = []
+        for row in move seed.rows {
+            if result.rows.len() >= 100000 { fail Diagnostic { code: "54000" } }
+            result.rows.push(row.clone())
+            working.push(move row)
+            if cap is .Some(limit) && result.rows.len() >= limit { break }
+        }
         if cap is .Some(limit) && result.rows.len() >= limit {
             if !validated_step {
                 data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone() })
-                let check = catalog_select(data, step, [], [], true)?
-                if check.columns.len() != result.columns.len() { fail Diagnostic { code: "42601" } }
-                for i in 0..check.columns.len() {
-                    if check.columns[i].field.oid != result.columns[i].field.oid {
-                        fail Diagnostic { code: "42804", position: parser.value_location(larg.get("targetList")?.at(i)?.get("ResTarget")?) }
-                    }
-                }
+                let check = catalog_select(data, step, [], [], true, false, false, .Some(0))?
+                validate_recursive_step_columns(check.columns, result.columns, larg)?
             }
             break
         }
-        data.ctes.insert(name.clone(), move seed)
-        seed = catalog_select(data, step, [], [], true)?
-        validated_step = true
-        if seed.columns.len() != result.columns.len() { fail Diagnostic { code: "42601" } }
-        for i in 0..seed.columns.len() {
-            if seed.columns[i].field.oid != result.columns[i].field.oid { fail Diagnostic { code: "42804", position: parser.value_location(larg.get("targetList")?.at(i)?.get("ResTarget")?) } }
+        if cap is .Some(limit) && row_streaming_step(step) {
+            let needed = limit - result.rows.len()
+            let next_seed = CatalogRows { columns: result.columns.clone() }
+            for w_row in move working {
+                data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone(), rows: [move w_row] })
+                let rem: Option<u64> = if all { .Some(needed - next_seed.rows.len()) } else { .None }
+                let part = catalog_select(data, step, [], [], true, false, false, rem)?
+                if !validated_step {
+                    validate_recursive_step_columns(part.columns, result.columns, larg)?
+                    validated_step = true
+                }
+                part.columns = result.columns.clone()
+                if !all { filter_seen(mut part, mut seen)? }
+                for p_row in move part.rows {
+                    next_seed.rows.push(move p_row)
+                    if next_seed.rows.len() >= needed { break }
+                }
+                if next_seed.rows.len() >= needed { break }
+            }
+            deduped = !all
+            seed = move next_seed
+        } else {
+            data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone(), rows: move working })
+            seed = catalog_select(data, step, [], [], true)?
+            validated_step = true
+            validate_recursive_step_columns(seed.columns, result.columns, larg)?
+            seed.columns = result.columns.clone()
         }
-        seed.columns = result.columns.clone()
     }
     result
 }
