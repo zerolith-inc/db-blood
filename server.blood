@@ -383,22 +383,40 @@ priv fn contains_ascii_ci(bytes: [u8], needle: str) -> bool {
     false
 }
 
-priv fn skip_sql_trivia(body: [u8], mut pos: u64, allow_semicolon: bool) {
+priv fn skip_block_comment(body: [u8], mut pos: u64) -> bool {
+    let depth = 1u64
+    pos += 2
+    while pos + 1 < body.len() && depth > 0 {
+        if body[pos] == '/' && body[pos + 1] == '*' {
+            depth += 1
+            pos += 2
+            continue
+        }
+        if body[pos] == '*' && body[pos + 1] == '/' {
+            depth -= 1
+            pos += 2
+            continue
+        }
+        pos += 1
+    }
+    depth == 0
+}
+
+priv fn skip_sql_trivia(body: [u8], mut pos: u64, allow_semicolon: bool) -> bool {
     while pos < body.len() {
         if std.bytes.is_space(body[pos]) || (allow_semicolon && body[pos] == ';') { pos += 1; continue }
         if pos + 1 < body.len() && body[pos] == '-' && body[pos + 1] == '-' {
             pos += 2
-            while pos < body.len() && body[pos] != '\n' { pos += 1 }
+            while pos < body.len() && body[pos] != '\n' && body[pos] != '\r' { pos += 1 }
             continue
         }
         if pos + 1 < body.len() && body[pos] == '/' && body[pos + 1] == '*' {
-            pos += 2
-            while pos + 1 < body.len() && !(body[pos] == '*' && body[pos + 1] == '/') { pos += 1 }
-            pos = std.num.min(pos + 2, body.len())
+            if !skip_block_comment(body, mut pos) { return false }
             continue
         }
         break
     }
+    true
 }
 
 // Continue an open group-commit batch only for a single-statement Simple Query
@@ -411,7 +429,7 @@ priv fn single_deferrable_query(c: Client, e: transactions.Engine) -> bool {
     if size < 5 || 1 + size > view.len() || view[size] != 0 { return false }
     let body = view[5..size]
     let pos = 0u64
-    skip_sql_trivia(body, mut pos, false)
+    if !skip_sql_trivia(body, mut pos, false) { return false }
     if pos >= body.len() || body[pos] == ';' { return false }
     let start = pos
     let p = start
@@ -450,19 +468,16 @@ priv fn single_deferrable_query(c: Client, e: transactions.Engine) -> bool {
         }
         if p + 1 < body.len() && ch == '-' && body[p + 1] == '-' {
             p += 2
-            while p < body.len() && body[p] != '\n' { p += 1 }
+            while p < body.len() && body[p] != '\n' && body[p] != '\r' { p += 1 }
             continue
         }
         if p + 1 < body.len() && ch == '/' && body[p + 1] == '*' {
-            p += 2
-            while p + 1 < body.len() && !(body[p] == '*' && body[p + 1] == '/') { p += 1 }
-            p = std.num.min(p + 2, body.len())
+            if !skip_block_comment(body, mut p) { return false }
             continue
         }
         if ch == ';' {
             end = p
-            skip_sql_trivia(body, mut p, true)
-            if p != body.len() { return false }
+            if !skip_sql_trivia(body, mut p, true) || p != body.len() { return false }
             break
         }
         p += 1
@@ -474,14 +489,14 @@ priv fn single_deferrable_query(c: Client, e: transactions.Engine) -> bool {
             else if ascii_prefix_ignore_case(stmt, "end") { 3u64 }
             else { return false }
         let rest_pos = kw_len
-        skip_sql_trivia(stmt, mut rest_pos, false)
+        if !skip_sql_trivia(stmt, mut rest_pos, false) { return false }
         if rest_pos == stmt.len() { return true }
         let tail = stmt[rest_pos..]
         let mod_len = if ascii_prefix_ignore_case(tail, "transaction") { 11u64 }
             else if ascii_prefix_ignore_case(tail, "work") { 4u64 }
             else { return false }
         let end_pos = mod_len
-        skip_sql_trivia(tail, mut end_pos, false)
+        if !skip_sql_trivia(tail, mut end_pos, false) { return false }
         return end_pos == tail.len()
     }
     if !c.session.allows_deferred_dml() { return false }
@@ -507,10 +522,10 @@ priv fn apply_deferred_reply(mut c: Client, move outcome: executor.DeferredReply
     }
 }
 
+@derive(Copy)
 priv struct PendingClientCommit {
     slot: u64,
-    admitted_at: u64,
-    item: transactions.CommitItem,
+    tx_id: u64,
 }
 
 priv fn flush_deferred_commits(mut clients: Vec<Client>, pending: [PendingClientCommit], now: u64, mut e: transactions.Engine)
@@ -518,32 +533,24 @@ priv fn flush_deferred_commits(mut clients: Vec<Client>, pending: [PendingClient
     fails { branches.Error, pgwire.Error } {
     if pending.is_empty() { return }
     let commit_now = std.num.max(std.num.max(now, wall_seconds()), e.observed_time())
-    let valid_slots: Vec<u64> = Vec.with_capacity(pending.len())
-    let items: Vec<transactions.CommitItem> = Vec.with_capacity(pending.len())
-    for entry in pending {
-        let j = entry.slot
-        if entry.admitted_at != commit_now && clients[j].login.credential() is .Some(cred_id) {
-            if e.login(commit_now, cred_id)?.is_none() {
-                clients[j].session.disconnect(mut e) ?? ()
-                refuse(mut clients[j], "57P01", "access no longer available")?
-                continue
-            }
-        }
-        valid_slots.push(j)
-        items.push(entry.item.clone())
-    }
-    if items.is_empty() { return }
-    let outcomes = try { e.commit_batch(commit_now, items)? } catch {
+    let ids: Vec<u64> = Vec.with_capacity(pending.len())
+    for entry in pending { ids.push(entry.tx_id) }
+    let outcomes = try { e.finish_queued_commits(commit_now, ids)? } catch {
         _ => fail branches.Error.Unavailable,
     }
-    for m in 0..valid_slots.len() {
-        let j = valid_slots[m]
+    for m in 0..pending.len() {
+        let j = pending[m].slot
         match outcomes[m] {
             .Ok(resolution) => {
                 let .Ok(done) = try clients[j].session.complete_deferred_commit(resolution) else {
                     fail branches.Error.Unavailable
                 }
                 apply_deferred_reply(mut clients[j], move done)?
+            },
+            .Err(.CredentialExpired) => {
+                clients[j].session.abandon_deferred_commit()
+                clients[j].session.disconnect(mut e) ?? ()
+                refuse(mut clients[j], "57P01", "access no longer available")?
             },
             .Err(.Branch(.Capacity)) => {
                 let .Some(failed): Option<executor.DeferredReply> = try clients[j].session.fail_deferred_capacity(mut e) else {
@@ -1175,10 +1182,10 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 if prepare(mut clients[i], turn) {
                     if service_frame(mut clients[i], mut engine, !replicated)? {
                         prepared = true
-                        if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, item)) {
+                        if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, tx_id)) {
                             if sync_commits.is_empty() { sync_now = at_now }
                             else if at_now > sync_now { sync_now = at_now }
-                            sync_commits.push(.{ slot: i, admitted_at: at_now, item: move item })
+                            sync_commits.push(.{ slot: i, tx_id })
                         }
                     }
                 } else if !(clients[i].query is .Waiting) && clients[i].output.len() == 0 {
@@ -1275,10 +1282,10 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     if !service_frame(mut clients[j], mut engine, !replicated)? { break }
                     steps += 1
                 }
-                if clients[j].session.deferred_commit_item() is .Some((at_now, item)) {
+                if clients[j].session.deferred_commit_item() is .Some((at_now, tx_id)) {
                     if pending_commits.is_empty() { batch_now = at_now }
                     else if at_now > batch_now { batch_now = at_now }
-                    pending_commits.push(.{ slot: j, admitted_at: at_now, item: move item })
+                    pending_commits.push(.{ slot: j, tx_id })
                 }
                 if granted {
                     turn += 1

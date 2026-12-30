@@ -64,6 +64,10 @@ pub linear struct Engine {
     priv slots: Map<u64, u64> = Map.new(),
     priv batching: bool = false,
     priv counter_staging: bool = false,
+    priv flushing_batch: bool = false,
+    priv next_shared_seq: u64 = 1,
+    priv deferred_commits: Vec<QueuedCommit> = [],
+    priv settled_deferred: Map<u64, Result<Resolution, CommitError>> = Map.new(),
     priv pending: PendingCounters = .{},
     priv accounts: Vec<Account> = [],
     priv backends: Map<u64,u32> = Map.new(),
@@ -341,6 +345,7 @@ pub fn Engine.abort(mut e: Engine, id: u64) fails { Error, branches.Error } {
 
 priv fn remove_transaction(mut e: Engine, i: u64) fails { branches.Error } {
     let id = e.active[i].id
+    if !e.flushing_batch { e.deferred_commits.retain { q => q.id != id } }
     e.db.suspend(mut e.active[i].access)
     rollback_advisory(mut e, i, 0)
     e.manager.finish(id)
@@ -379,6 +384,9 @@ pub fn Engine.has_writes(e: Engine, id: u64) -> bool fails { Error } {
 pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches.Actor> = .None) -> Resolution
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     try {
+        if !e.flushing_batch && !e.deferred_commits.is_empty() {
+            drain_deferred_commits(mut e, now)?
+        }
         flush_counters(mut e)?
         e.flush_tx_counters(id, now)?
     } catch {
@@ -455,7 +463,79 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
 pub struct CommitItem { id: u64, actor: Option<branches.Actor> = .None }
 
 @derive(Copy, Eq, Show)
-pub enum CommitError { Tx(Error), Branch(branches.Error) }
+pub enum CommitError { Tx(Error), Branch(branches.Error), CredentialExpired }
+
+priv struct QueuedCommit {
+    id: u64,
+    now: u64,
+    actor: Option<branches.Actor>,
+    credential: Option<u64>,
+}
+
+pub fn Engine.enqueue_commit(mut e: Engine, id: u64, now: u64, actor: Option<branches.Actor> = .None,
+    credential: Option<u64> = .None) fails { Error } {
+    let _ = require_state(e, id, false)?
+    if is_queued_commit(e, id) || e.settled_deferred.contains(id) { fail Error.Invalid }
+    e.deferred_commits.push(.{ id, now, actor: actor.clone(), credential })
+}
+
+pub fn Engine.cancel_queued_commit(mut e: Engine, id: u64) -> bool {
+    e.deferred_commits.retain { q => q.id != id }
+    e.settled_deferred.remove(id).is_some()
+}
+
+priv fn is_queued_commit(e: Engine, id: u64) -> bool {
+    for q in e.deferred_commits {
+        if q.id == id { return true }
+    }
+    false
+}
+
+priv fn drain_deferred_commits(mut e: Engine, floor_now: u64 = 0)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    if e.flushing_batch || e.deferred_commits.is_empty() { return }
+    let queued = std.mem.replace(mut e.deferred_commits, [])
+    let at_now = std.num.max(floor_now, e.db.observed_time())
+    for q in queued {
+        if q.now > at_now { at_now = q.now }
+    }
+    let valid_ids: Vec<u64> = Vec.with_capacity(queued.len())
+    let items: Vec<CommitItem> = Vec.with_capacity(queued.len())
+    for q in queued {
+        if q.now != at_now && q.credential is .Some(cred_id) {
+            match try e.db.login(at_now, cred_id) {
+                .Ok(.Some(_)) => {},
+                .Ok(.None) => {
+                    let _ = abort_batch_tx(mut e, q.id)?
+                    e.settled_deferred.insert(q.id, .Err(.CredentialExpired))
+                    continue
+                },
+                .Err(berr) => {
+                    let cerr = abort_batch_tx(mut e, q.id)? ?? .Branch(berr)
+                    e.settled_deferred.insert(q.id, .Err(cerr))
+                    continue
+                },
+            }
+        }
+        valid_ids.push(q.id)
+        items.push(.{ id: q.id, actor: q.actor.clone() })
+    }
+    if items.is_empty() { return }
+    let outcomes = e.commit_batch(at_now, items)?
+    for m in 0..valid_ids.len() {
+        e.settled_deferred.insert(valid_ids[m], outcomes[m])
+    }
+}
+
+pub fn Engine.finish_queued_commits(mut e: Engine, now: u64, ids: [u64]) -> Vec<Result<Resolution, CommitError>>
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    drain_deferred_commits(mut e, now)?
+    let out: Vec<Result<Resolution, CommitError>> = Vec.with_capacity(ids.len())
+    for id in ids {
+        out.push(e.settled_deferred.remove(id) ?? .Err(.Tx(.Invalid)))
+    }
+    move out
+}
 
 priv struct PendingBatchTx {
     pos: u64,
@@ -563,8 +643,9 @@ priv fn flush_prepared_chunk(mut e: Engine, now: u64, mut chunk: Vec<PendingBatc
         }
         let changes = e.active[i].edits.entries.clone()
         for item in move range_changes { changes.push(move item) }
-        let coalesced_ranges = changes.is_empty() && has_durable_ranges(e.active[i])
-        if changes.is_empty() && e.active[i].pending_shared.is_none() && !coalesced_ranges {
+        let coalesced_ranges = changes.is_empty() &&
+            (has_durable_ranges(e.active[i]) || e.active[i].pending_shared.is_some())
+        if changes.is_empty() && !coalesced_ranges {
             outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             continue
         }
@@ -746,6 +827,18 @@ priv fn abort_batch_items(mut e: Engine, items: [CommitItem], fallback: CommitEr
 pub fn Engine.commit_batch(mut e: Engine, now: u64, items: [CommitItem]) -> Vec<Result<Resolution, CommitError>>
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
     if items.is_empty() { return [] }
+    if !e.flushing_batch && !e.deferred_commits.is_empty() {
+        let item_set: Set<u64> = Set.new()
+        for item in items { let _ = item_set.insert(item.id) }
+        let has_earlier = for q in e.deferred_commits {
+            if !item_set.contains(q.id) { break true }
+        } else { false }
+        if has_earlier { drain_deferred_commits(mut e, now)? }
+        else { e.deferred_commits.retain { q => !item_set.contains(q.id) } }
+    }
+    let prev_flushing = e.flushing_batch
+    e.flushing_batch = true
+    defer { e.flushing_batch = prev_flushing }
     if e.pending.owner != 0 {
         if run_commit_step(mut e, .Flush)? is .Err(cerr) {
             return abort_batch_items(mut e, items, cerr)?
@@ -758,6 +851,11 @@ pub fn Engine.commit_batch(mut e: Engine, now: u64, items: [CommitItem]) -> Vec<
         let id = items[pos].id
         if !seen_ids.insert(id) {
             outcomes[pos] = .Err(.Tx(.Invalid))
+            continue
+        }
+        if !prev_flushing && e.settled_deferred.remove(id) is .Some(settled) {
+            flush_prepared_chunk(mut e, now, mut chunk, mut outcomes)?
+            outcomes[pos] = settled
             continue
         }
         let actor = items[pos].actor.clone()

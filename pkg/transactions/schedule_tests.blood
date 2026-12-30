@@ -219,6 +219,7 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
                 put(mut e, tx_a, 1, 101)?
                 e.end_statement(tx_a)?
             }?
+            e.enqueue_commit(tx_a, 11)?
             let tx_b = e.begin_at(0, .ReadCommitted, false, 11)?
             e.batch_allocations { mut e =>
                 e.start_at(tx_b, 11)?
@@ -226,8 +227,9 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
                 put(mut e, tx_b, 2, 102)?
                 e.end_statement(tx_b)?
             }?
+            e.enqueue_commit(tx_b, 11)?
             let before_syncs = state.with { s => s.syncs.load(.Acquire) }
-            let ordered_res = e.commit_batch(11, [.{ id: tx_a }, .{ id: tx_b }])?
+            let ordered_res = e.finish_queued_commits(11, [tx_a, tx_b])?
             assert (state.with { s => s.syncs.load(.Acquire) }) == before_syncs + 1
             assert ordered_res == [.Ok(.Published(3)), .Ok(.Published(5))]
 
@@ -255,28 +257,99 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
             state.with { s => s.block_cap.store(0, .Release) }
             e.set_counter_staging(false)
 
-            // 4. Interleaved deferred SERIAL (reserving 2) and non-staged synchronous SERIAL (reserving 3):
-            // synchronous publication flushes 2 before 3 and commit_batch never regresses the counter to 2.
+            // 4. Two enqueued SERIAL transactions followed by a synchronous non-staged SERIAL allocation:
+            // synchronous publication drains both enqueued commits in strict [counter_1, rows_1, counter_2, rows_2]
+            // order before publishing the synchronous counter advance.
             e.set_counter_staging(true)
-            let tx_def = e.begin_at(0, .ReadCommitted, false, 12)?
+            let tx_def1 = e.begin_at(0, .ReadCommitted, false, 12)?
             e.batch_allocations { mut e =>
-                e.start_at(tx_def, 12)?
-                assert e.reserve_shared(tx_def, 12, [77], 1, 1000, 0)? == .Some(2)
-                put(mut e, tx_def, 4, 104)?
-                e.end_statement(tx_def)?
+                e.start_at(tx_def1, 12)?
+                assert e.reserve_shared(tx_def1, 12, [77], 1, 1000, 0)? == .Some(2)
+                put(mut e, tx_def1, 4, 104)?
+                e.end_statement(tx_def1)?
             }?
+            e.enqueue_commit(tx_def1, 12)?
+            let tx_def2 = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_def2, 12)?
+                assert e.reserve_shared(tx_def2, 12, [77], 1, 1000, 0)? == .Some(3)
+                put(mut e, tx_def2, 5, 105)?
+                e.end_statement(tx_def2)?
+            }?
+            e.enqueue_commit(tx_def2, 12)?
             e.set_counter_staging(false)
             let tx_open = e.begin_at(0, .ReadCommitted, false, 12)?
             e.batch_allocations { mut e =>
                 e.start_at(tx_open, 12)?
-                assert e.reserve_shared(tx_open, 12, [77], 1, 1000, 0)? == .Some(3)
+                assert e.reserve_shared(tx_open, 12, [77], 1, 1000, 0)? == .Some(4)
                 e.end_statement(tx_open)?
             }?
-            assert e.commit_batch(12, [.{ id: tx_def }])? == [.Ok(.Published(8))]
+            // v=6: def1 counter (3), v=7: def1 rows, v=8: def2 counter (4), v=9: def2 rows, v=10: open counter (5).
+            assert e.finish_queued_commits(12, [tx_def1, tx_def2])? == [.Ok(.Published(7)), .Ok(.Published(9))]
+            let (v7_access, _) = e.history(12, .Branch { id: 0, at: .Version(7) })?
+            let h7 = e.begin_history(v7_access, 12)?
+            e.start_at(h7, 12)?
+            assert e.get(h7, [77])? == .Some([0, 0, 0, 0, 0, 0, 0, 3])
+            assert e.get(h7, [4])? == .Some([104])
+            assert e.get(h7, [5])?.is_none()
+            e.abort(h7)?
+            e.finish_history(v7_access)?
             e.abort(tx_open)?
+
+            // 5. A counter-only shared reservation suppressed by batch_high_water never reports
+            // ReadOnly if Capacity rejects the batch before WAL persistence.
+            e.set_counter_staging(true)
+            let tx_sh_low = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_sh_low, 12)?
+                assert e.reserve_shared(tx_sh_low, 12, [78], 1, 1000, 0)? == .Some(0)
+                e.end_statement(tx_sh_low)?
+            }?
+            e.enqueue_commit(tx_sh_low, 12)?
+            let tx_sh_high = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_sh_high, 12)?
+                assert e.reserve_shared(tx_sh_high, 12, [78], 1, 1000, 0)? == .Some(1)
+                let .Locked(_) = e.lock(tx_sh_high, [60], .Wait)? else { assert false; return }
+                e.stage(tx_sh_high, .{ key: [60], value: .Some(Vec.filled(131072, 3u8)) })?
+                e.end_statement(tx_sh_high)?
+            }?
+            e.enqueue_commit(tx_sh_high, 12)?
+            e.set_counter_staging(false)
+            state.with { s => s.block_cap.store(1, .Release) }
+            assert e.commit_batch(12, [.{ id: tx_sh_high }, .{ id: tx_sh_low }])? ==
+                [.Err(.Branch(.Capacity)), .Err(.Branch(.Capacity))]
+            state.with { s => s.block_cap.store(0, .Release) }
+
+            // And when the higher peer's counter frame itself exceeds remaining capacity while the
+            // lower counter-only advance fits, fallback rejects the higher peer and persists the lower one.
+            let big_counter_key = Vec.filled(65536, 79u8)
+            e.set_counter_staging(true)
+            let tx_sh_low2 = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_sh_low2, 12)?
+                assert e.reserve_shared(tx_sh_low2, 12, [78], 1, 1000, 0)? == .Some(0)
+                e.end_statement(tx_sh_low2)?
+            }?
+            e.enqueue_commit(tx_sh_low2, 12)?
+            let tx_sh_high2 = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_sh_high2, 12)?
+                assert e.reserve_shared(tx_sh_high2, 12, [78], 1, 1000, 0)? == .Some(1)
+                assert e.reserve_shared(tx_sh_high2, 12, big_counter_key, 1, 1000, 1)? == .Some(0)
+                e.end_statement(tx_sh_high2)?
+            }?
+            e.enqueue_commit(tx_sh_high2, 12)?
+            e.set_counter_staging(false)
+            state.with { s => s.block_cap.store(2070, .Release) }
+            assert e.commit_batch(12, [.{ id: tx_sh_high2 }, .{ id: tx_sh_low2 }])? ==
+                [.Err(.Branch(.Capacity)), .Ok(.ReadOnly)]
+            state.with { s => s.block_cap.store(0, .Release) }
+
             let tx_after = e.begin_at(0, .ReadCommitted, false, 12)?
             e.start_at(tx_after, 12)?
-            assert e.reserve_shared(tx_after, 12, [77], 1, 1000, 0)? == .Some(4)
+            assert e.reserve_shared(tx_after, 12, [77], 1, 1000, 0)? == .Some(5)
+            assert e.reserve_shared(tx_after, 12, [78], 1, 1000, 0)? == .Some(1)
             e.abort(tx_after)?
         }
         std.sim.Disk.crash(0)
@@ -284,11 +357,13 @@ test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chr
         defer Engine.close(move e)
         let tx = e.begin_at(0, .ReadCommitted, true, 13)?
         e.start_at(tx, 13)?
-        assert e.get(tx, [77])? == .Some([0, 0, 0, 0, 0, 0, 0, 5])
+        assert e.get(tx, [77])? == .Some([0, 0, 0, 0, 0, 0, 0, 6])
+        assert e.get(tx, [78])? == .Some([0, 0, 0, 0, 0, 0, 0, 2])
         assert e.get(tx, [1])? == .Some([101])
         assert e.get(tx, [2])? == .Some([102])
         assert e.get(tx, [3])?.is_none()
         assert e.get(tx, [4])? == .Some([104])
+        assert e.get(tx, [5])? == .Some([105])
         e.abort(tx)?
     }
 }

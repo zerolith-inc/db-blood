@@ -181,6 +181,7 @@ priv struct PendingCounters {
 }
 
 priv struct PendingSharedCounters {
+    seq: u64,
     now: u64,
     cost: LogicalCost = .{},
     exempt: bool = true,
@@ -254,12 +255,36 @@ pub fn Engine.flush_tx_counters(mut e: Engine, id: u64, now: u64 = 0)
     if sc.exempt { let _ = e.active[slot].own_allocations.insert(version) }
 }
 
+priv fn ordered_pending_shared_ids(e: Engine, skip_queued: bool, except_id: u64 = 0) -> Vec<u64> {
+    let pairs: Vec<(u64, u64)> = []
+    for tx in e.active {
+        if tx.id == except_id { continue }
+        let .Some(sc) = tx.pending_shared else { continue }
+        if skip_queued && is_queued_commit(e, tx.id) { continue }
+        let pair = (sc.seq, tx.id)
+        let k = pairs.len()
+        pairs.push(pair)
+        while k > 0 && pairs[k - 1].0 > pair.0 {
+            pairs[k] = pairs[k - 1]
+            k -= 1
+        }
+        pairs[k] = pair
+    }
+    let ids: Vec<u64> = Vec.with_capacity(pairs.len())
+    for (_, id) in pairs { ids.push(id) }
+    move ids
+}
+
+priv fn flush_unenqueued_shared(mut e: Engine, except_id: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    let ids = ordered_pending_shared_ids(e, true, except_id)
+    for oid in ids { e.flush_tx_counters(oid, now)? }
+}
+
 priv fn flush_staged_shared(mut e: Engine, now: u64 = 0)
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
-    let ids: Vec<u64> = []
-    for tx in e.active {
-        if tx.pending_shared.is_some() { ids.push(tx.id) }
-    }
+    drain_deferred_commits(mut e, now)?
+    let ids = ordered_pending_shared_ids(e, false)
     for id in ids { e.flush_tx_counters(id, now)? }
 }
 
@@ -314,8 +339,12 @@ priv fn flush_counters(mut e: Engine) needs { std.sys.Fs, commit.Events }
                 if batch.now > prior.now { prior.now = batch.now }
                 move prior
             },
-            .None => PendingSharedCounters {
-                now: batch.now, cost: batch.cost, exempt: batch.exempt, ends: move batch.ends,
+            .None => {
+                let seq = e.next_shared_seq
+                e.next_shared_seq += 1
+                PendingSharedCounters {
+                    seq, now: batch.now, cost: batch.cost, exempt: batch.exempt, ends: move batch.ends,
+                }
             },
         }
         let merged_changes = changes_of_ends(merged.ends)?
@@ -406,6 +435,13 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
     -> Option<u64> needs { std.sys.Fs, commit.Events }
     fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     if e.pending.owner != 0 && (e.pending.owner != id || e.pending.now != now) { flush_counters(mut e)? }
+    let _ = require_state(e, id, true)?
+    try { flush_unenqueued_shared(mut e, id, now)? } catch {
+        err => {
+            if e.pending.owner != id { e.reject(id)? }
+            fail err
+        },
+    }
     let i = require_state(e, id, true)?
     if e.active[i].level is .Serializable {
         flush_staged_shared(mut e, now)?
