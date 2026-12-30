@@ -32,33 +32,20 @@ def matching_run(api, repo, base, tree, parents):
     return None
 
 
-def main():
-    env = os.environ
-    repo = env["GITHUB_REPOSITORY"]
-    base = env["BASE_REF"]
-    tree, *parents = subprocess.check_output(
-        ["git", "show", "-s", "--format=%T %P", "HEAD"], text=True).split()
-    print("artifact=" + artifact_name(base, tree, env["GITHUB_RUN_ATTEMPT"]))
-    if env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_REF"] != "refs/heads/main":
-        return
-
-    def api(path):
-        headers = {"Authorization": "Bearer " + env["GH_TOKEN"]}
-        req = Request(f"{env['GITHUB_API_URL']}/repos/{repo}/actions/{path}", headers=headers)
-        with urlopen(req, timeout=8) as response:
-            return json.load(response)
-
-    try:
-        run = matching_run(api, repo, base, tree, parents)
-    except (OSError, HTTPException, ValueError, KeyError, TypeError, IndexError) as error:
-        print(f"PR evidence unavailable ({type(error).__name__}), running all suites.", file=sys.stderr)
-        return
-    if run:
-        url = f"{env['GITHUB_SERVER_URL']}/{repo}/actions/runs/{run}"
-        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            print(f"Reused [PR official suites]({url}) for tree `{tree}` against `{base}`.", file=summary)
-        print("reused=true")
+def api(path):
+    url = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions/{path}"
+    request = Request(url, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+    with urlopen(request, timeout=8) as response:
+        return json.load(response)
 
 
 if __name__ == "__main__":
-    main()
+    tree, *parents = subprocess.check_output(
+        ["git", "show", "-s", "--format=%T %P", "HEAD"], text=True).split()
+    try:
+        run = matching_run(api, os.environ["GITHUB_REPOSITORY"], os.environ["BASE_REF"], tree, parents)
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, IndexError) as error:
+        print(f"PR evidence unavailable ({type(error).__name__}), running all suites.", file=sys.stderr)
+    else:
+        if run:
+            print(f"run={run}")

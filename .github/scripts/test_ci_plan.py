@@ -3,7 +3,7 @@
 from pathlib import Path
 import json
 import runpy
-import tempfile
+import subprocess
 
 PLAN = runpy.run_path(str(Path(__file__).with_name("ci_plan.py")))
 ALL_GROUPS = list(PLAN["ALL_GROUPS"])
@@ -19,16 +19,19 @@ def test_stages_cover_all_required_observations():
 
 
 def test_engine_runs_outside_matrix_but_stays_in_collection():
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "outputs"
-        for change in ("pkg/sql.blood", "docs/readme.md", "verification/rust/main.rs", "flake.nix"):
-            path.write_text("")
-            PLAN["main"](["--event", "pull_request", "--files", change, "--github-output", str(path)])
-            outputs = dict(line.split("=", 1) for line in path.read_text().splitlines())
-            groups = plan("pull_request", [change])["groups"]
-            assert outputs["groups_csv"] == ",".join(groups)
-            assert (outputs["has_checks"] == "true") == ("engine-blood" in groups)
-            assert json.loads(outputs["matrix"]) == [g for g in groups if g != "engine-blood"]
+    for change in ("pkg/sql.blood", "docs/readme.md", "verification/rust/main.rs", "flake.nix"):
+        result = plan("pull_request", [change])
+        outputs = PLAN["outputs"](result)
+        groups = outputs["groups"]
+        assert groups == result["groups"]
+        assert outputs["has_checks"] == ("engine-blood" in groups)
+        assert list(outputs["stages"]) == groups
+        assert [stage for g in groups for stage in outputs["stages"][g]] == list(PLAN["stages"](groups))
+
+    script = Path(__file__).with_name("ci_plan.py")
+    lines = subprocess.check_output(["python3", "-I", script, ""], text=True).splitlines()
+    values = {k: json.loads(v) for k, v in (line.split("=", 1) for line in lines)}
+    assert values["groups"] == ALL_GROUPS and values["full"] and values["run_rust"]
 
 
 def test_official_suite_reuse():
