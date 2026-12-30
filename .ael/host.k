@@ -90,6 +90,7 @@ impl.Bind(ref.invariant("restorable_root")) {
         impl.file("formal/ha_server.py", purpose = "Exercise majority SQL and a branch fork during paused object writes, multi-megabyte catch-up, concurrent current and stale operator logins during promotion and restart, stale leader fencing, offline restart, loss of all three disks and exact verified restore."),
         impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss. Check read-only pin pressure and independent foreground admission failures."),
         impl.file("pkg/objectstore/objects_tests.blood", purpose = "Check exact local reads, extent probes and conditional writes independently of archive keys."),
+        impl.file("pkg/objectstore/list_xml_tests.blood", purpose = "Check strict S3 ListObjectsV2 XML parsing, entity and namespace validation, ordering, BOM/CRLF handling and continuation-token encoding."),
         impl.file("pkg/host/restore_tests.blood", purpose = "Require the full uploaded object extent even for a selected empty WAL prefix."),
         impl.file("pkg/branches/restore_tests.blood", purpose = "Check incremental checkpoint validation and byte-preserving installation after WAL replay."),
         impl.file("pkg/wal/frame_tests.blood", purpose = "Validate surplus frame and change boundaries without fetching their values."),
