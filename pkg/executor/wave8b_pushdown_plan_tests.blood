@@ -1,0 +1,156 @@
+namespace executor
+
+@tag("native")
+test "wave8b ordered expressions use bound sort names and refill filtered pages" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(id int PRIMARY KEY, v int, pad text); CREATE INDEX tv ON t(v); INSERT INTO t VALUES (1,NULL,'a'),(2,8,'b'),(3,5,'c'),(4,3,'d')")?
+        let sql = "SELECT coalesce(v,0), CASE WHEN v IS NULL THEN id ELSE greatest(id,v) END FROM t ORDER BY id DESC LIMIT 1 OFFSET 1"
+        let .Catalog(query) = parser.batch(sql)?[0] else { fail NotFound {} }
+        let table = catalog.Table { name: "t", indexes: [], columns: [
+            .{ name: "id", kind: .Int4, primary: true }, .{ name: "v", kind: .Int4 }, .{ name: "pad", kind: .TextC }] }
+        assert heap_projection(query, table, .{})? == [true,true,false]
+        e.trace_scans()
+        let .Rows { rows, .. } = s.query(mut e, 2, sql)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("5"),.Some("5")]]
+        let scans = e.take_scans()
+        assert scans.len() == 1 && scans[0].lower == catalog.primary_group("t")?.lower
+        for (stmt, expected) in [
+            ("SELECT v+0 AS id FROM t ORDER BY id LIMIT 1", "3"),
+            ("SELECT coalesce(v,0) AS id FROM t ORDER BY t.id LIMIT 1", "0"),
+            ("SELECT id+0 FROM t ORDER BY v ASC NULLS FIRST LIMIT 1", "1"),
+            ("SELECT id+0 FROM t ORDER BY v DESC NULLS LAST LIMIT 1", "2"),
+            ("SELECT id+0 FROM t WHERE id>=1 AND v<6 ORDER BY id LIMIT 1", "3"),
+            ("SELECT id+0 FROM t WHERE v IS NULL ORDER BY id DESC LIMIT 1", "1"),
+            ("SELECT id+0 FROM t WHERE v+1<6 ORDER BY id LIMIT 1", "4"),
+            ("SELECT count(*) OVER () FROM t ORDER BY id LIMIT 1", "4")] {
+            let .Rows { rows: actual, .. } = s.query(mut e, 3, stmt)?.results[0] else { fail NotFound {} }
+            assert actual == [[.Some(expected.clone())]]
+        }
+    }
+}
+
+@tag("native")
+test "wave8b empty inputs preserve aggregate rows and static diagnostics" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(id int PRIMARY KEY); INSERT INTO t VALUES(1),(2)")?
+        for stmt in ["SELECT id+0 FROM t LIMIT 0", "SELECT id FROM t WHERE false", "SELECT id FROM t WHERE NULL",
+            "SELECT id FROM t WHERE 1=2"] {
+            e.trace_scans()
+            let .Rows { rows, .. } = s.query(mut e, 2, stmt)?.results[0] else { fail NotFound {} }
+            assert rows.is_empty() && e.take_scans().is_empty()
+        }
+        let .Rows { rows: grouped, .. } = s.query(mut e, 3, "SELECT count(*),sum(id) FROM t WHERE false")?.results[0] else { fail NotFound {} }
+        assert grouped == [[.Some("0"),.None]]
+        for (stmt, state) in [("SELECT missing FROM t LIMIT 0","42703"), ("SELECT 1/0 FROM t LIMIT 0","22012"),
+            ("SELECT 1/0 FROM t WHERE false","22012"), ("SELECT id+1/0 FROM t LIMIT 0","22012"),
+            ("SELECT id+0 FROM t WHERE 1/0=1 LIMIT 0","22012"), ("SELECT id+0 FROM t LIMIT -1","2201W"),
+            ("SELECT id+0 FROM t OFFSET -1","2201X"), ("SELECT id+0 FROM t WHERE id LIMIT 0","42804")] {
+            assert s.query(mut e, 4, stmt)?.results[0] is .Failure(err) && err.code == state
+        }
+    }
+}
+
+@tag("native")
+test "wave8b extremum probes exclude NULL and see private index mutations" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(id int PRIMARY KEY, v text); CREATE INDEX tv ON t(v)")?
+        for stmt in ["SELECT min(id) FROM t","SELECT max(v) FROM t"] {
+            assert s.query(mut e, 2, stmt)?.results[0] is .Rows { rows, .. } && rows == [[.None]]
+        }
+        let _ = s.query(mut e, 3, "INSERT INTO t VALUES(1,NULL)")?
+        assert s.query(mut e, 4, "SELECT max(v) FROM t")?.results[0] is .Rows { rows, .. } && rows == [[.None]]
+        let _ = s.query(mut e, 5, "INSERT INTO t VALUES(2,'abc'),(3,'xyz'),(4,'abc')")?
+        let _ = s.query(mut e, 5, "BEGIN; DELETE FROM t WHERE id=3")?
+        e.trace_scans()
+        assert s.query(mut e, 6, "SELECT max(v) FROM t HAVING max(v)='abc'")?.results[0] is .Rows { rows: own, .. } && own == [[.Some("abc")]]
+        let scans = e.take_scans()
+        assert !scans.is_empty() && scans[scans.len()-1].upper == .Some(catalog.index_group("t","tv",.TextC,.Null)?.lower)
+        let _ = s.query(mut e, 7, "ROLLBACK")?
+        for (stmt, expected) in [("SELECT max(v) FROM t","xyz"), ("SELECT max(v) FROM t HAVING count(*)=4","xyz"),
+            ("SELECT min(id) FROM t WHERE id>1 AND id<=3","2"), ("SELECT max(id) FROM t WHERE v='xyz'","3")] {
+            assert s.query(mut e, 8, stmt)?.results[0] is .Rows { rows: actual, .. } && actual == [[.Some(expected.clone())]]
+        }
+        assert s.query(mut e, 9, "SELECT max(id) FROM t WHERE id<0")?.results[0] is .Rows { rows: empty, .. } && empty == [[.None]]
+    }
+}
+
+@tag("native")
+test "wave8b inner joins probe distinct partner keys without narrowing wide integers" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE a(id int PRIMARY KEY,name text); CREATE TABLE o(id int PRIMARY KEY,k bigint); CREATE INDEX ok_idx ON o(k); INSERT INTO a VALUES (1,'one'),(2,'two'); INSERT INTO o VALUES(1,2),(2,2),(3,5000000000),(4,NULL)")?
+        for stmt in ["SELECT a.name FROM o JOIN a ON a.id=o.k WHERE o.id=1",
+            "SELECT a.name FROM a JOIN o ON a.id=o.k WHERE o.id=1"] {
+            e.trace_scans()
+            assert s.query(mut e, 2, stmt)?.results[0] is .Rows { rows, .. } && rows == [[.Some("two")]]
+            assert e.take_scans().is_empty()
+        }
+        e.trace_scans()
+        let expr = "SELECT o.id+0,a.name FROM o JOIN a ON a.id=o.k WHERE o.id=1"
+        assert s.query(mut e, 2, expr)?.results[0] is .Rows { rows: projected, .. } && projected == [[.Some("1"),.Some("two")]]
+        assert e.take_scans().is_empty()
+        e.trace_scans()
+        let sql = "SELECT a.name FROM o JOIN a ON a.id=o.k WHERE o.k=2"
+        assert s.query(mut e, 3, sql)?.results[0] is .Rows { rows: matches, .. } && matches == [[.Some("two")],[.Some("two")]]
+        for scan in e.take_scans() { assert scan.lower != catalog.heap_group("a")?.lower }
+        for id in [3u64,4] {
+            let inner = "SELECT a.name FROM o JOIN a ON a.id=o.k WHERE o.id=$id"
+            let outer = "SELECT a.name FROM o LEFT JOIN a ON a.id=o.k WHERE o.id=$id"
+            assert s.query(mut e, 4, inner)?.results[0] is .Rows { rows: none, .. } && none.is_empty()
+            assert s.query(mut e, 5, outer)?.results[0] is .Rows { rows: kept, .. } && kept == [[.None]]
+        }
+    }
+}
+
+@tag("native")
+test "wave8b prepared page bounds retain portal values, widths, NULL and error states" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY); INSERT INTO t VALUES(1),(2),(3); BEGIN")?
+        let _ = s.parse_live(mut e, r"SELECT id+0 FROM t ORDER BY id LIMIT $1 OFFSET $2", [], "page")?
+        assert s.resolve_live(mut e, .None, .{}, "page")?.parameter_types == .Some([20u32,20])
+        let first = BindInputs { count: 2, values: [.{ format: 0, bytes: .Some(['2']) }, .{ format: 0, bytes: .Some(['1']) }] }
+        let all = BindInputs { count: 2, values: [.{ format: 0, bytes: .None }, .{ format: 0, bytes: .None }] }
+        let _ = s.resolve_live(mut e, .Some(0), first, "page", "p")?
+        let _ = s.resolve_live(mut e, .Some(0), all, "page", "q")?
+        assert s.execute_live(mut e, 0, "q")?.results[0] is .Rows { rows, .. } && rows.len() == 3
+        for key in ["2","3"] {
+            let part = s.execute_live(mut e, 1, "p")?
+            assert part.suspended && part.results[0] is .Rows { rows: batch, .. } && batch == [[.Some(key.clone())]]
+        }
+        let _ = s.parse_live(mut e, r"SELECT id+0 FROM t ORDER BY id LIMIT $1::bigint OFFSET $2", [21,23], "narrow")?
+        let _ = s.resolve_live(mut e, .Some(0), first, "narrow", "typed")?
+        assert s.execute_live(mut e, 0, "typed")?.results[0] is .Rows { rows: typed, .. } && typed == [[.Some("2")],[.Some("3")]]
+        let _ = s.parse_live(mut e, r"SELECT id FROM t ORDER BY id LIMIT $1::int4 OFFSET $2::int2", [], "plain")?
+        assert s.resolve_live(mut e, .None, .{}, "plain")?.parameter_types == .Some([23u32,21])
+        let _ = s.resolve_live(mut e, .Some(0), first, "plain", "plain_page")?
+        assert s.execute_live(mut e, 0, "plain_page")?.results[0] is .Rows { rows: narrow, .. } && narrow == [[.Some("2")],[.Some("3")]]
+        let _ = s.sync_live(mut e)?
+        let _ = s.query_live(mut e, "COMMIT")?
+        let _ = s.query_live(mut e, r"PREPARE p AS SELECT id+0 FROM t ORDER BY id LIMIT $1::bigint OFFSET $2")?
+        assert s.query_live(mut e, "EXECUTE p(1,1)")?.results[0] is .Rows { rows: sql, .. } && sql == [[.Some("2")]]
+        for (stmt, state) in [("EXECUTE p(-1,0)", "2201W"), ("EXECUTE p(1,-1)", "2201X"),
+            ("SELECT id+0 FROM t LIMIT id", "42P10"), ("SELECT id+0 FROM t OFFSET true", "42804"),
+            ("SELECT id+0 FROM t LIMIT max(id)", "42803"), ("SELECT id+0 FROM t LIMIT (SELECT 1)", "0A000")] {
+            assert s.query_live(mut e, stmt)?.results[0] is .Failure(err) && err.code == state
+        }
+    }
+}

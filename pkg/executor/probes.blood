@@ -279,82 +279,63 @@ priv fn query_terms(data: CatalogData, query: std.json.Value, table: catalog.Tab
     []
 }
 
-// A single bounded comparison is exact. Without a predicate, require
-// a single base relation and never treat an unrecognized WHERE as empty.
-priv fn ordered_prefix(query: std.json.Value, table: catalog.Table, terms: [BoundTerm])
-    -> (u64,bool) fails { NotFound, Diagnostic } {
-    if !table.view.is_empty() || query.get_view("limitCount").is_none() { fail NotFound {} }
-    parser.value_fields(query, ["op","targetList","fromClause","whereClause","sortClause","limitOption","limitCount","limitOffset"])?
-    if attribute(query,"limitOption")? == "LIMIT_OPTION_WITH_TIES" || attribute(query,"op")? != "SETOP_NONE" { fail NotFound {} }
+priv struct OrderedProbe {
+    slot: u64, index: Option<str> = .None, limit: u64, reverse: bool, split_nulls: bool = false,
+    endpoint: bool = false, ranges: Vec<BoundTerm> = [], filter: RowFilter = .All,
+}
+
+priv fn ordered_key(data: CatalogData, query: std.json.Value, table: catalog.Table, columns: [CatalogColumn])
+    -> OrderedProbe fails { NotFound, Diagnostic } {
+    if !table.view.is_empty() || attribute(query,"op")? != "SETOP_NONE" { fail NotFound {} }
+    parser.value_fields(query, ["op","targetList","fromClause","whereClause","sortClause","limitOption","limitCount","limitOffset","havingClause"])?
+    if attribute(query,"limitOption")? == "LIMIT_OPTION_WITH_TIES" { fail NotFound {} }
     let from = query.get("fromClause")?
     if from.len() != 1 { fail NotFound {} }
     let var = from.at(0)?.get("RangeVar")?
     if (try { var.get("alias")?.get("colnames")? }) is .Ok(_) { fail NotFound {} }
-    if terms.is_empty() {
-        if query.get_view("whereClause").is_some() { fail NotFound {} }
-    } else {
-        if terms.len != 1 || terms[0].op == "=" || terms[0].folded_null { fail NotFound {} }
-        let _ = query.get("whereClause")?.get("A_Expr")?
-    }
-    let targets = query.get("targetList")?
-    for i in 0..targets.len() {
-        let target = targets.at(i)?.get("ResTarget")?
-        let _ = target.get("val")?.get("ColumnRef")?
-    }
-    let sort = query.get("sortClause")?
-    if sort.len() != 1 { fail NotFound {} }
-    let term = sort.at(0)?.get("SortBy")?
-    let dir = attribute(term,"sortby_dir")?
-    if dir != "SORTBY_ASC" && dir != "SORTBY_DEFAULT" && dir != "SORTBY_DESC" { fail NotFound {} }
-    let (count, offset) = query_page_bounds(query)?
+    let aliases: Set<str> = Set.new()
+    let descriptor = if columns.is_empty() { heap_descriptor(table, 0) } else { CatalogRows { columns: columns.to_vec() } }
+    let input = named_source(move descriptor, var, mut aliases)?
+    if query.get_view("sortClause").is_none() { return endpoint_probe(data, query, input, table)? }
+    if query.get_view("havingClause").is_some() { fail NotFound {} }
+    let (count, offset) = query_page_bounds(data, query)?
     let limit = count ?? fail NotFound {}
-    if limit == 0 { fail NotFound {} }
-    (std.num.min(limit + offset, 100001), dir == "SORTBY_DESC")
-}
-
-priv struct OrderedProbe {
-    slot: u64, index: Option<str> = .None, limit: u64, reverse: bool, split_nulls: bool = false,
-}
-
-priv fn ordered_key(query: std.json.Value, table: catalog.Table, terms: [BoundTerm])
-    -> OrderedProbe fails { NotFound, Diagnostic } {
-    let (limit, reverse) = ordered_prefix(query, table, terms)?
-    let term = query.get("sortClause")?.at(0)?.get("SortBy")?
+    let sort = query.get("sortClause")?
+    if limit == 0 || sort.len() != 1 { fail NotFound {} }
+    let term = sort.at(0)?.get("SortBy")?
     let fields = term.get("node")?.get("ColumnRef")?.get("fields")?
     if fields.len() == 0 { fail NotFound {} }
     let name = attribute(fields.at(fields.len()-1)?.get("String")?, "sval")?
-    let slot = column(table, name, 0)?
-    if fields.len() == 1 {
-        let targets = query.get("targetList")?
-        for i in 0..targets.len() {
-            let target = targets.at(i)?.get("ResTarget")?
-            if (try attribute(target, "name")) is .Ok(alias) && alias == name {
-                let ref_fields = target.get("val")?.get("ColumnRef")?.get("fields")?
-                if ref_fields.len() == 0 ||
-                    attribute(ref_fields.at(ref_fields.len() - 1)?.get("String")?, "sval")? != name {
-                    fail NotFound {}
-                }
-            }
-        }
+    // Use the same alias and ambiguity rules as the final projection.
+    let bound = catalog_project(data, move input, query, true)?
+    let .Input(slot) = bound.bindings[bound.sort[0].slot].op else { fail NotFound {} }
+    let field = table.columns[slot]
+    if field.name != name { fail NotFound {} }
+    for i in 0..bound.columns.len() {
+        if !local_projection(bound.bindings[i]) { fail NotFound {} }
     }
-    if !terms.is_empty() && terms[0].slot != slot { fail NotFound {} }
-    let col = table.columns[slot]
-    let nullable = !col.primary && !(col.required && col.validated)
+    let reverse = bound.sort[0].column.desc
     let nulls = attribute(term,"sortby_nulls")?
-    let split_nulls = terms.is_empty() && nullable &&
-        (if reverse { nulls == "SORTBY_NULLS_LAST" } else { nulls == "SORTBY_NULLS_FIRST" })
-    .{ slot, limit, reverse, split_nulls }
+    let nullable = !field.primary && !(field.required && field.validated)
+    let split_nulls = nullable && (if reverse { nulls == "SORTBY_NULLS_LAST" } else { nulls == "SORTBY_NULLS_FIRST" })
+    let filter = page_filter(table, bound.bindings[bound.bindings.len()-1])?
+    let ranges: Vec<BoundTerm> = []
+    if !(filter is .All) {
+        if split_nulls || (!field.validated && reverse) { fail NotFound {} }
+        add_select_terms(filter, mut ranges)
+    }
+    .{ slot, limit: std.num.min(limit + offset, 100001), reverse, split_nulls, filter, ranges }
 }
 
 priv fn ordered_probe(mut e: transactions.Engine, tx: u64, query: std.json.Value, table: catalog.Table,
-    terms: [BoundTerm], mut cache: SchemaCache) -> Option<OrderedProbe> fails { catalog.Error, transactions.Error, branches.Error } {
-    let page: Option<OrderedProbe> = try ordered_key(query, table, terms)
+    columns: [CatalogColumn], mut cache: SchemaCache, data: CatalogData = .{}) -> Option<OrderedProbe>
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let page: Option<OrderedProbe> = try ordered_key(data, query, table, columns)
     let .Some(plan) = page else { return .None }
-    // Range predicates already choose their index in scan_candidates.
-    if terms.is_empty() && !table.columns[plan.slot].primary {
+    if !table.columns[plan.slot].primary {
         let .Index(name) = read_path(mut e, tx, table, table.columns[plan.slot].name, false, mut cache)? else { return .None }
         plan.index = .Some(move name)
-    }
+    } else if plan.endpoint && !table.primary_tail.is_empty() && !plan.ranges.is_empty() { return .None }
     .Some(move plan)
 }
 
