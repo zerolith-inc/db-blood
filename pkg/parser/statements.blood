@@ -14,20 +14,21 @@ pub struct View { schema: str, table: str, targets: Vec<ResultTarget>, position:
 
 // An array column describes its elements in the type fields.
 @derive(Eq, Show)
-pub struct Column { serial: bool = false, array: bool = false, stored_oid: u32 = 0, precision: i64 = -1, collation: str = "", numeric: Option<i64> = .None, primary_name: str = "", default_expr: str = "", generated: str = "", identity: str = "", name: str, kind: Kind, primary: bool = false, required: bool = false }
+pub struct Column { primary_deferrable: bool = false, primary_deferred: bool = false, serial: bool = false, array: bool = false, stored_oid: u32 = 0, precision: i64 = -1, collation: str = "", numeric: Option<i64> = .None, primary_name: str = "", default_expr: str = "", generated: str = "", identity: str = "", name: str, kind: Kind, primary: bool = false, required: bool = false }
 
 @derive(Eq, Show)
 pub struct TableKey { deferrable: bool = false, deferred: bool = false, tail: Vec<str> = [], include: Vec<str> = [], nulls_equal: bool = false, column: str, primary: bool, position: i32, name: str = "" }
 
 @derive(Eq, Show)
 pub struct Reference {
+    valid: bool = true,
     tail: Vec<str> = [], targets: Vec<str> = [], full: bool = false,
     name: str, column: str, parent: str, parent_schema: str, target: str,
     deferrable: bool, deferred: bool, update: str, delete: str,
 }
 
 @derive(Eq, Show)
-pub enum Literal { Expression(str), CurrentUser, Default, Parameter(u64), Null, Boolean(bool), Integer(i64), WideInteger(str), Decimal(str), String(str) }
+pub enum Literal { BitString(str), Expression(str), CurrentUser, Default, Parameter(u64), Null, Boolean(bool), Integer(i64), WideInteger(str), Decimal(str), String(str) }
 
 @derive(Copy, Eq, Show)
 pub enum Operator { Equal, NotEqual, Less, AtMost, Greater, AtLeast, IsNull, IsNotNull, In }
@@ -63,6 +64,10 @@ pub enum ResultTarget { Star, AllOf(Qualifier, i32), Column(ColumnRef) }
 
 @derive(Eq, Show)
 pub enum Statement {
+    Listen(str)
+    Unlisten(Option<str>)
+    Notify(str, str)
+    Reindex { table: str, schema: str, concurrently: bool }
     LockTable(Vec<(str, str)>, u64, bool)
     CopyFile { table: str, schema: str, columns: Vec<str>, path: str, input: bool }
     Merge(str,str,std.json.Value)
@@ -214,7 +219,7 @@ priv fn located_json(sql: str) -> Vec<Located> needs { PgQuery } fails { Error }
         } else if stmt.get("SelectStmt") is .Some(query) && query.get("fromClause") is .Some(from) &&
             from.len() == 1 && from.at(0) is .Some(item) && item.get("RangeVar") is .Some(source) &&
             source.get("schemaname") is .None && (try text(source, "relname")) is .Ok(name) &&
-            (name == "pg_prepared_statements" || name == "pg_sequences" || name == "pg_settings" || name == "pg_database" || name == "pg_type" || name == "pg_range" || name == "pg_namespace" || name == "pg_constraint" || name == "pg_index" || name == "pg_class" || name == "pg_attribute") {
+            (name == "pg_locks" || name == "pg_prepared_statements" || name == "pg_sequences" || name == "pg_settings" || name == "pg_database" || name == "pg_type" || name == "pg_range" || name == "pg_namespace" || name == "pg_constraint" || name == "pg_index" || name == "pg_class" || name == "pg_attribute") {
             // Preserve the ordinary table plan if a temporary relation
             // shadows the implicit catalog at Bind.
             out.push(.{ statement: .Catalog(query.to_value()), at, shadow: .Some((name, decoded ?? Statement.Unsupported)) })
@@ -281,6 +286,38 @@ priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
 
 priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
     if (try authorization(node, mut at)) is .Ok(change) { return .AuthorizationChange(change) }
+    if node.get("ListenStmt") is .Some(cmd) {
+        fields(cmd, ["conditionname"])?
+        return .Listen(text(cmd, "conditionname")?)
+    }
+    if node.get("UnlistenStmt") is .Some(cmd) {
+        fields(cmd, ["conditionname"])?
+        return .Unlisten(if cmd.get("conditionname").is_some() { .Some(text(cmd, "conditionname")?) } else { .None })
+    }
+    if node.get("NotifyStmt") is .Some(cmd) {
+        fields(cmd, ["conditionname", "payload"])?
+        return .Notify(text(cmd, "conditionname")?, text(cmd, "payload") ?? "")
+    }
+    if node.get("ReindexStmt") is .Some(cmd) {
+        fields(cmd, ["kind", "relation", "params"])?
+        if text(cmd, "kind")? != "REINDEX_OBJECT_TABLE" { fail NotFound {} }
+        let concurrently = false
+        if cmd.get("params") is .Some(params) {
+            let items = params.elems()
+            while items.next(params) is .Some(item) {
+                let opt = child(item, "DefElem")?
+                fields(opt, ["defname", "defaction", "arg", "location"])?
+                if text(opt, "defname")? != "concurrently" { fail NotFound {} }
+                if opt.get("arg") is .Some(arg) {
+                    if arg.get("Boolean") is .Some(flag) {
+                        concurrently = flag.get("boolval") is .Some(v) && v.as_bool() == .Some(true)
+                    } else { fail NotFound {} }
+                } else { concurrently = true }
+            }
+        }
+        let (schema, table) = relation(child(cmd, "relation")?, mut at)?
+        return .Reindex { table, schema, concurrently }
+    }
     if node.get("DeclareCursorStmt") is .Some(command) {
         let options = child(command, "options")?.as_u64() ?? fail NotFound {}
         return .DeclareCursor(text(command, "portalname")?, options, child(child(command, "query")?, "SelectStmt")?.to_value())
@@ -353,7 +390,7 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
         let local = setting.get("is_local") is .Some(flag) && flag.as_bool() == .Some(true)
         let name = std.text.ascii_lower_str(text(setting, "name")?.clone())
         match name {
-            "deadlock_timeout" | "statement_timeout" | "lock_timeout" | "role" | "session_authorization" | "search_path" | "default_transaction_isolation" | "transaction_isolation" | "application_name" | "client_min_messages" | "standard_conforming_strings" | "datestyle" | "intervalstyle" | "timezone" => {},
+            "extra_float_digits" | "enable_seqscan" | "enable_indexscan" | "enable_bitmapscan" | "deadlock_timeout" | "statement_timeout" | "lock_timeout" | "role" | "session_authorization" | "search_path" | "default_transaction_isolation" | "transaction_isolation" | "application_name" | "client_min_messages" | "standard_conforming_strings" | "datestyle" | "intervalstyle" | "timezone" => {},
             _ => fail NotFound {},
         }
         let kind = text(setting, "kind")?
@@ -528,7 +565,7 @@ priv fn catalog_source(query: std.json.DocNode, nested: bool = false) fails { No
         // located() for the case where a temporary table shadows it.
         if !nested && from.len() == 1 && (from.at(0) ?? fail NotFound {}).get("RangeVar").is_some() { fail NotFound {} }
         match text(variable, "relname")? {
-            "pg_type" | "pg_constraint" | "pg_class" | "pg_index" | "pg_attribute" => return,
+            "pg_locks" | "pg_type" | "pg_constraint" | "pg_class" | "pg_index" | "pg_attribute" => return,
             _ => fail NotFound {},
         }
     }

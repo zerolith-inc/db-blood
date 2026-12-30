@@ -3,8 +3,9 @@ namespace parser
 // Types that a column stores without a key kind of their own.
 priv fn stored_type(name: str) -> Option<u32> {
     match name {
-        "int2" => .Some(21), "oid" => .Some(26), "oidvector" => .Some(30), "point" => .Some(600), "lseg" => .Some(601), "path" => .Some(602),
-        "float4" => .Some(700), "float8" => .Some(701), "macaddr" => .Some(829), "bpchar" => .Some(1042),
+        "int2" => .Some(21), "oid" => .Some(26), "oidvector" => .Some(30), "json" => .Some(114),
+        "point" => .Some(600), "lseg" => .Some(601), "path" => .Some(602), "box" => .Some(603), "line" => .Some(628),
+        "float4" => .Some(700), "float8" => .Some(701), "circle" => .Some(718), "macaddr8" => .Some(774), "money" => .Some(790), "macaddr" => .Some(829), "bpchar" => .Some(1042),
         "date" => .Some(1082), "time" => .Some(1083), "timestamp" => .Some(1114), "timestamptz" => .Some(1184),
         "interval" => .Some(1186), "uuid" => .Some(2950), "jsonb" => .Some(3802), _ => .None,
     }
@@ -68,6 +69,13 @@ priv fn column_type(ty: std.json.DocNode) -> Column fails { NotFound } {
         return .{ name: "", kind: .Text, numeric: .Some(modifier), array }
     }
     if mods.len() > 1 { fail NotFound {} }
+    if name == "bit" || name == "varbit" {
+        let width: Option<i64> = if !mods.is_empty() {
+            if mods[0] < 1 || mods[0] > 83886080 { fail NotFound {} }
+            .Some(mods[0])
+        } else if name == "bit" { .Some(1) } else { .None }
+        return .{ name: "", kind: .Text, stored_oid: if name == "bit" { 1560 } else { 1562 }, numeric: width, array }
+    }
     if name == "varchar" || name == "bpchar" {
         let n = if mods.is_empty() { 0i64 } else { mods[0] }
         if !mods.is_empty() && (n < 1 || n > 10485760) { fail NotFound {} }
@@ -94,10 +102,13 @@ priv fn key_names(parts: std.json.DocNode) -> (str, Vec<str>) fails { NotFound }
 }
 
 priv fn foreign_rule(rule: std.json.DocNode, inline: str) -> Reference fails { NotFound } {
-    fields(rule, ["contype", "conname", "is_enforced", "initially_valid", "pktable", "pk_attrs",
+    fields(rule, ["contype", "conname", "is_enforced", "initially_valid", "skip_validation", "pktable", "pk_attrs",
         "fk_attrs", "fk_matchtype", "fk_upd_action", "fk_del_action", "deferrable", "initdeferred", "location"])?
+    let valid = rule.get("skip_validation").is_none()
     if text(rule, "contype")? != "CONSTR_FOREIGN" || (text(rule, "fk_matchtype")? != "s" && text(rule, "fk_matchtype")? != "f") ||
-        child(rule, "is_enforced")?.as_bool() != .Some(true) || child(rule, "initially_valid")?.as_bool() != .Some(true) {
+        child(rule, "is_enforced")?.as_bool() != .Some(true) ||
+        (valid && child(rule, "initially_valid")?.as_bool() != .Some(true)) ||
+        (!valid && rule.get("initially_valid").is_some() && child(rule, "initially_valid")?.as_bool() == .Some(true)) {
         fail NotFound {}
     }
     let update = text(rule, "fk_upd_action")?
@@ -109,8 +120,10 @@ priv fn foreign_rule(rule: std.json.DocNode, inline: str) -> Reference fails { N
     let (parent_schema, parent) = relation(child(rule, "pktable")?, mut at)?
     let (column, tail): (str, Vec<str>) = if inline.is_empty() { key_names(child(rule, "fk_attrs")?)? } else { (inline.clone(), []) }
     let (target, targets): (str, Vec<str>) = if rule.get("pk_attrs") is .Some(parts) { key_names(parts)? } else { ("", []) }
-    .{ tail, targets, full: text(rule, "fk_matchtype")? == "f", name: text(rule, "conname") ?? "", column, parent, parent_schema, target, update, delete,
-       deferrable: rule.get("deferrable").is_some(), deferred: rule.get("initdeferred").is_some() }
+    let deferred = rule.get("initdeferred").is_some()
+    let deferrable = rule.get("deferrable").is_some() || deferred
+    .{ valid, tail, targets, full: text(rule, "fk_matchtype")? == "f", name: text(rule, "conname") ?? "", column, parent, parent_schema, target, update, delete,
+       deferrable, deferred }
 }
 
 priv fn check_rule(rule: std.json.DocNode, field: str) -> Rule fails { NotFound } {
@@ -124,6 +137,8 @@ priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations,
     let col = child(node, "ColumnDef")?
     fields(col, ["colname", "typeName", "is_local", "constraints", "location", "collClause"])?
     let primary_name = ""
+    let primary_deferrable = false
+    let primary_deferred = false
     let generated = ""
     let identity = ""
     let default_expr = ""
@@ -132,13 +147,28 @@ priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations,
     let nullable = false
     if col.get("constraints") is .Some(rules) {
         let constraints = rules.elems()
-        // Inline REFERENCES attributes follow the FK as sibling constraints.
+        // Inline REFERENCES and key attributes follow their constraint as siblings.
         let unique = false
+        let primary_attrs = false
         let foreign = false
         let deferrable: Option<bool> = .None
         let deferred: Option<bool> = .None
         while constraints.next(rules) is .Some(entry) {
             let rule = child(entry, "Constraint")?
+            if primary_attrs {
+                let kind = text(rule, "contype")?
+                if kind == "CONSTR_ATTR_DEFERRABLE" || kind == "CONSTR_ATTR_NOT_DEFERRABLE" {
+                    primary_deferrable = kind == "CONSTR_ATTR_DEFERRABLE"
+                    if !primary_deferrable && primary_deferred { fail NotFound {} }
+                    continue
+                }
+                if kind == "CONSTR_ATTR_DEFERRED" || kind == "CONSTR_ATTR_IMMEDIATE" {
+                    primary_deferred = kind == "CONSTR_ATTR_DEFERRED"
+                    if primary_deferred { primary_deferrable = true }
+                    continue
+                }
+                primary_attrs = false
+            }
             if unique {
                 let kind = text(rule, "contype")?
                 let pos = keys.len()-1
@@ -202,6 +232,7 @@ priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations,
             if kind == "CONSTR_PRIMARY" && !primary {
                 primary_name = text(rule, "conname") ?? ""
                 primary = true
+                primary_attrs = true
                 at.primary = location(rule)
             }
             else if kind == "CONSTR_NOTNULL" && !nullable { required = true }
@@ -234,6 +265,8 @@ priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations,
     result.name = text(col, "colname")?
     result.collation = collation
     result.primary_name = primary_name
+    result.primary_deferrable = primary_deferrable
+    result.primary_deferred = primary_deferred
     result.generated = generated
     result.default_expr = default_expr
     result.identity = identity
@@ -351,14 +384,16 @@ priv fn table_key(rule: std.json.DocNode) -> TableKey fails { NotFound } {
     fields(rule, ["contype", "keys", "including", "conname", "nulls_not_distinct", "deferrable", "initdeferred", "location"])?
     let kind = text(rule, "contype")?
     let primary = kind == "CONSTR_PRIMARY"
-    if (!primary && kind != "CONSTR_UNIQUE") || (primary && rule.get("deferrable").is_some()) { fail NotFound {} }
+    if !primary && kind != "CONSTR_UNIQUE" { fail NotFound {} }
     let (column, tail) = key_names(child(rule, "keys")?)?
     let include: Vec<str> = []
     if rule.get("including") is .Some(inc) {
         for i in 0..inc.len() { include.push(text(child(inc.at(i) ?? fail NotFound {}, "String")?, "sval")?) }
     }
     if tail.len() + include.len() >= 32 { fail NotFound {} }
-    .{ column, tail, include, primary, deferrable: rule.get("deferrable").is_some(), deferred: rule.get("initdeferred").is_some(),
+    let deferred = rule.get("initdeferred").is_some()
+    let deferrable = rule.get("deferrable").is_some() || deferred
+    .{ column, tail, include, primary, deferrable, deferred,
         nulls_equal: rule.get("nulls_not_distinct").is_some(), position: location(rule), name: text(rule, "conname") ?? "" }
 }
 
@@ -417,7 +452,7 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
     if node.get("CreateTableAsStmt") is .Some(ctas) {
         fields(ctas, ["query", "into", "objtype"])?
         let into = child(ctas, "into")?
-        fields(into, ["rel", "onCommit", "skipData"])?
+        fields(into, ["rel", "colNames", "onCommit", "skipData"])?
         if text(ctas, "objtype")? != "OBJECT_TABLE" || text(into, "onCommit")? != "ONCOMMIT_NOOP" { fail NotFound {} }
         let .Object { keys: into_keys, values: into_values } = into.to_value() else { fail NotFound {} }
         into_keys.push("createAs")
@@ -471,7 +506,7 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
     if node.get("IndexStmt") is .Some(index) {
         fields(index, ["idxname", "relation", "accessMethod", "indexParams", "indexIncludingParams", "whereClause", "unique"])?
         let method = text(index, "accessMethod")?
-        if method != "btree" && method != "hash" { fail NotFound {} }
+        if method != "btree" && method != "hash" && method != "gist" { fail NotFound {} }
         let params = child(index, "indexParams")?
         if params.len() == 0 || params.len() > 32 { fail NotFound {} }
         let item = child(params.at(0) ?? fail NotFound {}, "IndexElem")?
@@ -502,6 +537,7 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         let unique = index.get("unique").is_some()
         if !pattern.is_empty() && (unique || lower || !tail.is_empty()) { fail NotFound {} }
         if method == "hash" && (unique || !tail.is_empty() || !include.is_empty() || !pattern.is_empty()) { fail NotFound {} }
+        if method == "gist" && (unique || lower || !tail.is_empty() || !include.is_empty() || !pattern.is_empty() || !predicate.is_empty()) { fail NotFound {} }
         return .Index { method, name: text(index, "idxname") ?? "", table, schema, column, pattern, unique, lower, tail, include, predicate }
     }
     if node.get("DropStmt") is .Some(drop) {

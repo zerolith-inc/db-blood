@@ -115,7 +115,17 @@ def build_strict_crash_record(out_dir, stdout_text, returncode, exit_code, manif
     }
 
 
-def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None):
+def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None, only_filtered=False):
+    if not manifest_names:
+        return {
+            "status": "skipped",
+            "ran_all": False,
+            "blocker": None,
+            "blocked": [],
+            "executed_count": 0,
+            "unexecuted_count": 0,
+            "passed": [],
+        }
     regress_dir = Path(os.environ["ZDB_PG_REGRESS"])
     tbin_dir = Path(os.environ["ZDB_PG_TEST_BIN"])
     src = regress_dir if kind == "regress" else regress_dir.parent / "isolation"
@@ -160,6 +170,28 @@ def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None):
         ]
         res = subprocess.run(cmd, env=env, cwd=out, capture_output=True, text=True, timeout=300)
         return out, res
+
+    if only_filtered:
+        scheduled_names = list(manifest_names)
+        prepended_setup = kind == "regress" and "test_setup" not in scheduled_names
+        if prepended_setup:
+            scheduled_names = ["test_setup", *scheduled_names]
+        only_sched = work_dir / f"{kind}_only.schedule"
+        only_sched.parent.mkdir(parents=True, exist_ok=True)
+        only_sched.write_text("".join(f"test: {n}\n" for n in scheduled_names), encoding="utf-8")
+        full_dir, full_res = invoke([f"--schedule={only_sched}"], f"{kind}_only")
+        if proc is not None and proc.poll() is not None:
+            return build_strict_crash_record(
+                full_dir, full_res.stdout, full_res.returncode, proc.returncode, scheduled_names, kind
+            )
+        checked = man_mod.validate_strict_schedule_output(
+            tool, full_res.stdout, full_res.stderr, full_res.returncode, full_dir, scheduled_names
+        )
+        if prepended_setup:
+            checked["passed"] = [n for n in checked["passed"] if n != "test_setup"]
+            checked["blocked"] = [n for n in checked["blocked"] if n != "test_setup"]
+            checked["executed_count"] = max(0, checked["executed_count"] - 1)
+        return checked
 
     canary_dir, canary_res = invoke([canary], f"{kind}_canary")
     if proc is not None and proc.poll() is not None:
@@ -329,7 +361,43 @@ def empty_report(mode, revision):
     }
 
 
-def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.0, artifacts_dir=None, report=None):
+def filter_manifest_entries(manifest, only_spec):
+    if not only_spec:
+        return manifest
+    tokens = [tok.strip() for tok in only_spec.split(",") if tok.strip()]
+    if not tokens:
+        raise ValueError("--only requires at least one suite name")
+    by_key = {f"{m['kind']}/{m['name']}": m for m in manifest}
+    by_name = {}
+    for m in manifest:
+        by_name.setdefault(m["name"], []).append(m)
+    selected_keys = set()
+    for tok in tokens:
+        if "/" in tok:
+            if tok not in by_key:
+                raise ValueError(f"unknown official suite {tok!r} in --only")
+            selected_keys.add(tok)
+        else:
+            matches = by_name.get(tok)
+            if not matches:
+                raise ValueError(f"unknown official suite {tok!r} in --only")
+            for m in matches:
+                selected_keys.add(f"{m['kind']}/{m['name']}")
+    return [m for m in manifest if f"{m['kind']}/{m['name']}" in selected_keys]
+
+
+def evaluate(
+    executable=None,
+    *,
+    calibrate=False,
+    workers=None,
+    suite_timeout=6.0,
+    artifacts_dir=None,
+    report=None,
+    only=None,
+):
+    if only and calibrate:
+        raise ValueError("--only cannot be combined with --calibrate")
     for key in list(os.environ):
         if key.startswith("PG"):
             del os.environ[key]
@@ -340,7 +408,8 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
     if report is None:
         report = empty_report(mode, revision)
 
-    manifest = man_mod.load_manifest()
+    full_manifest = man_mod.load_manifest()
+    manifest = filter_manifest_entries(full_manifest, only)
     regress_entries = [m for m in manifest if m["kind"] == "regress"]
     isolation_entries = [m for m in manifest if m["kind"] == "isolation"]
     regress_by_name = {e["name"]: e for e in regress_entries}
@@ -494,6 +563,11 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                         del os.environ[key]
 
                 for kind, entries in (("regress", regress_entries), ("isolation", isolation_entries)):
+                    if not entries:
+                        report["strict_harness"][kind] = probe_strict_harness(
+                            kind, {}, [], tmp_root / "strict", only_filtered=bool(only)
+                        )
+                        continue
                     with start_zerolith(resolved_exe, tmp_root / f"strict_{kind}_db", creds_dir) as (
                         s_proc,
                         s_port,
@@ -507,7 +581,12 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                             "pgpass": creds_dir / "pgpass",
                         }
                         res = probe_strict_harness(
-                            kind, target_cfg, [e["name"] for e in entries], tmp_root / "strict", proc=s_proc
+                            kind,
+                            target_cfg,
+                            [e["name"] for e in entries],
+                            tmp_root / "strict",
+                            proc=s_proc,
+                            only_filtered=bool(only),
                         )
                         report["strict_harness"][kind] = res
                         record_strict_crash(res, kind, report["crashes"], proc=s_proc)
@@ -523,80 +602,81 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                 reg_root = tmp_root / "reg_direct"
                 gen = 0
 
-                with ExitStack() as reg_stack:
-                    def boot_regress(reseed):
-                        nonlocal gen
-                        reg_stack.close()
-                        gen += 1
-                        proc, _, dsn = reg_stack.enter_context(
-                            start_zerolith(resolved_exe, reg_root / f"db_{gen}", creds_dir)
-                        )
-                        if reseed:
-                            subprocess.run(
-                                ["psql", "-X", "-q", "-w", "-d", dsn],
-                                input=setup_sql,
-                                env=cand_env,
-                                cwd=reg_build_dir,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=15,
+                if regress_entries:
+                    with ExitStack() as reg_stack:
+                        def boot_regress(reseed):
+                            nonlocal gen
+                            reg_stack.close()
+                            gen += 1
+                            proc, _, dsn = reg_stack.enter_context(
+                                start_zerolith(resolved_exe, reg_root / f"db_{gen}", creds_dir)
                             )
-                        return proc, dsn
+                            if reseed:
+                                subprocess.run(
+                                    ["psql", "-X", "-q", "-w", "-d", dsn],
+                                    input=setup_sql,
+                                    env=cand_env,
+                                    cwd=reg_build_dir,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=15,
+                                )
+                            return proc, dsn
 
-                    proc, dsn = boot_regress(reseed=False)
-                    last_regress_key = None
-                    last_regress_args = None
-                    for entry in regress_entries:
-                        name = entry["name"]
-                        key = f"regress/{name}"
-                        timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
-                            entry, dsn, cand_env, reg_build_dir, regress_dir, isolation_bin, suite_timeout
-                        )
-                        last_regress_key = key
-                        last_regress_args = (entry, raw_bytes, exp_files)
-                        if proc.poll() is not None:
-                            exit_code = proc.returncode
-                            merged[key] = aborted_suite_record(
-                                entry,
-                                "crashed",
-                                raw_bytes,
-                                exp_files,
-                                f"server exited with {exit_code}",
-                                artifacts_dir,
-                                exit_code=exit_code,
+                        proc, dsn = boot_regress(reseed=(regress_entries[0]["name"] != "test_setup"))
+                        last_regress_key = None
+                        last_regress_args = None
+                        for entry in regress_entries:
+                            name = entry["name"]
+                            key = f"regress/{name}"
+                            timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
+                                entry, dsn, cand_env, reg_build_dir, regress_dir, isolation_bin, suite_timeout
                             )
-                            proc, dsn = boot_regress(reseed=True)
-                            last_regress_key = None
-                        else:
-                            merged[key] = finalize_direct_suite(
-                                entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
-                            )
-                            if timed_out:
-                                late_exit = stop_zerolith(proc)
-                                if late_exit is not None:
-                                    merged[key] = aborted_suite_record(
-                                        entry,
-                                        "crashed",
-                                        raw_bytes,
-                                        exp_files,
-                                        f"server exited with {late_exit}",
-                                        artifacts_dir,
-                                        exit_code=late_exit,
-                                    )
+                            last_regress_key = key
+                            last_regress_args = (entry, raw_bytes, exp_files)
+                            if proc.poll() is not None:
+                                exit_code = proc.returncode
+                                merged[key] = aborted_suite_record(
+                                    entry,
+                                    "crashed",
+                                    raw_bytes,
+                                    exp_files,
+                                    f"server exited with {exit_code}",
+                                    artifacts_dir,
+                                    exit_code=exit_code,
+                                )
                                 proc, dsn = boot_regress(reseed=True)
                                 last_regress_key = None
-                    final_exit = stop_zerolith(proc)
-                    if final_exit is not None and last_regress_key is not None:
-                        l_entry, l_bytes, l_exp = last_regress_args
-                        merged[last_regress_key] = aborted_suite_record(
-                            l_entry,
-                            "crashed",
-                            l_bytes,
-                            l_exp,
-                            f"server exited with {final_exit}",
-                            artifacts_dir,
-                            exit_code=final_exit,
-                        )
+                            else:
+                                merged[key] = finalize_direct_suite(
+                                    entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
+                                )
+                                if timed_out:
+                                    late_exit = stop_zerolith(proc)
+                                    if late_exit is not None:
+                                        merged[key] = aborted_suite_record(
+                                            entry,
+                                            "crashed",
+                                            raw_bytes,
+                                            exp_files,
+                                            f"server exited with {late_exit}",
+                                            artifacts_dir,
+                                            exit_code=late_exit,
+                                        )
+                                    proc, dsn = boot_regress(reseed=True)
+                                    last_regress_key = None
+                        final_exit = stop_zerolith(proc)
+                        if final_exit is not None and last_regress_key is not None:
+                            l_entry, l_bytes, l_exp = last_regress_args
+                            merged[last_regress_key] = aborted_suite_record(
+                                l_entry,
+                                "crashed",
+                                l_bytes,
+                                l_exp,
+                                f"server exited with {final_exit}",
+                                artifacts_dir,
+                                exit_code=final_exit,
+                            )
 
                 def run_cand_isolation_shard(shard_id, entries):
                     out = {}
@@ -968,9 +1048,18 @@ def self_test():
         pass
     else:
         raise AssertionError("accepted unresolvable --base-ref")
+    for bad_only in (" , ", "nonexistent_suite_000"):
+        try:
+            filter_manifest_entries(rows, bad_only)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid --only specification {bad_only!r}")
+    if len(filter_manifest_entries(rows, "boolean,isolation/lock-nowait")) != 2:
+        raise AssertionError("--only filtering did not select exact requested suites")
     print(
         f"PostgreSQL official suite harness: {len(rows)} schedule entries, "
-        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 32 negative controls verified."
+        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 34 negative controls verified."
     )
 
 
@@ -994,7 +1083,11 @@ def main(argv=None):
     parser.add_argument("--markdown", type=Path, default=None)
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--suite-timeout", type=float, default=6.0)
+    parser.add_argument("--only", help="Comma-separated suite names or kind/name keys for targeted runs")
     args = parser.parse_args(argv)
+
+    if args.only and (args.check_floor or args.calibrate):
+        raise ValueError("--only cannot be combined with --check-floor or --calibrate")
 
     self_test()
     if args.self_test:
@@ -1021,6 +1114,7 @@ def main(argv=None):
             suite_timeout=args.suite_timeout,
             artifacts_dir=artifacts_dir,
             report=report,
+            only=args.only,
         )
         md = write_outputs(report, json_path, md_path)
         print(md, end="")
