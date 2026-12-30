@@ -173,10 +173,12 @@ priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
 
 priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails { Diagnostic } {
     let (schema, name, mode): (str, str, locks.Mode) = match stmt {
+        .CopyFile { table, schema, input, .. } =>
+            (schema.clone(), table.clone(), if input { .TableRowExclusive } else { .TableAccessShare }),
         .Select { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessShare),
         .Create { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .AddReference { table, schema, .. } => (schema.clone(), table.clone(), .TableShareRowExclusive),
-        .Add { table, schema, .. } | .AlterColumn { table, schema, .. } | .DropTable { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
+        .Add { table, schema, .. } | .AlterColumn { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .Index { table, schema, .. } => (schema.clone(), table.clone(), .TableShare),
         .Merge(schema,table,_) | .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
         .Update { table, schema, .. } | .Copy { table, schema, from: true, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
@@ -191,10 +193,6 @@ priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails
 priv fn check_system_relation(name: str, stmt: parser.Statement, at: parser.Locations) fails { Diagnostic } {
     if !(stmt is .Create { .. }) {
         if catalog.system_relation(name) is .Some(system) {
-            if stmt is .DropTable { .. } {
-                if system is .Index || system is .ReadOnlyView { fail Diagnostic { code: "42809" } }
-                fail Diagnostic { code: "42501" }
-            }
             if system is .Index { fail Diagnostic { code: "42809", position: at.relation } }
             if system is .ReadOnlyView && (stmt is .Delete { .. } || stmt is .Insert { .. }) {
                 fail Diagnostic { code: "55000" }
@@ -331,6 +329,19 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
     }
+    // File access requires the operator login as well as the effective
+    // superuser. Neither SET ROLE nor a restricted grant can confer it.
+    if stmt is .CopyFile { input, .. } && (s.credential.is_some() || s.work.is_some() ||
+        s.actor.is_none() || login_name(s) != "postgres" || current_user(s) != "postgres") {
+        let direction = if input { "from" } else { "to" }
+        let role = if input { "pg_read_server_files" } else { "pg_write_server_files" }
+        fail Diagnostic {
+            code: "42501",
+            message: "permission denied to COPY $direction a file",
+            detail: "Only roles with privileges of the \"$role\" role may COPY $direction a file.",
+            hint: "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.",
+        }
+    }
     let (space, name, mode) = resolve_relation(stmt)?
     if at.update_lock.is_some() { mode = .TableRowShare }
     if space.is_empty() && setting(s, "search_path").is_some() && !(stmt is .Create { temporary: true, .. }) {
@@ -345,7 +356,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         if local && !space.is_empty() { fail Diagnostic { code: "42P16" } }
         temporary = local
         if local && limited(e, s)? { fail Diagnostic { code: "0A000" } }
-    } else if phase != .Execute || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .DropTable { .. } || stmt is .Index { .. } {
+    } else if phase != .Execute || stmt is .CopyFile { .. } || stmt is .Copy { .. } || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .Index { .. } {
         temporary = space.is_empty() && e.temporary_exists(tx, key)?
     }
     // Shared locking scans currently require a predicate or a row limit.
@@ -353,7 +364,6 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         fail Diagnostic { code: "0A000" }
     }
     if !temporary && space.is_empty() { check_system_relation(name, stmt, at)? }
-    if space == "pg_catalog" && stmt is .DropTable { table, .. } { check_system_relation(table, stmt, at)? }
     e.use_temporary(tx, temporary)?
     // Bind already acquired the SELECT relation lock. Avoid a live
     // catalog lookup or a new snapshot while executing that same plan.
@@ -380,9 +390,8 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if !e.reference_relations(tx, child, parent)? { return .None }
         } else if !(stmt is .Create { .. }) {
             if !e.relation_exists(tx, key)? {
-                if stmt is .DropTable { .. } || stmt is .Copy { .. } {
+                if stmt is .Copy { .. } {
                     e.cancel_relation(tx, key, mode)?
-                    if stmt is .DropTable { missing_ok: true, .. } { return .Some(.Command(if stmt is .DropTable { view: true, .. } { "DROP VIEW" } else { "DROP TABLE" })) }
                     if space != "" && space != "public" && space != "pg_catalog" && space != "information_schema" &&
                         !e.relation_exists(tx, catalog.schema_key(space)?)? { fail Diagnostic { code: "3F000" } }
                 }
@@ -396,15 +405,15 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         if !schema_exists(mut e, tx, space)? { fail Diagnostic { code: "3F000", position: at.relation } }
         if missing_ok && e.get(tx, key)?.is_some() {
             e.end_statement(tx)?
-            if permits_notice(s) { results.push(.Warning(.RelationExists)) }
+            if permits_notice(s) { results.push(.Warning(.RelationExists(local_name(name)))) }
             return .Some(.Command("CREATE TABLE"))
         }
     }
-    if (stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .AddReference { .. } || stmt is .Index { .. } || stmt is .DropTable { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
+    if (stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .AddReference { .. } || stmt is .Index { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
     let output = try {
         dispatch(mut e, s, now, name, key, stmt, at, temporary, path, phase, mut binding, mut params, mut fetch, mut command_started, mut refs)?
     } catch {
-        Diagnostic { code, schema, table, column, datatype, constraint, position } => {
+        Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position } => {
             if schema == "public" && code != "23503" && code != "23001" {
                 let (owner, relation) = relation_parts(table)
                 table = relation
@@ -415,7 +424,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
                 let .Some(ns) = temporary_namespace(mut e, tx)? else { fail catalog.Error.Corrupt }
                 schema = "pg_temp_$ns"
             }
-            fail Diagnostic { code, schema, table, column, datatype, constraint, position }
+            fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position }
         },
         _ => ?,
     }
@@ -434,8 +443,11 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let tx = s.tx
     let origins = s.origins
+    params.runtime = s.runtime.clone()
     params.role = current_user(s)
     params.time_zone = session_zone(s)
+    params.date_style = date_style(s)
+    params.interval_style = s.interval_style()
     if stmt is .Create { columns, constraints, reference, rules, on_commit, .. } {
         if !temporary && on_commit != "ONCOMMIT_NOOP" { fail Diagnostic { code: "42P16" } }
         if on_commit == "ONCOMMIT_DROP" || on_commit == "ONCOMMIT_DELETE_ROWS" {
@@ -449,8 +461,14 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             store_authorization(mut e, tx, state)?
         }
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
+        let materialized: Option<Vec<Record>> = .None
         if stmt is .Create { view: .Some(view), .. } {
             define_view(mut e,s,mut definition,view)?
+            if view.materialize {
+                materialized = .Some(view_rows(mut e,tx,definition,.All,.{})?.0)
+                definition.view = ""
+                definition.slots = []
+            }
         }
         let primary: Option<u64> = .None
         for i in 0..columns.len() {
@@ -467,7 +485,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         let known = column_names(definition)
         for col in columns {
             append_column(mut definition, col, mut known)?
-            settle_default(mut definition.columns[definition.columns.len()-1], params.time_zone)?
+            settle_default(mut definition.columns[definition.columns.len()-1], params.time_zone, params.date_style, params.interval_style)?
         }
         // Resolve after all columns, including forward references. A primary
         // key subsumes UNIQUE on the same column regardless of source order.
@@ -479,8 +497,10 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             definition.columns[i].required = true
             primary = .Some(i)
         }
-        for field in definition.columns {
-            if field.serial && (temporary || !field.primary) { fail Diagnostic { code: "0A000" } }
+        if temporary {
+            for field in definition.columns {
+                if field.serial && e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
+            }
         }
         let uniques: Vec<catalog.Index> = []
         for rule in constraints {
@@ -548,16 +568,39 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             let _ = reserve_constraint(mut e, tx, definition, index_oid, idx.column, owner, oid + offset, idx.name, .Some(idx.clone()))?
             offset += 1
         }
+        if temporary {
+            for pos in 0..definition.columns.len() {
+                if definition.columns[pos].serial || !definition.columns[pos].identity.is_empty() {
+                    e.create_serial(tx, sequence_key(definition, oid, pos))?
+                }
+            }
+        }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
+        if materialized is .Some(data) {
+            if !data.is_empty() {
+                let id = e.reserve_range(tx,catalog.counter(oid),data.len())? ?? fail Diagnostic { code: "54000" }
+                let object = Identity { branch: s.branch_id() ?? fail Diagnostic { code: "XX000" }, oid }
+                let bound = StoredExpressions {}
+                for row in data {
+                    check_time(e.deadline())?
+                    id += 1
+                    stage_insert(mut e,tx,definition,object,[],.{ id, values: row.values.clone() },mut refs,mut bound)?
+                }
+            }
+            return .Command("SELECT ${data.len()}")
+        }
         return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
     let schema = cached_schema(mut e, tx, name, key, relation_position(stmt, at), mut params.decoded)?
-    if stmt is .DropTable { view, .. } {
-        if view == schema.view.is_empty() { fail Diagnostic { code: "42809" } }
-    } else if stmt is .Copy { .. } {
+    if stmt is .CopyFile { input, columns, path: file, .. } {
+        if !schema.view.is_empty() { fail Diagnostic { code: "0A000" } }
+        return copy_file(mut e,s,now,schema,columns,file,input,mut params,mut fetch,mut refs)?
+    }
+    if stmt is .Copy { .. } {
         if !schema.view.is_empty() { fail Diagnostic { code: "42809" } }
         return copy_table(mut e, s, now, schema, stmt, at, mut params, mut fetch, mut command_started, mut refs)?
-    } else if !schema.view.is_empty() && (!(stmt is .Select { .. }) || at.update_lock.is_some()) { fail Diagnostic { code: "0A000" } }
+    }
+    if !schema.view.is_empty() && (!(stmt is .Select { .. }) || at.update_lock.is_some()) { fail Diagnostic { code: "0A000" } }
     if stmt is .Merge(space,_,node) {
         command_started = !analyzing(phase)
         return merge_rows(mut e,s,now,schema,node,space.is_empty(),at,analyzing(phase),mut params,mut fetch,mut refs)?
@@ -571,26 +614,16 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         _ => ("owner", false, false, false),
     }
     let access = row_access(mut e, s, schema, action, select, unqualified, at.relation, update)?
-    if stmt is .DropTable { .. } || stmt is .AlterColumn { .. } {
+    if stmt is .AlterColumn { field, action, .. } {
         if !temporary {
-            for event in s.settings.refs.pending {
-                let owner = match event { .Child { table, .. } | .Unique { table, .. } => table.clone(), .Parent { parent, .. } => parent.clone() }
-                if owner == schema.name { fail Diagnostic { code: "55006" } }
-            }
-        }
-        if stmt is .AlterColumn { field, action, .. } {
-            if !temporary && (action is .Drop(_) || action is .Type(_, _)) {
+            check_pending_references(s, name)?
+            if action is .Drop(_) || action is .Type(_, _) {
                 let slot = attribute_number(schema, column(schema,field,0)?)
                 check_views(mut e,tx,schema,.Some(slot),action is .Drop(true),action is .Type(_,_))?
             }
-            alter_column(mut e, tx, now, mut schema, field, action, params.time_zone)?
-            return .Command("ALTER TABLE")
         }
-        if temporary { put(mut e, tx, catalog.temporary_action(name)?, .None)? }
-        if !temporary && schema.view.is_empty() { check_views(mut e, tx, schema, .None, false, false)? }
-        let result = drop_table(mut e, tx, schema)?
-        if !schema.view.is_empty() { return .Command("DROP VIEW") }
-        return result
+        alter_column(mut e, tx, now, mut schema, field, action, params.time_zone, params.date_style, params.interval_style)?
+        return .Command("ALTER TABLE")
     }
     let joined: Option<WriteJoin> = .None
     let from: Option<std.json.Value> = match stmt {
@@ -663,12 +696,19 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             .Command("ALTER TABLE")
         },
         .Add { column: col, .. } => {
+            if col.serial && e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
             let known = column_names(schema)
             append_column(mut schema, col, mut known)?
-            settle_default(mut schema.columns[schema.columns.len()-1], params.time_zone)?
+            settle_default(mut schema.columns[schema.columns.len()-1], params.time_zone, params.date_style, params.interval_style)?
             validate_expressions(schema)?
-            if !col.default_expr.is_empty() { populate_default(mut e, tx, schema)? }
-            if col.required && col.default_expr.is_empty() && !records(mut e, tx, schema, .All, .Heap)?.is_empty() {
+            if col.serial {
+                let table_oid = object_id(mut e, tx, schema.name)?
+                e.create_serial(tx, sequence_key(schema, table_oid, schema.columns.len() - 1))?
+            }
+            let populated = !col.default_expr.is_empty() || col.serial
+            let rows = if populated { populate_default(mut e, tx, now, schema, params)? }
+                else { records(mut e, tx, schema, .All, .Heap)? }
+            if col.required && !populated && !rows.is_empty() {
                 fail Diagnostic { code: "23502", schema: "public", table: name.clone(), column: col.name.clone() }
             }
             let owner = reserve_table_definition(mut e, tx, schema, .None)?
@@ -678,7 +718,17 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 schema.columns[pos].not_null_oid = if col.primary { oid + 1 } else { oid }
                 if col.primary {
                     schema.columns[pos].primary_oid = oid + 2
-                    let _ = reserve_constraint(mut e, tx, schema, oid, pos, owner, oid + 2)?
+                    let constraint = reserve_constraint(mut e, tx, schema, oid, pos, owner, oid + 2, col.primary_name)?
+                    let item = WriteIndex { oid, index: .{ name: constraint.clone(), column: pos }, primary: true }
+                    let seen: Set<Vec<u8>> = Set.new()
+                    let bound = StoredExpressions {}
+                    for row in rows {
+                        check_time(e.deadline())?
+                        if uniqueness_key(schema, item, row, mut bound)? is .Some(entry) && !seen.insert(entry) {
+                            fail Diagnostic { code: "23505", schema: "public", table: schema.name.clone(), constraint }
+                        }
+                        index_row(mut e, tx, schema, [item.clone()], row, true, mut bound)?
+                    }
                 }
             }
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
@@ -750,4 +800,121 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         .Delete { predicate, excluded, returning, .. } => modify(mut e, tx, now, schema, access, joined, plan, predicate, excluded, .None, [], returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
         _ => fail Diagnostic { code: "0A000" },
     }
+}
+
+priv fn check_buffer_limit(value: str) fails { Diagnostic } {
+    let scale = 1024u64
+    let number = value.clone()
+    for (suffix, bytes) in [("kB", 1024u64), ("MB", 1048576u64), ("GB", 1073741824u64), ("B", 1u64)] {
+        if value.ends_with(suffix) {
+            number = value[..value.len()-suffix.len()].clone()
+            scale = bytes
+            break
+        }
+    }
+    let size = std.num.parse_f64(number.trim()) ?? fail Diagnostic { code: "22023" }
+    let bytes = size * scale.to_f64()
+    if bytes != 0.0 && !(bytes >= 131072.0 && bytes <= 17179869184.0) { fail Diagnostic { code: "22023" } }
+}
+
+priv fn maintenance_options(cmd: parser.Maintenance) -> (bool, bool) fails { Diagnostic } {
+    let analyze = !cmd.vacuum
+    let full = false
+    let toast = true
+    let disable_skip = false
+    let parallel = false
+    let buffer = false
+    let only_stats = false
+    let skip_locked = false
+    let freeze = false
+    let skip_stats = false
+    for (key, arg, integer) in cmd.options {
+        if key == "buffer_usage_limit" {
+            check_buffer_limit(arg ?? fail Diagnostic { code: "42601" })?
+            buffer = true
+            continue
+        }
+        if !cmd.vacuum && key != "verbose" && key != "skip_locked" { fail Diagnostic { code: "42601" } }
+        if key == "parallel" {
+            if !integer { fail Diagnostic { code: "42601" } }
+            let workers = std.num.parse_u64(arg ?? "") ?? fail Diagnostic { code: "42601" }
+            if workers > 1024 { fail Diagnostic { code: "42601" } }
+            parallel = workers > 0
+            continue
+        }
+        let enabled = match std.text.ascii_lower_str(arg ?? "true") {
+            "auto" if key == "index_cleanup" => continue,
+            "true" | "on" => true, "false" | "off" => false,
+            "1" if integer => true, "0" if integer => false,
+            _ => fail Diagnostic { code: "42601" },
+        }
+        match key {
+            "full" => full = enabled,
+            "analyze" | "analyse" => analyze = enabled,
+            "process_toast" => toast = enabled,
+            "disable_page_skipping" => disable_skip = enabled,
+            "only_database_stats" => only_stats = enabled,
+            "skip_locked" => skip_locked = enabled,
+            "freeze" => freeze = enabled,
+            "skip_database_stats" => skip_stats = enabled,
+            "verbose" | "index_cleanup" | "truncate" | "process_main" => {},
+            _ => fail Diagnostic { code: "42601" },
+        }
+    }
+    if full && (!toast || disable_skip || parallel || (buffer && !analyze)) { fail Diagnostic { code: "0A000" } }
+    if only_stats && (!cmd.targets.is_empty() || full || analyze || freeze || skip_locked || disable_skip || skip_stats) { fail Diagnostic { code: "0A000" } }
+    if !analyze {
+        for target in cmd.targets { if !target.columns.is_empty() { fail Diagnostic { code: "0A000" } } }
+    }
+    (full, skip_locked)
+}
+
+// Immutable runs need no heap maintenance. Resolve and lock named inputs
+// before validating column lists, skipping relations without MAINTAIN.
+priv fn maintain(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.Maintenance, multi: bool)
+    -> Output needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let (full, skip_locked) = maintenance_options(cmd)?
+    if cmd.vacuum && (s.state != .Idle || multi) { fail Diagnostic { code: "25001", message: "VACUUM cannot run inside a transaction block" } }
+    if !e.resume_write(tx)? { e.start_at(tx, now)? }
+    let state = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
+    let user = current_user(s)
+    for target in cmd.targets {
+        e.use_temporary(tx, false)?
+        let (name, temporary) = utility_name(mut e, s, target.schema, target.table)?
+        let (space, _) = relation_parts(name)
+        if !temporary {
+            if (target.schema.is_empty() || space == "pg_catalog") && catalog.system_relation(target.table).is_some() { continue }
+            if !schema_exists(mut e, tx, space)? { fail Diagnostic { code: "3F000" } }
+            if !catalog.allowed(state, user, true, space, "usage") {
+                fail Diagnostic { code: if target.schema.is_empty() { "42P01" } else { "42501" } }
+            }
+        }
+        let key = catalog.table_key(name)?
+        e.use_temporary(tx, temporary)?
+        if !e.relation_exists(tx, key)? { fail Diagnostic { code: "42P01" } }
+        if !temporary && !catalog.allowed(state, user, false, name, "maintain") { continue }
+        if !temporary && !(s.target is .Historical(_, _)) {
+            let mode = if full { locks.Mode.TableAccessExclusive } else { locks.Mode.TableShareUpdateExclusive }
+            if skip_locked {
+                e.end_statement(tx)?
+                let locked = e.relation(tx, key, mode)?
+                if !locked { e.cancel_relation(tx, key, mode)? }
+                e.start_at(tx, now)?
+                if !locked { continue }
+            } else { e.reference_lock(tx, key, mode)? }
+        }
+        let .Some(bytes) = if temporary || s.target is .Historical(_, _) { e.get(tx, key)? }
+            else { e.reference_value(tx, key)? } else { fail Diagnostic { code: "42P01" } }
+        if bytes.is_empty() { continue }
+        let table = catalog.decode(bytes)?
+        if !table.view.is_empty() { continue }
+        let seen: Set<str> = Set.new()
+        for field in target.columns {
+            let _ = column(table, field, 0)?
+            if !seen.insert(field.clone()) { fail Diagnostic { code: "42701" } }
+        }
+    }
+    e.end_statement(tx)?
+    .Command(if cmd.vacuum { "VACUUM" } else { "ANALYZE" })
 }

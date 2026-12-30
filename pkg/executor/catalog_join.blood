@@ -101,6 +101,12 @@ priv fn right_filter(expr: Scalar, split: u64, width: u64, mut tests: Scalar) {
 
 priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, on: Option<std.json.Value>,
     outer: bool, where_terms: Option<Scalar> = .None, preserve_right: bool = false, using_pairs: Vec<(u64, u64)> = []) -> CatalogRows fails { NotFound, Diagnostic } {
+    let effects = ScalarEffects {}
+    catalog_join_with(mut effects, data, left, right, on, outer, where_terms, preserve_right, using_pairs)?
+}
+
+priv fn catalog_join_with(mut effects: ScalarEffects, data: CatalogData, left: CatalogRows, right: CatalogRows, on: Option<std.json.Value>,
+    outer: bool, where_terms: Option<Scalar> = .None, preserve_right: bool = false, using_pairs: Vec<(u64, u64)> = []) -> CatalogRows fails { NotFound, Diagnostic } {
     let result = CatalogRows { columns: left.columns.clone() }
     for col in right.columns { result.columns.push(col.clone()) }
     let predicate: Option<Scalar> = .None
@@ -124,7 +130,7 @@ priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, o
     let matched_right: Set<u64> = Set.new()
     for i in 0..right.rows.len() {
         let row = right.rows[i]
-        if !tests.args.is_empty() && catalog_eval(data, right.columns, row, tests)? != .Some("t") { continue }
+        if !tests.args.is_empty() && eval_target(mut effects, data, right.columns, row, tests)? != .Some("t") { continue }
         add_candidate(mut index, i, row, right.columns, true)?
     }
     if !index.all.is_empty() && left.rows.len() > 100000 / index.all.len() { fail Diagnostic { code: "54000" } }
@@ -137,7 +143,7 @@ priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, o
         for i in matches {
             let row = a.clone()
             for x in right.rows[i] { row.push(x.clone()) }
-            if predicate is .Some(expr) && catalog_eval(data, result.columns, row, expr)? != .Some("t") { continue }
+            if predicate is .Some(expr) && eval_target(mut effects, data, result.columns, row, expr)? != .Some("t") { continue }
             result.rows.push(move row)
             if preserve_right { let _ = matched_right.insert(i) }
             matched = true
@@ -206,8 +212,8 @@ priv fn using_join(data: CatalogData, left: CatalogRows, right: CatalogRows, nam
 
 // Bind the correlated result even for an empty left input. RIGHT and FULL
 // joins may use LATERAL syntax, but cannot reference the left input.
-priv fn lateral_select(data: CatalogData, move left: CatalogRows, derived: std.json.Value, condition: Option<std.json.Value>,
-    keep_left: bool, keep_right: bool, mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
+priv fn lateral_select(mut effects: ScalarEffects, data: CatalogData, move left: CatalogRows, derived: std.json.Value, condition: Option<std.json.Value>,
+    keep_left: bool, keep_right: bool, mut aliases: Set<str>, demand: Option<u64> = .None) -> CatalogRows fails { NotFound, Diagnostic } {
     parser.value_fields(derived, ["subquery", "alias", "lateral"])?
     let spec = derived.get("alias")?
     let alias = attribute(spec, "aliasname")?
@@ -220,24 +226,95 @@ priv fn lateral_select(data: CatalogData, move left: CatalogRows, derived: std.j
         for expr in bound.bindings {
             if lateral_reference(expr) is .Some(position) { fail Diagnostic { code: "42P10", position } }
         }
-        let right = catalog_select(data, query, [], [], true)?
+        let right = catalog_select_with(mut effects, data, query, [], [], true, false, false, if demand == .Some(0) { .Some(0) } else { .None })?
+        flatten_catalog_settings(mut effects.settings, mut right)
         right.columns = bound.columns.clone()
-        return catalog_join(data, left, right, condition, keep_left, .None, true)?
+        return catalog_join_with(mut effects, data, left, right, condition, keep_left, .None, true)?
     }
     let result = CatalogRows { columns: left.columns.clone() }
     for col in bound.columns { result.columns.push(col.clone()) }
     let filter: Option<Scalar> = .None
-    if condition is .Some(qualifier) { filter = .Some(catalog_truth(catalog_expr(data, result.columns, qualifier)?)?) }
+    let pairs: Vec<(u64, u64)> = []
+    if condition is .Some(qualifier) {
+        let pred = catalog_truth(catalog_expr(data, result.columns, qualifier)?)?
+        let raw_pairs: Vec<(u64, u64)> = []
+        join_equalities(pred, left.columns.len(), result.columns.len(), mut raw_pairs)
+        for (lx, ry) in raw_pairs {
+            let loid = result.columns[lx].field.oid
+            let roid = result.columns[left.columns.len() + ry].field.oid
+            if loid == roid && (!numeric_type(loid) || catalog_integer(loid)) {
+                pairs.push((lx, ry))
+            }
+        }
+        filter = .Some(move pred)
+    }
+    if demand == .Some(0) { return result }
+    let const_limit = ((try query.get("limitCount")) is .Err(_) || (try { query.get("limitCount")?.get("A_Const")? }) is .Ok(_)) &&
+        ((try query.get("limitOffset")) is .Err(_) || (try { query.get("limitOffset")?.get("A_Const")? }) is .Ok(_))
+    let volatile = json_mentions_set_config(query) ||
+        (for b in bound.bindings { if has_sublink_or_volatile(b) { break true } } else { false })
+    let (lat_cacheable, lat_slots) = sublink_outer_slots(!volatile && bound.bind_simple && const_limit, bound.bindings, bound.inner_width)
+    let lat_id = if lat_cacheable { std.sync.next_unique_id() } else { 0u64 }
+    let lat_rows_cache: Map<Vec<u8>, Vec<Vec<Option<str>>>> = Map.new()
+    let lat_idx_cache: Map<Vec<u8>, Map<Vec<u8>, Vec<u64>>> = Map.new()
     for row in left.rows {
-        let output = catalog_nested(data, query, left.columns, row)?
+        if demand is .Some(bound_rows) && result.rows.len() >= bound_rows { break }
         let found = false
-        for suffix in output.rows {
-            let tuple = row.clone()
-            for value in suffix { tuple.push(value.clone()) }
-            if filter is .Some(qualifier) && catalog_eval(data, result.columns, tuple, qualifier)? != .Some("t") { continue }
-            found = true
-            result.rows.push(move tuple)
-            if result.rows.len() > 100000 { fail Diagnostic { code: "54000" } }
+        if lat_cacheable && sublink_cache_key(lat_id, lat_slots, row) is .Some(ckey) {
+            if lat_rows_cache.get_view(ckey).is_none() {
+                let fresh = catalog_nested_with(mut effects, data, query, left.columns, row)?
+                flatten_catalog_settings(mut effects.settings, mut fresh)
+                if !pairs.is_empty() {
+                    let idx_map: Map<Vec<u8>, Vec<u64>> = Map.new()
+                    for s_idx in 0..fresh.rows.len() {
+                        if join_key(fresh.rows[s_idx], bound.columns, pairs, true)? is .Some(jkey) {
+                            idx_map.push_entry(move jkey, s_idx)
+                        }
+                    }
+                    lat_idx_cache.insert(ckey.clone(), move idx_map)
+                }
+                lat_rows_cache.insert(ckey.clone(), move fresh.rows)
+            }
+            if lat_rows_cache.get_view(ckey) is .Some(cached_rows) {
+                if !pairs.is_empty() {
+                    let hits: Vec<u64> = if join_key(row, left.columns, pairs, false)? is .Some(jkey) &&
+                        lat_idx_cache.get_view(ckey) is .Some(imap) {
+                        imap.get_cloned(jkey) ?? []
+                    } else { [] }
+                    for s_idx in hits {
+                        let tuple = row.clone()
+                        for value in cached_rows[s_idx] { tuple.push(value.clone()) }
+                        if filter is .Some(qualifier) && eval_target(mut effects, data, result.columns, tuple, qualifier)? != .Some("t") { continue }
+                        found = true
+                        result.rows.push(move tuple)
+                        if result.rows.len() > 100000 { fail Diagnostic { code: "54000" } }
+                        if demand is .Some(bound_rows) && result.rows.len() >= bound_rows { break }
+                    }
+                } else {
+                    for suffix in cached_rows {
+                        let tuple = row.clone()
+                        for value in suffix { tuple.push(value.clone()) }
+                        if filter is .Some(qualifier) && eval_target(mut effects, data, result.columns, tuple, qualifier)? != .Some("t") { continue }
+                        found = true
+                        result.rows.push(move tuple)
+                        if result.rows.len() > 100000 { fail Diagnostic { code: "54000" } }
+                        if demand is .Some(bound_rows) && result.rows.len() >= bound_rows { break }
+                    }
+                }
+            }
+        } else {
+            let output = catalog_nested_with(mut effects, data, query, left.columns, row)?
+            flatten_catalog_settings(mut effects.settings, mut output)
+            for suffix in output.rows {
+                if !pairs.is_empty() && join_key(row, left.columns, pairs, false)? != join_key(suffix, bound.columns, pairs, true)? { continue }
+                let tuple = row.clone()
+                for value in suffix { tuple.push(value.clone()) }
+                if filter is .Some(qualifier) && eval_target(mut effects, data, result.columns, tuple, qualifier)? != .Some("t") { continue }
+                found = true
+                result.rows.push(move tuple)
+                if result.rows.len() > 100000 { fail Diagnostic { code: "54000" } }
+                if demand is .Some(bound_rows) && result.rows.len() >= bound_rows { break }
+            }
         }
         if !found && keep_left {
             let tuple = row.clone()

@@ -1,7 +1,7 @@
 namespace parser
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Name, Serial, Int4, Bigint, Text, Bytea, Boolean, Varchar(u32) }
+pub enum Kind { Name, Int4, Bigint, Text, Bytea, Boolean, Varchar(u32) }
 
 @derive(Eq, Show)
 pub enum ColumnChange { Drop(bool), Type(Column, str), Rename(str), Required(bool), AddRule(Rule), Validate, DropRule { missing_ok: bool, cascade: bool }, AddKey(TableKey), Default(str) }
@@ -10,11 +10,11 @@ pub enum ColumnChange { Drop(bool), Type(Column, str), Rename(str), Required(boo
 pub struct Rule { name: str, column: str, raw: str, valid: bool }
 
 @derive(Eq, Show)
-pub struct View { schema: str, table: str, targets: Vec<ResultTarget>, position: i32 }
+pub struct View { materialize: bool = false, schema: str, table: str, targets: Vec<ResultTarget>, position: i32 }
 
 // An array column describes its elements in the type fields.
 @derive(Eq, Show)
-pub struct Column { array: bool = false, stored_oid: u32 = 0, precision: i64 = -1, collation: str = "", numeric: Option<i64> = .None, primary_name: str = "", default_expr: str = "", generated: str = "", identity: str = "", name: str, kind: Kind, primary: bool = false, required: bool = false }
+pub struct Column { serial: bool = false, array: bool = false, stored_oid: u32 = 0, precision: i64 = -1, collation: str = "", numeric: Option<i64> = .None, primary_name: str = "", default_expr: str = "", generated: str = "", identity: str = "", name: str, kind: Kind, primary: bool = false, required: bool = false }
 
 @derive(Eq, Show)
 pub struct TableKey { deferrable: bool = false, deferred: bool = false, tail: Vec<str> = [], nulls_equal: bool = false, column: str, primary: bool, position: i32, name: str = "" }
@@ -30,7 +30,7 @@ pub struct Reference {
 pub enum Literal { Expression(str), CurrentUser, Default, Parameter(u64), Null, Boolean(bool), Integer(i64), WideInteger(str), Decimal(str), String(str) }
 
 @derive(Copy, Eq, Show)
-pub enum Operator { Equal, AtLeast, IsNull, IsNotNull, In }
+pub enum Operator { Equal, NotEqual, Less, AtMost, Greater, AtLeast, IsNull, IsNotNull, In }
 
 @derive(Eq, Show)
 pub struct Qualifier { schema: str = "", table: str = "" }
@@ -63,6 +63,7 @@ pub enum ResultTarget { Star, AllOf(Qualifier, i32), Column(ColumnRef) }
 
 @derive(Eq, Show)
 pub enum Statement {
+    CopyFile { table: str, schema: str, columns: Vec<str>, path: str, input: bool }
     Merge(str,str,std.json.Value)
     SequenceDdl(str, str, str, std.json.Value)
     SequenceCall(str, str, str, i64, bool)
@@ -78,8 +79,8 @@ pub enum Statement {
     Constraints(bool)
     CreateSchema { name: str, missing_ok: bool }
     Index { lower: bool = false, tail: Vec<str> = [], include: Vec<str> = [], predicate: str = "", name: str, table: str, schema: str = "", column: str, pattern: str = "", unique: bool = false }
-    DropIndex(str)
-    DropTable { view: bool = false, table: str, schema: str, missing_ok: bool, cascade: bool = false }
+    Drop(DropCommand)
+    Maintenance(Maintenance)
     // The keyword only selects the command tag. Any relation can be named.
     Rename { keyword: str, table: str, schema: str, to: str, missing_ok: bool }
     RenameSchema(str, str)
@@ -316,16 +317,7 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
             return .SequenceDdl(tag.clone(), schema, name, cmd.to_value())
         }
     }
-    if node.get("DropStmt") is .Some(cmd) && text(cmd,"removeType")? == "OBJECT_SEQUENCE" {
-        let names = child(child(one(child(cmd,"objects")?)?,"List")?,"items")?
-        if names.len() < 1 || names.len() > 2 { fail NotFound {} }
-        let space = if names.len() == 2 { field_name(names,0)? } else { "" }
-        return .SequenceDdl("DROP SEQUENCE",space,field_name(names,names.len()-1)?,cmd.to_value())
-    }
     if node.get("CreateDomainStmt") is .Some(create) { return .ChangeDomain(true,create.to_value()) }
-    if node.get("DropStmt") is .Some(drop) && text(drop,"removeType")? == "OBJECT_DOMAIN" {
-        return .ChangeDomain(false,drop.to_value())
-    }
     if node.get("CreateSchemaStmt") is .Some(create) {
         fields(create, ["schemaname", "if_not_exists"])?
         return .CreateSchema { name: text(create, "schemaname")?,
@@ -347,7 +339,7 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
         let local = setting.get("is_local") is .Some(flag) && flag.as_bool() == .Some(true)
         let name = std.text.ascii_lower_str(text(setting, "name")?.clone())
         match name {
-            "role" | "session_authorization" | "search_path" | "default_transaction_isolation" | "transaction_isolation" | "application_name" | "client_min_messages" | "standard_conforming_strings" | "intervalstyle" | "timezone" => {},
+            "role" | "session_authorization" | "search_path" | "default_transaction_isolation" | "transaction_isolation" | "application_name" | "client_min_messages" | "standard_conforming_strings" | "datestyle" | "intervalstyle" | "timezone" => {},
             _ => fail NotFound {},
         }
         let kind = text(setting, "kind")?
@@ -355,12 +347,21 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
             return .Set { name, value: .None, local, reset: kind == "VAR_RESET" }
         }
         if kind != "VAR_SET_VALUE" { fail NotFound {} }
-        if name == "search_path" {
+        if name == "search_path" || name == "datestyle" {
             let path = ""
             let args = child(setting, "args")?
             let items = args.elems()
             while items.next(args) is .Some(item) {
                 let .String(part) = literal(item)? else { fail NotFound {} }
+                if name == "datestyle" {
+                    if !path.is_empty() { path = "$path, " }
+                    let arg = match part {
+                        "postgres" => "Postgres", "german" => "German", "iso" => "ISO", "sql" => "SQL",
+                        "mdy" => "MDY", "dmy" => "DMY", "ymd" => "YMD", _ => part.clone(),
+                    }
+                    path = "$path$arg"
+                    continue
+                }
                 if part.contains(",") || part.contains("\"") { fail NotFound {} }
                 if !path.is_empty() { path = "$path, " }
                 path = if part == "$$user" { "${path}\"$$user\"" } else { "$path$part" }
@@ -429,7 +430,10 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
         for i in 0..list.len() { tables.push(relation(child(list.at(i) ?? fail NotFound {}, "RangeVar")?, mut at)?) }
         return .Truncate { tables, cascade: text(cmd, "behavior")? == "DROP_CASCADE" }
     }
-    if node.get("CopyStmt") is .Some(cmd) { return copy_rows(cmd, mut at)? }
+    if node.get("CopyStmt") is .Some(cmd) {
+        if cmd.get("filename").is_some() { return copy_file_stmt(cmd, mut at)? }
+        return copy_rows(cmd, mut at)?
+    }
     if node.get("DeleteStmt") is .Some(del) {
         fields(del, ["relation", "whereClause", "returningClause", "usingClause"])?
         let source: Option<std.json.Value> = if del.get("usingClause").is_some() { .Some(del.to_value()) } else { .None }
@@ -463,7 +467,8 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
             if list.len() != 1 { fail NotFound {} }
             let (schema, table) = relation(child(update, "relation")?, mut at)?
             return .Update { table, schema, column: text(target, "name")?, source: .Some(update.to_value()),
-                value: .Null, predicate: .None, returning: returning_targets(update,mut at)? }
+                value: if arg.get("SetToDefault").is_some() { .Default } else { .Null },
+                predicate: .None, returning: returning_targets(update,mut at)? }
         }
         let (value, offset) = if arg.get("SQLValueFunction") is .Some(fncall) && text(fncall, "op")? == "SVFOP_CURRENT_USER" {
             (Literal.CurrentUser, location(fncall))
@@ -473,6 +478,8 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
             (Literal.Expression(arg.encode()), location(expr))
         } else if arg.get("ColumnRef") is .Some(source) {
             (Literal.Expression(arg.encode()), location(source))
+        } else if runtime_value(arg) is .Some(start) {
+            (Literal.Expression(arg.encode()), start)
         } else if constant_cast(arg) is .Some(start) {
             (Literal.Expression(arg.encode()), start)
         } else if arg.get("SetToDefault") is .Some(def) { (Literal.Default, location(def)) }
@@ -482,7 +489,9 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
         for i in 1..list.len() {
             let item = child(list.at(i) ?? fail NotFound {}, "ResTarget")?
             fields(item, ["name", "val", "location"])?
-            let (operand_value, pos) = operand(child(item, "val")?, mut at)?
+            let raw = child(item, "val")?
+            let (operand_value, pos) = if raw.get("SetToDefault") is .Some(def) { (Literal.Default, location(def)) }
+                else { operand(raw, mut at)? }
             extra.push((text(item, "name")?, operand_value, location(item), pos))
         }
         let (schema, table) = relation(child(update, "relation")?, mut at)?

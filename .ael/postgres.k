@@ -100,7 +100,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("formal/extended_process.py", purpose = "Compare exec_params command tags, typed rows, source identities, errors and transaction states on the local SQL subset."),
         impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, cancel lock waits in explicit and implicit transactions under descriptor pressure with queued startups and a paused event loop, race holder commit against libpq cancellation on ordinary and reserved connections, check ordinary logins after capacity returns, release locks on truncated input, drain accepted work after a half-close, and use libpq to verify each restart. Check COMMIT before a fatal error and EOF against PostgreSQL and recover the row after a local clock rollback."),
         impl.file("formal/postgres/rollback_clock.c", purpose = "Roll back only the tested server's wall clock after its WAL append, leaving monotonic time and the host clock alone."),
-        impl.file("pkg/executor/drop_index_tests.blood", purpose = "Replay PostgreSQL 18.7 DROP INDEX tags, SQLSTATE, identity replacement and concurrent name resolution. Reject unsupported DropStmt clauses."),
+        impl.file("pkg/executor/drop_index_tests.blood", purpose = "Replay PostgreSQL 18.7 DROP INDEX tags, SQLSTATE, multi-target lists, CASCADE, IF EXISTS, identity replacement and concurrent name resolution."),
         impl.file("pkg/executor/origin_tests.blood", purpose = "Check source table OIDs and column numbers against regclass after ALTER, rollback and restart."),
         impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
@@ -119,6 +119,9 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/executor/retention_tests.blood", purpose = "Recover a multi-statement transaction whose encoded UPDATE exceeds sixteen MiB."),
         impl.file("pkg/executor/diagnostic_tests.blood", purpose = "Compare error priority, SQLSTATE and one-based character position across multibyte Query batches."),
         impl.file("pkg/executor/integer_tests.blood", purpose = "Check the SQLSTATE and value of signed, separated and nondecimal bigint input."),
+        impl.file("pkg/executor/input_validation_tests.blood", purpose = "Check PostgreSQL 18 non-decimal and underscore-separated numeric tokens, pg_input_is_valid, pg_input_error_info, format() and scalar casts."),
+        impl.file("pkg/executor/settings_tests.blood", purpose = "Check startup GUC defaults, set_config and current_setting across extended execution, local overrides and rollback."),
+        impl.file("pkg/executor/recursive_cte_tests.blood", purpose = "Check recursive CTE self-reference diagnostics, non-recursive siblings inside WITH RECURSIVE and outer LIMIT bounds."),
         impl.file("formal/postgres/compat.py", purpose = "Calibrate per-message comparison on separate disposable clusters. Record product trials separately."),
         impl.file("formal/postgres/known.json", purpose = "Require a reviewed signature for each tolerated pair of observations."),
         impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),
@@ -128,7 +131,7 @@ impl.Bind(ref.invariant("sql_observations")) {
     ]
     unverified = [
         impl.Gap { reason = "Compare predicates and ordering that require actual tuple locations or transaction and command IDs. PostgreSQL evaluates these values. The candidate currently rejects such reads with 0A000." },
-        impl.Gap { reason = "The 761 Simple Query messages, 12 policy cases and nine client workflows match PostgreSQL. SQL outside those inputs, including BETWEEN and current time functions, is refused with 0A000. Extend the corpus with each added feature and compare the remaining concurrent schedules." }
+        impl.Gap { reason = "The 761 Simple Query messages, 12 policy cases and nine client workflows match PostgreSQL. SQL outside those inputs, including BETWEEN and user-defined functions, is refused with 0A000. Extend the corpus with each added feature and compare the remaining concurrent schedules." }
     ]
 }
 

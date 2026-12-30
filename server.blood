@@ -174,6 +174,10 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, secur
             } else { refuse(mut c, "0A000", message)? }
             return
         },
+        executor.Diagnostic { code, .. } => {
+            refuse(mut c, code, if code == "22023" { "invalid startup parameter value" } else { "unsupported startup option" })?
+            return
+        },
         pgwire.AdmissionError.Protocol => { refuse(mut c, "08P01", "invalid startup packet")?; return },
         pgwire.AdmissionError.Unencrypted => { refuse(mut c, "28000", "this server requires a TLS connection")?; return },
         pgwire.AdmissionError.Denied | pgwire.AdmissionError.Configuration => {
@@ -208,6 +212,7 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, secur
                 if account is .Some(login) { c.session.restrict(login); c.principal = login.actor.principal.clone() }
                 c.session.attach(std.enc.hex_str(std.sys.Random.bytes(24)?))
                 c.session.database = database.clone()
+                c.session.initialize_settings(c.login.settings())
                 c.session.describe_sources()
                 c.session.describe_connection(.{ user: c.login.user(), role: c.login.role(), database,
                     pid: c.pid, encrypted: c.login.encrypted() })
@@ -300,7 +305,7 @@ priv fn execute_frame(mut c: Client, mut e: transactions.Engine) -> Option<execu
                                 return .None
                             }
                             if !synced.waiting && synced.results.is_empty() {
-                                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style)?
+                                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style, synced.date_style, synced.time_zone)?
                                 return .None
                             }
                             c.cycle.begin_query()
@@ -416,7 +421,7 @@ priv fn apply_deferred_reply(mut c: Client, move outcome: executor.DeferredReply
         .Query(reply) => send_reply(mut c, reply)?,
         .Sync(synced) => {
             if !synced.waiting && synced.results.is_empty() {
-                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style)?
+                c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style, synced.date_style, synced.time_zone)?
                 return
             }
             c.cycle.begin_query()
@@ -434,14 +439,8 @@ priv struct PendingClientCommit {
 priv fn flush_deferred_commits(mut clients: Vec<Client>, pending: [PendingClientCommit], now: u64, mut e: transactions.Engine)
     needs { std.sys.Clock, std.sys.Fs, commit.Events }
     fails { branches.Error, pgwire.Error } {
-    if pending.is_empty() && !e.has_staged_counters() { return }
+    if pending.is_empty() { return }
     let commit_now = std.num.max(std.num.max(now, wall_seconds()), e.observed_time())
-    if pending.is_empty() {
-        try { e.flush_staged_counters(commit_now)? } catch {
-            _ => fail branches.Error.Unavailable,
-        }
-        return
-    }
     let valid_slots: Vec<u64> = Vec.with_capacity(pending.len())
     let items: Vec<transactions.CommitItem> = Vec.with_capacity(pending.len())
     for entry in pending {
@@ -456,14 +455,7 @@ priv fn flush_deferred_commits(mut clients: Vec<Client>, pending: [PendingClient
         valid_slots.push(j)
         items.push(entry.item.clone())
     }
-    if items.is_empty() {
-        if e.has_staged_counters() {
-            try { e.flush_staged_counters(commit_now)? } catch {
-                _ => fail branches.Error.Unavailable,
-            }
-        }
-        return
-    }
+    if items.is_empty() { return }
     let outcomes = try { e.commit_batch(commit_now, items)? } catch {
         _ => fail branches.Error.Unavailable,
     }
@@ -1136,8 +1128,6 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             let batched: Vec<u64> = []
             let pending_commits: Vec<PendingClientCommit> = []
             let batch_now = wall_seconds()
-            engine.set_counter_staging(!replicated)
-            defer engine.set_counter_staging(false)
             let current = Option<(u64, Option<u64>)>.Some((first_j, first_branch))
             let current_expired = expired
             let first_protected = first_branch.is_some()
@@ -1192,7 +1182,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     steps += 1
                 }
                 if clients[j].session.deferred_commit_item() is .Some((at_now, item)) {
-                    if pending_commits.is_empty() && !engine.has_staged_counters() { batch_now = at_now }
+                    if pending_commits.is_empty() { batch_now = at_now }
                     else if at_now > batch_now { batch_now = at_now }
                     pending_commits.push(.{ slot: j, admitted_at: at_now, item: move item })
                 }
@@ -1203,8 +1193,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 }
                 if replicated || !granted || !(clients[j].query is .Complete) || deferred || slot.is_some() ||
                     intake_ready || clients[j].meter.is_some() || clients[j].input.len() != 0 ||
-                    (pending_commits.is_empty() && !engine.has_staged_counters()) ||
-                    pending_commits.len() >= 32 || batched.len() >= 32 ||
+                    pending_commits.is_empty() || pending_commits.len() >= 32 || batched.len() >= 32 ||
                     wall_seconds() != batch_now {
                     break
                 }

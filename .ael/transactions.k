@@ -175,9 +175,13 @@ impl.Bind(ref.invariant("serial_execution")) {
     verified_by = [
         impl.file("formal/CounterRead.tla", purpose = "Compare serializable counter and range reads after independent publication, an intervening snapshot, external changes and compaction against complete history."),
         impl.file("formal/CounterRead.cfg", purpose = "Reject cycles and lost conflicts without treating an isolated allocation as a concurrent change."),
+        impl.file("formal/SerialPivot.tla", purpose = "Model bounded three-transaction Cahill SSI pivot schedules, intervening overwrites and lock release against the MVCC serialization graph."),
+        impl.file("formal/SerialPivot.cfg", purpose = "Check cycle freedom, immediate lock release on write-time rejection, deferred mutual-writer failure and absence of false-positive pivot aborts."),
         impl.file("pkg/transactions/allocation_tests.blood", purpose = "Prevent locator ordering from contradicting a serializable read of an absent row."),
         impl.file("pkg/transactions/conflict_tests.blood", purpose = "Keep dependencies from locking reads across rollback to savepoint."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Compare repeatable read with serializable writers after both scan an empty range."),
+        impl.file("pkg/transactions/ssi_tests.blood", purpose = "Reject a serializable pivot write only when an observer can close the rw-antidependency cycle, and check retained version overwrites."),
+        impl.file("pkg/executor/ssi_tests.blood", purpose = "Compare immediate write-time 40001 and lock release on read-only anomalies with deferred commit-time failure for active mutual writers."),
         impl.file("formal/postgres/query_oracles.py", purpose = "Commit all transactions only if a serial order respects their dependencies.")
     ]
     unverified = [impl.Gap { reason = "Check write skew, predicate phantoms and concurrent unique insertion with a serial history oracle and a live server." }]

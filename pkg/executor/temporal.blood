@@ -60,12 +60,115 @@ priv fn clock_value(text: str, position: i32, interval: bool) -> i64 fails { Dia
     n
 }
 
+priv fn temporal_error(code: str, raw: str, oid: u64, position: i32, ambiguous: bool = false) -> Diagnostic {
+    let name = match oid {
+        1082 => "date", 1083 => "time", 1114 => "timestamp", 1184 => "timestamp with time zone", _ => "interval",
+    }
+    if code == "22007" { return .{ code: "22007", position, message: "invalid input syntax for type $name: \"$raw\"" } }
+    let hint = if ambiguous { "Perhaps you need a different \"DateStyle\" setting." } else { "" }
+    .{ code: "22008", position, message: "date/time field value out of range: \"$raw\"", hint }
+}
+
+priv fn iso_interval_value(trimmed: str, raw: str, position: i32) -> Span fails { Diagnostic } {
+    let invalid = temporal_error("22007", raw, 1186, position)
+    let outer = if trimmed.starts_with("-") { -1i64 } else { 1i64 }
+    let i = if trimmed.starts_with("-") || trimmed.starts_with("+") { 1u64 } else { 0u64 }
+    if i >= trimmed.len() || (trimmed.byte(i) != 'P' && trimmed.byte(i) != 'p') { fail invalid }
+    i += 1
+    if i >= trimmed.len() { fail invalid }
+    let in_time = false
+    let parsed_any = false
+    let span = Span {}
+    while i < trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch == 'T' || ch == 't' {
+            if in_time || i + 1 >= trimmed.len() { fail invalid }
+            in_time = true
+            i += 1
+            continue
+        }
+        let fsign = 1i64
+        if ch == '-' || ch == '+' {
+            if ch == '-' { fsign = -1i64 }
+            i += 1
+        }
+        let d_start = i
+        while i < trimmed.len() && trimmed.byte(i) >= '0' && trimmed.byte(i) <= '9' { i += 1 }
+        if i == d_start { fail invalid }
+        let whole = std.num.parse_i64(trimmed[d_start..i]) ?? fail invalid
+        if whole > 1000000 { fail Diagnostic { code: "22015", position } }
+        let frac_us = 0i64
+        let has_frac = false
+        if i < trimmed.len() && trimmed.byte(i) == '.' {
+            has_frac = true
+            i += 1
+            let f_start = i
+            while i < trimmed.len() && trimmed.byte(i) >= '0' && trimmed.byte(i) <= '9' { i += 1 }
+            if i == f_start { fail invalid }
+            let digits = trimmed[f_start..i].clone()
+            if digits.len() > 6 { fail Diagnostic { code: "0A000" } }
+            let padded = "${digits}000000"
+            frac_us = std.num.parse_i64(padded[..6]) ?? fail invalid
+        }
+        if i >= trimmed.len() { fail invalid }
+        let unit = trimmed.byte(i)
+        i += 1
+        parsed_any = true
+        let sign = outer * fsign
+        if !in_time {
+            if has_frac { fail invalid }
+            match unit {
+                'Y' | 'y' => span.months += sign * whole * 12,
+                'M' | 'm' => span.months += sign * whole,
+                'W' | 'w' => span.days += sign * whole * 7,
+                'D' | 'd' => span.days += sign * whole,
+                _ => fail invalid,
+            }
+        } else {
+            match unit {
+                'H' | 'h' if !has_frac => span.micros += sign * whole * HOUR_US,
+                'M' | 'm' if !has_frac => span.micros += sign * whole * MINUTE_US,
+                'S' | 's' => span.micros += sign * (whole * 1000000 + frac_us),
+                _ => fail invalid,
+            }
+        }
+    }
+    if !parsed_any { fail invalid }
+    if span.months < -120000 || span.months > 120000 || span.days < -4000000 || span.days > 4000000 ||
+        span.micros < -360000000000000000 || span.micros > 360000000000000000 {
+        fail Diagnostic { code: "0A000" }
+    }
+    span
+}
+
 priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
-    let parts = std.text.ascii_lower_str(text.trim()).split(" ")
+    let trimmed = text.trim()
+    let invalid = temporal_error("22007", text, 1186, position)
+    if trimmed.is_empty() { fail invalid }
+    if trimmed.starts_with("P") || trimmed.starts_with("p") ||
+        trimmed.starts_with("+P") || trimmed.starts_with("+p") ||
+        trimmed.starts_with("-P") || trimmed.starts_with("-p") {
+        return iso_interval_value(trimmed, text, position)?
+    }
+    let parts: Vec<str> = []
+    for raw_part in std.text.ascii_lower_str(trimmed).split(" ") {
+        if !raw_part.is_empty() { parts.push(raw_part.clone()) }
+    }
+    if parts.is_empty() { fail invalid }
     let at = 0u64
     let span = Span {}
-    if parts.len() > 24 { fail Diagnostic { code: "0A000" } }
-    while at < parts.len() {
+    if parts.len() > 26 { fail Diagnostic { code: "0A000" } }
+    if parts[0] == "@" {
+        if parts.len() == 1 { fail invalid }
+        at = 1
+    }
+    let end = parts.len()
+    let ago = false
+    if end > at + 1 && parts[end - 1] == "ago" {
+        end -= 1
+        ago = true
+    }
+    while at < end {
         let part = parts[at]
         at += 1
         if part.contains(":") {
@@ -73,11 +176,46 @@ priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
             let start = if neg || part.starts_with("+") { 1u64 } else { 0u64 }
             let us = clock_value(part[start..],position,true)?
             span.micros += if neg { -us } else { us }
+            if span.micros < -360000000000000000 || span.micros > 360000000000000000 {
+                fail Diagnostic { code: "22015", position }
+            }
             continue
         }
-        let n = std.num.parse_i64(part) ?? fail Diagnostic { code: "22007", position }
+        let sign_off = if part.starts_with("-") || part.starts_with("+") { 1u64 } else { 0u64 }
+        if sign_off < part.len() && part[sign_off..].contains("-") {
+            let ym = part[sign_off..].clone().split("-")
+            if ym.len() != 2 || ym[0].is_empty() || ym[1].is_empty() { fail invalid }
+            let yrs = std.num.parse_i64(ym[0]) ?? fail invalid
+            let mos = std.num.parse_i64(ym[1]) ?? fail invalid
+            if yrs < 0 || mos < 0 || mos >= 12 || yrs > 10000 { fail temporal_error("22008", text, 1186, position) }
+            let ym_sign = if part.starts_with("-") { -1i64 } else { 1i64 }
+            span.months += ym_sign * (yrs * 12 + mos)
+            continue
+        }
+        if part.contains(".") {
+            let neg = part.starts_with("-")
+            let start = if neg || part.starts_with("+") { 1u64 } else { 0u64 }
+            let fields = part[start..].clone().split(".")
+            if fields.len() != 2 || fields[0].is_empty() || fields[1].is_empty() { fail invalid }
+            let sec = std.num.parse_i64(fields[0]) ?? fail invalid
+            if sec < 0 || sec > 1000000 { fail Diagnostic { code: "22015", position } }
+            for ch in std.bytes.of_str(fields[1]) { if ch < '0' || ch > '9' { fail invalid } }
+            if fields[1].len() > 6 { fail Diagnostic { code: "0A000" } }
+            let padded = "${fields[1]}000000"
+            let micros = std.num.parse_i64(padded[..6]) ?? fail invalid
+            let total = (sec * 1000000 + micros) * (if neg { -1i64 } else { 1i64 })
+            if at == end { span.micros += total; break }
+            match parts[at] {
+                "second" | "seconds" | "sec" | "secs" => span.micros += total,
+                _ => fail invalid,
+            }
+            at += 1
+            continue
+        }
+        let n = std.num.parse_i64(part) ?? fail invalid
         if n < -1000000 || n > 1000000 { fail Diagnostic { code: "22015", position } }
-        if at == parts.len() { span.micros += n*1000000; break }
+        if at == end { span.micros += n*1000000; break }
+        if parts[at].contains(":") { span.days += n; continue }
         match parts[at] {
             "year" | "years" => span.months += n*12,
             "month" | "months" | "mon" | "mons" => span.months += n,
@@ -86,12 +224,21 @@ priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
             "hour" | "hours" => span.micros += n*HOUR_US,
             "minute" | "minutes" | "min" | "mins" => span.micros += n*MINUTE_US,
             "second" | "seconds" | "sec" | "secs" => span.micros += n*1000000,
-            _ => fail Diagnostic { code: "22007", position },
+            _ => fail invalid,
+        }
+        if span.micros < -360000000000000000 || span.micros > 360000000000000000 {
+            fail Diagnostic { code: "22015", position }
         }
         at += 1
     }
-    if span.months < -120000 || span.months > 120000 || span.days < -4000000 || span.days > 4000000 {
+    if span.months < -120000 || span.months > 120000 || span.days < -4000000 || span.days > 4000000 ||
+        span.micros < -360000000000000000 || span.micros > 360000000000000000 {
         fail Diagnostic { code: "0A000" }
+    }
+    if ago {
+        span.months = -span.months
+        span.days = -span.days
+        span.micros = -span.micros
     }
     span
 }
@@ -128,7 +275,29 @@ priv fn named_offset(zone: time.TimeZone, stamp: i64, local: bool) -> i64 {
     info.offset_secs.to_i64()*1000000
 }
 
-priv fn zone_offset(name: str, stamp: i64, local: bool) -> i64 fails { Diagnostic } {
+priv fn sunday(year: i32, month: std.time.Month) -> i64 fails { Diagnostic } {
+    let first = std.time.date(year,month,std.time.Day(1)) ?? fail Diagnostic { code: "22008" }
+    let day = std.time.days_from_civil(first)
+    (day + (3-day%7+7)%7)*DAY_US
+}
+
+// US uniform time rules, including the 1974 and 1975 exceptions.
+// Choose standard time for both repeated and nonexistent wall times.
+priv fn us_offset(stamp: i64, local: bool, west: i64) -> i64 fails { Diagnostic } {
+    let year = civil_date(stamp)?.year
+    if year < 1967 { fail Diagnostic { code: "0A000" } }
+    let start = if year >= 2007 { sunday(year,std.time.Month(3))? + 7*DAY_US }
+        else if year >= 1987 { sunday(year,std.time.Month(4))? }
+        else if year == 1974 { sunday(year,std.time.Month(1))? }
+        else if year == 1975 { sunday(year,std.time.Month(3))? - 7*DAY_US }
+        else { sunday(year,std.time.Month(5))? - 7*DAY_US }
+    let end = sunday(year,std.time.Month(11))? - (if year >= 2007 { 0i64 } else { 7*DAY_US })
+    start += (if local { 3i64 } else { 2+west })*HOUR_US
+    end += (if local { 1i64 } else { 1+west })*HOUR_US
+    if stamp >= start && stamp < end { (1-west)*HOUR_US } else { -west*HOUR_US }
+}
+
+priv fn zone_offset(name: str, stamp: i64, local: bool, literal: bool = false) -> i64 fails { Diagnostic } {
     let zone = std.text.ascii_lower_str(name)
     if zone == "utc" || zone == "gmt" || zone == "z" { return 0 }
     if zone == "asia/tokyo" {
@@ -139,12 +308,28 @@ priv fn zone_offset(name: str, stamp: i64, local: bool) -> i64 fails { Diagnosti
         if civil_date(stamp)?.year < 2007 { fail Diagnostic { code: "0A000" } }
         return named_offset(new_york() ?? fail Diagnostic { code: "XX000" }, stamp, local)
     }
+    if zone == "america/los_angeles" || zone == "pst8pdt" { return us_offset(stamp, local, 8)? }
+    if zone == "pst" { return -8*HOUR_US }
+    if zone == "pdt" { return -7*HOUR_US }
+    if zone == "mst" { return -7*HOUR_US }
+    if zone == "mdt" { return -6*HOUR_US }
+    if zone == "cst" { return -6*HOUR_US }
+    if zone == "cdt" { return -5*HOUR_US }
+    if zone == "est" { return -5*HOUR_US }
+    if zone == "edt" { return -4*HOUR_US }
+    if zone == "jst" { return 9*HOUR_US }
+    if zone.starts_with("<") {
+        let parts = zone.split(">")
+        if parts.len() != 2 || parts[0].len() < 2 { fail Diagnostic { code: "22023" } }
+        return zone_offset(parts[0][1..], stamp, local, true)?
+    }
     if zone.starts_with("+") || zone.starts_with("-") {
         let parts = zone[1..].clone().split(":")
         let h = std.num.parse_u64(parts[0]) ?? fail Diagnostic { code: "22009" }
         let m = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? fail Diagnostic { code: "22009" } } else { 0u64 }
         if h > 15 || m >= 60 || parts.len() > 2 { fail Diagnostic { code: "22009" } }
-        return (h.to_i64()*HOUR_US+m.to_i64()*MINUTE_US)*(if zone.starts_with("-") { -1i64 } else { 1i64 })
+        let east = zone.starts_with("+") == (literal || parts.len() == 1)
+        return (h.to_i64()*HOUR_US+m.to_i64()*MINUTE_US)*(if east { 1i64 } else { -1i64 })
     }
     fail Diagnostic { code: "22023" }
 }
@@ -154,18 +339,18 @@ priv fn stamp_value(raw: str, oid: u64, zone: str, position: i32) -> i64 fails {
     let stamp = 0i64
     let rest = text.clone()
     if oid != 1083 {
-        if text.len() < 10 { fail Diagnostic { code: "22007", position } }
+        if text.len() < 10 { fail temporal_error("22007", raw, oid, position) }
         for i in 0..10 {
             let ch = text.byte(i)
             if i == 4 || i == 7 {
-                if ch != '-' { fail Diagnostic { code: "22007", position } }
-            } else if ch < '0' || ch > '9' { fail Diagnostic { code: "22007", position } }
+                if ch != '-' { fail temporal_error("22007", raw, oid, position) }
+            } else if ch < '0' || ch > '9' { fail temporal_error("22007", raw, oid, position) }
         }
-        let d = std.time.parse_date(text[..10]) ?? fail Diagnostic { code: "22008", position }
-        if d.year == 0 { fail Diagnostic { code: "22008", position } }
+        let d = std.time.parse_date(text[..10]) ?? fail temporal_error("22008", raw, oid, position)
+        if d.year == 0 { fail temporal_error("22008", raw, oid, position) }
         stamp = std.time.days_from_civil(d)*DAY_US
         if oid == 1082 && text.len() == 10 { return stamp }
-        if text.len() > 10 && text.byte(10) != ' ' && text.byte(10) != 'T' { fail Diagnostic { code: "22007", position } }
+        if text.len() > 10 && text.byte(10) != ' ' && text.byte(10) != 'T' { fail temporal_error("22007", raw, oid, position) }
         rest = if text.len() > 10 { text[11..].clone() } else { "" }
     }
     let end = 0u64
@@ -174,11 +359,17 @@ priv fn stamp_value(raw: str, oid: u64, zone: str, position: i32) -> i64 fails {
         if ch != ':' && ch != '.' && (ch < '0' || ch > '9') { break }
         end += 1
     }
-    if end > 0 { stamp += clock_value(rest[..end],position,false)? }
-    else if oid == 1083 { fail Diagnostic { code: "22007", position } }
+    if end > 0 {
+        stamp += match try clock_value(rest[..end],position,false) {
+            .Ok(us) => us,
+            .Err(error) if error.code == "22007" || error.code == "22008" => fail temporal_error(error.code, raw, oid, position),
+            .Err(error) => fail error,
+        }
+    }
+    else if oid == 1083 { fail temporal_error("22007", raw, oid, position) }
     if oid == 1184 {
         let source = if end == rest.len() { zone.clone() } else { rest[end..].clone().trim() }
-        stamp -= zone_offset(source,stamp,true)?
+        stamp -= zone_offset(source,stamp,true,end != rest.len())?
     } else if end < rest.len() {
         let _ = zone_offset(rest[end..].clone().trim(),stamp,true)?
     }
@@ -230,7 +421,8 @@ priv fn temporal_cast(data: CatalogData, ty: std.json.Value, kind: str, move arg
         return result
     }
     let .Some(text) = arg.value else { return result }
-    let value = temporal_text(705,text,oid,data.time_zone,arg.position)?
+    let raw = temporal_input(data,text,oid,arg.position)?
+    let value = temporal_text(705,raw,oid,data.time_zone,arg.position)?
     result.value = .Some(if modifier == -1 { value } else { round_text(value,oid,modifier,data.time_zone)? })
     result
 }
@@ -352,4 +544,251 @@ priv fn temporal_operation(data: CatalogData, op: str, expr: Scalar, inputs: [Op
     if oid == 23 { return "${diff/DAY_US}" }
     if x == 1083 { return clock_text(diff) }
     span_text(.{ days: diff/DAY_US, micros: diff%DAY_US })
+}
+
+// Numeric GUCs are hours east of UTC. PostgreSQL reports a POSIX zone
+// specification with the opposite sign and the eastward abbreviation.
+priv fn numeric_zone(value: str) -> str fails { Diagnostic } {
+    let invalid = invalid_setting("TimeZone", value)
+    let sign = if value.starts_with("-") { -1i64 } else { 1i64 }
+    let at = if value.starts_with("-") || value.starts_with("+") { 1u64 } else { 0u64 }
+    if value.contains(":") {
+        // A signed hh:mm string is itself a POSIX specification.
+        let _ = zone_offset(value, 0, false) ?? fail invalid
+        return value.clone()
+    }
+    let parts = value[at..].clone().split(".")
+    if parts.len() > 2 { fail invalid }
+    let hours = std.num.parse_u64(parts[0]) ?? fail invalid
+    if hours > 15 { fail invalid }
+    let minutes = 0u64
+    if parts.len() == 2 {
+        if parts[1].len() > 9 { fail invalid }
+        let fraction = std.num.parse_u64(parts[1]) ?? fail invalid
+        let scale = 1u64
+        for _ in 0..parts[1].len() { scale *= 10 }
+        if fraction*60%scale != 0 { fail Diagnostic { code: "0A000" } }
+        minutes = fraction*60/scale
+    }
+    let number = two_digits(hours.to_i64())
+    if minutes != 0 { number = "$number:${two_digits(minutes.to_i64())}" }
+    if sign < 0 && (minutes != 0 || hours != 0) { "<-$number>+$number" } else { "<+$number>-$number" }
+}
+
+priv fn month_abbreviation(word: str) -> Option<u64> {
+    match std.text.ascii_lower_str(word) {
+        "jan" => .Some(1), "feb" => .Some(2), "mar" => .Some(3), "apr" => .Some(4),
+        "may" => .Some(5), "jun" => .Some(6), "jul" => .Some(7), "aug" => .Some(8),
+        "sep" => .Some(9), "oct" => .Some(10), "nov" => .Some(11), "dec" => .Some(12),
+        _ => .None,
+    }
+}
+
+priv fn zone_abbreviation_offset(word: str) -> Option<str> {
+    match std.text.ascii_upper_str(word) {
+        "UTC" | "GMT" | "Z" => .Some("+00"),
+        "PST" => .Some("-08"), "PDT" => .Some("-07"),
+        "MST" => .Some("-07"), "MDT" => .Some("-06"),
+        "CST" => .Some("-06"), "CDT" => .Some("-05"),
+        "EST" => .Some("-05"), "EDT" => .Some("-04"),
+        "JST" => .Some("+09"),
+        _ => if (word.starts_with("+") || word.starts_with("-")) && word.len() >= 3 { .Some(word.clone()) } else { .None },
+    }
+}
+
+priv fn normalize_tail_zone(tail: str, oid: u64) -> str {
+    if oid != 1184 { return tail.clone() }
+    let trimmed = tail.trim()
+    let sp = 0u64
+    let last_sp: Option<u64> = .None
+    while sp < trimmed.len() {
+        if trimmed.byte(sp) == ' ' { last_sp = .Some(sp) }
+        sp += 1
+    }
+    let .Some(idx) = last_sp else { return tail.clone() }
+    let token = trimmed[idx+1..].clone()
+    let .Some(offset) = zone_abbreviation_offset(token) else { return tail.clone() }
+    " ${trimmed[..idx]}$offset"
+}
+
+priv fn postgres_timestamp_input(text: str, oid: u64) -> Option<str> {
+    if oid != 1082 && oid != 1114 && oid != 1184 { return .None }
+    let tokens: Vec<str> = []
+    for part in text.split(" ") {
+        if !part.is_empty() { tokens.push(part.clone()) }
+    }
+    if tokens.len() < 4 { return .None }
+    let at = match std.text.ascii_lower_str(tokens[0]) {
+        "sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat" => 1u64,
+        _ => 0u64,
+    }
+    if tokens.len() < at + 4 || tokens.len() > at + 5 { return .None }
+    let (month, day) = if month_abbreviation(tokens[at]) is .Some(m) {
+        (m, std.num.parse_u64(tokens[at+1]) ?? return .None)
+    } else if month_abbreviation(tokens[at+1]) is .Some(m) {
+        (m, std.num.parse_u64(tokens[at]) ?? return .None)
+    } else { return .None }
+    let clock = tokens[at+2].clone()
+    let year = std.num.parse_u64(tokens[at+3]) ?? return .None
+    if year == 0 || year > 9999 || day == 0 || day > 31 || !clock.contains(":") { return .None }
+    let suffix = ""
+    if tokens.len() == at + 5 {
+        let offset = zone_abbreviation_offset(tokens[at+4]) ?? return .None
+        if oid == 1184 { suffix = offset }
+    }
+    let digits = "${10000+year}"
+    .Some("${digits[1..]}-${two_digits(month.to_i64())}-${two_digits(day.to_i64())} $clock$suffix")
+}
+
+// DateStyle affects ambiguous input only. Internal values, indexes and
+// binary encoders continue to use the canonical year-first representation.
+priv fn temporal_input(data: CatalogData, raw: str, oid: u64, position: i32) -> str fails { Diagnostic } {
+    // SQL standard intervals carry one leading sign across all fields
+    // unless a subsequent field has an explicit sign of its own.
+    if oid == 1186 && data.interval_style == "sql_standard" {
+        let text = raw.trim()
+        if text.starts_with("-") && !std.text.eq_ignore_ascii_case(text, "-infinity") &&
+            !text[1..].contains("+") && !text[1..].contains("-") {
+            let span = span_value(text[1..],position)?
+            return span_text(.{ months: -span.months, days: -span.days, micros: -span.micros })
+        }
+    }
+    let style = data.date_style
+    if oid != 1082 && oid != 1114 && oid != 1184 { return raw.clone() }
+    let text = raw.trim()
+    if postgres_timestamp_input(text, oid) is .Some(converted) { return converted }
+    let end = 0u64
+    while end < text.len() && text.byte(end) != ' ' && text.byte(end) != 'T' { end += 1 }
+    let part = text[..end].clone()
+    let separator = if part.contains("/") { "/" } else if part.contains(".") { "." } else { "-" }
+    let fields = part.split(separator)
+    if fields.len() != 3 { return raw.clone() }
+    let first = fields[0].len() >= 3 || style.ends_with("YMD")
+    let dmy = style.ends_with("DMY")
+    let y = if first { 0u64 } else { 2u64 }
+    let m = if first || dmy { 1u64 } else { 0u64 }
+    let d = if first { 2u64 } else if dmy { 0u64 } else { 1u64 }
+    let invalid = temporal_error("22007", raw, oid, position)
+    let year = std.num.parse_u64(fields[y]) ?? fail invalid
+    let month = std.num.parse_u64(fields[m]) ?? fail invalid
+    let day = std.num.parse_u64(fields[d]) ?? fail invalid
+    if fields[y].len() <= 2 { year += if year < 70 { 2000 } else { 1900 } }
+    let ambiguous = month == 0 || day == 0 || month > 12 || day > 31
+    if year > 9999 || year == 0 || ambiguous { fail temporal_error("22008", raw, oid, position, ambiguous) }
+    let digits = "${10000+year}"
+    "${digits[1..]}-${two_digits(month.to_i64())}-${two_digits(day.to_i64())}${normalize_tail_zone(text[end..].clone(), oid)}"
+}
+
+priv fn zone_label(zone: str, offset: i64) -> str {
+    match zone {
+        "America/Los_Angeles" | "PST8PDT" => if offset == -8*HOUR_US { "PST" } else { "PDT" },
+        "America/New_York" => if offset == -5*HOUR_US { "EST" } else { "EDT" },
+        "Asia/Tokyo" => "JST",
+        "UTC" | "GMT" => zone.clone(),
+        _ if zone.starts_with("<") => zone.split(">")[0][1..].clone(),
+        _ => "",
+    }
+}
+
+priv fn formatted_time(raw: str, oid: u64, zone: str, style: str, interval: str) -> str fails { Diagnostic } {
+    if raw.ends_with("infinity") || oid == 1083 { return raw.clone() }
+    if oid == 1186 {
+        if interval == "postgres" { return raw.clone() }
+        return formatted_interval(span_value(raw,0)?, interval)
+    }
+    let stamp = stamp_value(raw,oid,zone,0)?
+    if style.starts_with("ISO") { return stamp_text(stamp,oid,zone)? }
+    let offset = if oid == 1184 { zone_offset(zone,stamp,false)? } else { 0i64 }
+    let local = stamp+offset
+    let date = civil_date(local)?
+    let year = "$date"[..4].clone()
+    let day = two_digits(date.day.to_i64())
+    let month = two_digits(date.month.to_i64())
+    let dmy = style.ends_with("DMY")
+    let sep = if style.starts_with("SQL") { "/" } else { "-" }
+    let calendar = if style.starts_with("German") { "$day.$month.$year" }
+        else if dmy { "$day$sep$month$sep$year" } else { "$month$sep$day$sep$year" }
+    if oid == 1082 { return calendar }
+    let clock = clock_text(local-civil_day(local)*DAY_US)
+    let suffix = if oid == 1184 { " ${zone_label(zone,offset)}" } else { "" }
+    if !style.starts_with("Postgres") { return "$calendar $clock$suffix" }
+    let days = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"]
+    let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let weekday = days[((civil_day(local)%7+11)%7).to_u64()]
+    let mon = months[date.month.to_u64()-1]
+    let label = if dmy { "$day $mon" } else { "$mon $day" }
+    "$weekday $label $clock $year$suffix"
+}
+
+priv fn interval_seconds(us: i64) -> str {
+    let raw = clock_text(if us < 0 { -us } else { us })
+    let at = if raw.byte(6) == '0' { 7u64 } else { 6u64 }
+    if us < 0 { "-${raw[at..]}" } else { raw[at..].clone() }
+}
+
+priv fn interval_sign(value: i64) -> str { if value < 0 { "-" } else { "+" } }
+
+priv fn sql_interval(span: Span) -> str {
+    let negative = span.months < 0 || span.days < 0 || span.micros < 0
+    let positive = span.months > 0 || span.days > 0 || span.micros > 0
+    if !negative && !positive { return "0" }
+    let sign = if negative { "-" } else { "" }
+    let months = if span.months < 0 { -span.months } else { span.months }
+    let days = if span.days < 0 { -span.days } else { span.days }
+    let us = if span.micros < 0 { -span.micros } else { span.micros }
+    let ym = "${months/12}-${months%12}"
+    let clock = "${us/HOUR_US}${clock_text(us%HOUR_US)[2..]}"
+    if (negative && positive) || (months != 0 && (days != 0 || us != 0)) {
+        return "${interval_sign(span.months)}$ym ${interval_sign(span.days)}$days ${interval_sign(span.micros)}$clock"
+    }
+    if months != 0 { return "$sign$ym" }
+    if days != 0 { return "$sign$days $clock" }
+    "$sign$clock"
+}
+
+priv fn formatted_interval(span: Span, style: str) -> str {
+    if style == "sql_standard" { return sql_interval(span) }
+    let iso = style == "iso_8601"
+    let output = if iso { "P" } else { "@" }
+    let first = if span.months != 0 { span.months } else if span.days != 0 { span.days } else { span.micros }
+    if first == 0 { return if iso { "PT0S" } else { "@ 0" } }
+    let sign = if first < 0 && !iso { -1i64 } else { 1i64 }
+    for (amount,unit,symbol) in [(span.months/12,"year","Y"), (span.months%12,"mon","M"), (span.days,"day","D"),
+        (span.micros/HOUR_US,"hour","H"), (span.micros/MINUTE_US%60,"min","M")] {
+        if iso && unit == "hour" && span.micros != 0 { output = "${output}T" }
+        if amount == 0 { continue }
+        let n = amount*sign
+        let plural = if n == 1 { "" } else { "s" }
+        output = if iso { "$output$n$symbol" } else { "$output $n $unit$plural" }
+    }
+    let us = span.micros%MINUTE_US*sign
+    if us != 0 {
+        let seconds = interval_seconds(us)
+        let plural = if us == 1000000 || us == -1000000 { "" } else { "s" }
+        output = if iso { "$output${seconds}S" } else { "$output $seconds sec$plural" }
+    }
+    if sign < 0 { "$output ago" } else { output }
+}
+
+// Apply presentation only to text fields on the current page. A suspended
+// portal retains canonical values for later pages and binary transmission.
+priv fn format_page(s: Session, move result: Output, formats: [u16]) -> Output fails { Diagnostic } {
+    let style = date_style(s)
+    let interval = s.interval_style()
+    if style.starts_with("ISO") && interval == "postgres" { return result }
+    if result is .TypedRows { .. } {
+        let .TypedRows { tag, fields, rows, path, settings } = move result else { fail Diagnostic { code: "XX000" } }
+        format_typed_rows(mut rows, fields, formats, session_zone(s), style, interval)?
+        return .TypedRows { tag, fields, rows, path, settings }
+    }
+    if !(result is .Rows { .. }) { return result }
+    let .Rows { tag, fields, rows, path, settings } = move result else { fail Diagnostic { code: "XX000" } }
+    for i in 0..fields.len() {
+        let oid = fields[i].oid
+        if !temporal_type(oid) || fields[i].binary || pgcodec.result_format(formats,i) != 0 { continue }
+        for row in mut rows {
+            if row[i] is .Some(raw) { row[i] = .Some(formatted_time(raw,oid,session_zone(s),style,interval)?) }
+        }
+    }
+    .Rows { tag, fields, rows, path, settings }
 }

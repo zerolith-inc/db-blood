@@ -166,3 +166,79 @@ test "commit_batch preserves lower locator advance when higher reverse-order com
         e.abort(tx)?
     }
 }
+
+@tag("native")
+test "commit_batch rejects duplicate transaction IDs, orders SERIAL advances chronologically and aborts on counter capacity drop" {
+    let state = std.sync.Shared.new(BatchSyncState {})
+    defer std.sync.Shared.release(move state)
+    provide { std.sim.SimDisk, std.sys.SimFs, BatchSyncProbe(move state.share()) } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+
+            // 1. Duplicate transaction ID in commit_batch publishes once and rejects the duplicate.
+            let dup = e.begin_at(0, .ReadCommitted, false, 10)?
+            e.start_at(dup, 10)?
+            put(mut e, dup, 50, 5)?
+            e.end_statement(dup)?
+            let dup_res = e.commit_batch(10, [.{ id: dup }, .{ id: dup }])?
+            assert dup_res == [.Ok(.Published(1)), .Err(.Tx(.Invalid))]
+
+            // 2. Chronological WAL versions: A's shared counter (v=2), A's rows (v=3), B's shared counter (v=4), B's rows (v=5).
+            e.set_counter_staging(true)
+            let tx_a = e.begin_at(0, .ReadCommitted, false, 11)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_a, 11)?
+                assert e.reserve_shared(tx_a, 11, [77], 1, 1000, 0)? == .Some(0)
+                put(mut e, tx_a, 1, 101)?
+                e.end_statement(tx_a)?
+            }?
+            let tx_b = e.begin_at(0, .ReadCommitted, false, 11)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_b, 11)?
+                assert e.reserve_shared(tx_b, 11, [77], 1, 1000, 0)? == .Some(1)
+                put(mut e, tx_b, 2, 102)?
+                e.end_statement(tx_b)?
+            }?
+            let before_syncs = state.with { s => s.syncs.load(.Acquire) }
+            let ordered_res = e.commit_batch(11, [.{ id: tx_a }, .{ id: tx_b }])?
+            assert (state.with { s => s.syncs.load(.Acquire) }) == before_syncs + 1
+            assert ordered_res == [.Ok(.Published(3)), .Ok(.Published(5))]
+
+            // Verify at version 3 (after A's commit, before B's counter): A's row and counter=1 exist, B is absent.
+            let (v3_access, _) = e.history(11, .Branch { id: 0, at: .Version(3) })?
+            let h3 = e.begin_history(v3_access, 11)?
+            e.start_at(h3, 11)?
+            assert e.get(h3, [77])? == .Some([0, 0, 0, 0, 0, 0, 0, 1])
+            assert e.get(h3, [1])? == .Some([101])
+            assert e.get(h3, [2])?.is_none()
+            e.abort(h3)?
+            e.finish_history(v3_access)?
+
+            // 3. Capacity drop after staging SERIAL aborts the owning transaction instead of publishing without its sequence advance.
+            let tx_c = e.begin_at(0, .ReadCommitted, false, 12)?
+            e.batch_allocations { mut e =>
+                e.start_at(tx_c, 12)?
+                assert e.reserve_shared(tx_c, 12, [77], 1, 1000, 0)? == .Some(2)
+                put(mut e, tx_c, 3, 103)?
+                e.end_statement(tx_c)?
+            }?
+            state.with { s => s.block_cap.store(1, .Release) }
+            let denied = e.commit_batch(12, [.{ id: tx_c }])?
+            assert denied == [.Err(.Branch(.Capacity))]
+            state.with { s => s.block_cap.store(0, .Release) }
+            e.set_counter_staging(false)
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        let tx = e.begin_at(0, .ReadCommitted, true, 13)?
+        e.start_at(tx, 13)?
+        assert e.get(tx, [77])? == .Some([0, 0, 0, 0, 0, 0, 0, 2])
+        assert e.get(tx, [1])? == .Some([101])
+        assert e.get(tx, [2])? == .Some([102])
+        assert e.get(tx, [3])?.is_none()
+        e.abort(tx)?
+    }
+}

@@ -63,3 +63,304 @@ priv fn temporary_commit(mut e: transactions.Engine, tx: u64, now: u64)
     }
     e.end_statement(tx)?
 }
+
+// Preserve the input order and the exact outstanding lock across a wait.
+// Dependencies are checked against the complete set, never a list prefix.
+priv struct DropProgress {
+    at: u64 = 0, probe: Option<Vec<u8>> = .None, waiting: Option<(str, bool, bool)> = .None,
+    shared: Vec<str> = [], local: Vec<str> = [],
+    owned_shared: Vec<(str, str)> = [], owned_local: Vec<(str, str)> = [],
+}
+
+priv fn find_owned_sequence(table: catalog.Table, seq_name: str) -> Option<u64> {
+    if !table.view.is_empty() { return .None }
+    for pos in 0..table.columns.len() {
+        let col = table.columns[pos]
+        if (col.serial || !col.identity.is_empty()) && sequence_label(table, pos) == seq_name {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+priv fn owned_sequence_owner(mut e: transactions.Engine, s: Session, now: u64, space: str, input: str)
+    -> Option<(str, bool)> needs { std.sys.Fs, commit.Events } fails { catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let range = catalog.tables()
+    if space.is_empty() {
+        e.use_temporary(tx, true)?
+        e.start_at(tx, now)?
+        let found_temp = for entry in e.scan(tx, range.lower, range.upper)? {
+            let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+            if bytes.is_empty() { continue }
+            let table = catalog.decode(bytes)?
+            if find_owned_sequence(table, input).is_some() { break table.name.clone() }
+        } else { "" }
+        e.end_statement(tx)?
+        e.use_temporary(tx, false)?
+        if !found_temp.is_empty() { return .Some((found_temp, true)) }
+    }
+    e.use_temporary(tx, false)?
+    e.start_at(tx, now)?
+    let spaces: Vec<str> = if space.is_empty() { search_path(s) } else { [space.clone()] }
+    let tables: Vec<catalog.Table> = []
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        if !bytes.is_empty() { tables.push(catalog.decode(bytes)?) }
+    }
+    e.end_statement(tx)?
+    for schema in spaces {
+        let expected = if schema == "public" { "" } else { schema.clone() }
+        for table in tables {
+            let (owner_space, _) = relation_parts(table.name)
+            let actual = if owner_space == "public" { "" } else { owner_space }
+            if actual == expected && find_owned_sequence(table, input).is_some() {
+                return .Some((table.name.clone(), false))
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_pending_references(s: Session, name: str) fails { Diagnostic } {
+    for event in s.settings.refs.pending {
+        let owner = match event { .Child { table, .. } | .Unique { table, .. } => table.clone(), .Parent { parent, .. } => parent.clone() }
+        if owner == name { fail Diagnostic { code: "55006" } }
+    }
+}
+
+priv fn utility_name(mut e: transactions.Engine, s: Session, space: str, input: str)
+    -> (str, bool) needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let name = relation_name(space, input)
+    if !space.is_empty() { return (name, false) }
+    if e.temporary_exists(s.tx, catalog.table_key(name)?)? { return (name, true) }
+    if catalog.system_relation(name).is_some() { return (name, false) }
+    for path in search_path(s) {
+        let label = relation_name(path, input)
+        if e.relation_exists(s.tx, catalog.table_key(label)?)? { return (label, false) }
+    }
+    fail Diagnostic { code: "42P01" }
+}
+
+priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.DropCommand, mut progress: DropProgress)
+    -> bool needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let index = cmd.tag == "DROP INDEX"
+    for i in progress.at..cmd.targets.len() {
+        progress.at = i + 1
+        e.use_temporary(tx, false)?
+        let (space, input) = cmd.targets[i]
+        let owned_target = false
+        let (name, temporary) = if progress.waiting is .Some((saved_name, saved_temp, saved_owned)) {
+            owned_target = saved_owned
+            (saved_name.clone(), saved_temp)
+        } else {
+            try { utility_name(mut e, s, space, input)? } catch {
+                Diagnostic { code: "42P01", .. } => {
+                    if cmd.tag == "DROP SEQUENCE" && owned_sequence_owner(mut e, s, now, space, input)? is .Some((owner, local_owner)) {
+                        owned_target = true
+                        (owner, local_owner)
+                    } else if cmd.missing_ok { continue }
+                    else { fail Diagnostic { code: if index { "42704" } else { "42P01" } } }
+                },
+                _ => ?,
+            }
+        }
+        if !owned_target && !temporary && (space.is_empty() || space == "pg_catalog") && catalog.system_relation(input) is .Some(system) {
+            let same = if system is .Index { index } else if system is .ReadOnlyView { cmd.tag == "DROP VIEW" } else { cmd.tag == "DROP TABLE" }
+            fail Diagnostic { code: if same { "42501" } else { "42809" } }
+        }
+        let key = catalog.table_key(name)?
+        e.use_temporary(tx, temporary)?
+        progress.waiting = .None
+        if progress.probe.is_none() && !e.relation_exists(tx, key)? {
+            e.cancel_relation(tx, key, .TableAccessExclusive)?
+            if cmd.tag == "DROP SEQUENCE" && !owned_target && owned_sequence_owner(mut e, s, now, space, input)? is .Some((owner, local_owner)) {
+                owned_target = true
+                name = owner
+                temporary = local_owner
+                key = catalog.table_key(name)?
+                e.use_temporary(tx, temporary)?
+            } else {
+                if cmd.missing_ok { continue }
+                if !space.is_empty() && space != "public" && space != "pg_catalog" && space != "information_schema" &&
+                    !e.relation_exists(tx, catalog.schema_key(space)?)? { fail Diagnostic { code: "3F000" } }
+                fail Diagnostic { code: if index { "42704" } else { "42P01" } }
+            }
+        }
+        let acquired = if index {
+            lock_drop_index(mut e, tx, now, name, mut progress.probe, temporary, cmd.missing_ok)?
+        } else { e.relation(tx, key, .TableAccessExclusive)? }
+        if !acquired {
+            progress.at = i
+            progress.waiting = .Some((name.clone(), temporary, owned_target))
+            return false
+        }
+        e.use_temporary(tx, temporary)?
+        if index && cmd.missing_ok && !e.relation_exists(tx, key)? { continue }
+        if !index {
+            e.start_at(tx, now)?
+            if owned_target {
+                let table = read_schema(mut e, tx, name, key, 0)?
+                if find_owned_sequence(table, input).is_none() {
+                    e.end_statement(tx)?
+                    if cmd.missing_ok { continue }
+                    fail Diagnostic { code: "42P01" }
+                }
+                let _ = row_access(mut e, s, table, "owner", false, space.is_empty(), 0)?
+            } else if cmd.tag == "DROP SEQUENCE" {
+                if e.get(tx, catalog.sequence_key(name)?)?.is_none() { fail Diagnostic { code: "42809" } }
+            } else {
+                let table = read_schema(mut e, tx, name, key, 0)?
+                if (cmd.tag == "DROP VIEW") == table.view.is_empty() { fail Diagnostic { code: "42809" } }
+                let _ = row_access(mut e, s, table, "owner", false, space.is_empty(), 0)?
+            }
+            e.end_statement(tx)?
+        }
+        if owned_target {
+            let pair = (name.clone(), input.clone())
+            if temporary {
+                if !progress.owned_local.contains(pair) { progress.owned_local.push(move pair) }
+            } else if !progress.owned_shared.contains(pair) { progress.owned_shared.push(move pair) }
+        } else if temporary {
+            if !progress.local.contains(name) { progress.local.push(name.clone()) }
+        } else if !progress.shared.contains(name) { progress.shared.push(name.clone()) }
+    }
+    e.use_temporary(tx, false)?
+    true
+}
+
+priv fn remove_sequence(mut e: transactions.Engine, tx: u64, name: str)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    put(mut e, tx, catalog.sequence_key(name)?, .None)?
+    put(mut e, tx, catalog.table_key(name)?, .None)?
+    put(mut e, tx, catalog.relation_oid(name)?, .None)?
+}
+
+// A dependent view disappears. A referencing table survives and loses
+// just its FK. Neither blocks RESTRICT if it is itself an explicit target.
+priv fn drop_dependents(mut e: transactions.Engine, s: Session, names: Vec<str>, cascade: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if names.is_empty() { return }
+    let tx = s.tx
+    let group = catalog.tables()
+    for entry in e.reference_rows(tx, group.lower, group.upper)? {
+        let bytes = entry.value ?? fail catalog.Error.Corrupt
+        if bytes.is_empty() { continue }
+        let child = catalog.decode(bytes)?
+        if names.contains(child.name) { continue }
+        if !names.contains(child.view) && !(child.reference is .Some(fk) && names.contains(fk.parent)) { continue }
+        e.reference_lock(tx, entry.key, .TableAccessExclusive)?
+        let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
+        if current.is_empty() { continue }
+        let table = catalog.decode(current)?
+        let view = names.contains(table.view)
+        if !view && !(table.reference is .Some(fk) && names.contains(fk.parent)) { continue }
+        if !cascade { fail Diagnostic { code: "2BP01" } }
+        if in_use(s, table.name, false) { fail Diagnostic { code: "55006" } }
+        check_pending_references(s, table.name)?
+        if view { remove_table(mut e, tx, table)? }
+        else {
+            table.reference = .None
+            put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+        }
+    }
+}
+
+priv fn remove_drop_tables(mut e: transactions.Engine, s: Session, names: Vec<str>, temporary: bool, cascade: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    if !temporary { drop_dependents(mut e, s, names, cascade)? }
+    for name in names {
+        if in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
+        if temporary { put(mut e, tx, catalog.temporary_action(name)?, .None)? }
+        else { check_pending_references(s, name)? }
+        let table = read_schema(mut e, tx, name, catalog.table_key(name)?, 0)?
+        remove_table(mut e, tx, table)?
+    }
+}
+
+priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.DropCommand, mut progress: DropProgress)
+    -> Option<Output> needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let types = cmd.tag == "DROP TYPE" || cmd.tag == "DROP DOMAIN"
+    if types && current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
+    if cmd.tag == "DROP SEQUENCE" && (current_user(s) != login_name(s) || limited(e, s)?) { fail Diagnostic { code: "42501" } }
+    if !e.resume_write(tx)? {
+        if !types && !lock_drop_targets(mut e, s, now, cmd, mut progress)? { return .None }
+        e.start_at(tx, now)?
+    }
+    if cmd.tag != "DROP INDEX" && limited(e, s)? { fail Diagnostic { code: "0A000" } }
+    if types {
+        drop_types(mut e, s, cmd)?
+    } else {
+        // Shared writes can wait and replay. Private writes cannot wait.
+        for temporary in [false, true] {
+            let names = if temporary { progress.local } else { progress.shared }
+            let owned = if temporary { progress.owned_local } else { progress.owned_shared }
+            if names.is_empty() && owned.is_empty() { continue }
+            e.use_temporary(tx, temporary)?
+            if cmd.tag == "DROP INDEX" {
+                for name in names { drop_index(mut e, s, name, temporary)? }
+            } else if cmd.tag == "DROP SEQUENCE" {
+                for (owner, seq_name) in owned { drop_owned_sequence(mut e, s, owner, seq_name, temporary, cmd.cascade)? }
+                for name in names { remove_sequence(mut e, tx, name)? }
+            } else { remove_drop_tables(mut e, s, names, temporary, cmd.cascade)? }
+        }
+    }
+    e.end_statement(tx)?
+    progress = .{}
+    .Some(.Command(cmd.tag.clone()))
+}
+
+priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, seq_name: str, temporary: bool, cascade: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    if in_use(s, owner, temporary) { fail Diagnostic { code: "55006" } }
+    let key = catalog.table_key(owner)?
+    let .Some(bytes) = locked(mut e, tx, key)? else { fail Diagnostic { code: "42P01" } }
+    if bytes.is_empty() { fail Diagnostic { code: "42809" } }
+    let table = decode_table_schema(owner, bytes)?
+    let .Some(pos) = find_owned_sequence(table, seq_name) else { return }
+    if !table.columns[pos].identity.is_empty() || (!cascade && !table.columns[pos].no_default && table.columns[pos].default_expr.is_empty()) {
+        fail Diagnostic { code: "2BP01" }
+    }
+    let oid = relation_identity(mut e, tx, owner)?.oid
+    put(mut e, tx, sequence_key(table, oid, pos), .None)?
+    table.columns[pos].serial = false
+    table.columns[pos].no_default = false
+    table.columns[pos].sequence = ""
+    let _ = reserve_table_definition(mut e, tx, table, .None)?
+    put(mut e, tx, key, .Some(catalog.encode(table)?))?
+}
+
+// Domains are the only user-defined types stored independently by this catalog.
+// parser.ddl and catalog.Field reject domain column types, views project only
+// base columns, check_stored binds without domains, and domain_definition
+// accepts only built-in base types, so persisted catalog objects cannot depend
+// on a domain. A relation's row type is an internal dependency under CASCADE.
+priv fn drop_types(mut e: transactions.Engine, s: Session, cmd: parser.DropCommand)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let keys: Vec<Vec<u8>> = []
+    for (space, input) in cmd.targets {
+        let spaces: Vec<str> = if space.is_empty() { search_path(s) } else { [space.clone()] }
+        if !space.is_empty() && space != "pg_catalog" && !schema_exists(mut e, tx, space)? {
+            if cmd.missing_ok { continue }
+            fail Diagnostic { code: "3F000" }
+        }
+        let other = if cmd.tag == "DROP TYPE" { "2BP01" } else { "42809" }
+        if space.is_empty() || space == "pg_catalog" {
+            for kind in catalog_types() { if kind.name == input { fail Diagnostic { code: other } } }
+        }
+        let found = for schema in spaces {
+            let name = relation_name(schema, input)
+            let key = catalog.domain_key(name)?
+            if keys.contains(key) { break true }
+            if locked(mut e, tx, key)?.is_some() { keys.push(key); break true }
+            if e.get(tx, catalog.table_key(name)?)? is .Some(bytes) && !bytes.is_empty() { fail Diagnostic { code: other } }
+        } else { false }
+        if !found && !cmd.missing_ok { fail Diagnostic { code: "42704" } }
+    }
+    for key in keys { put(mut e, tx, key, .None)? }
+}
