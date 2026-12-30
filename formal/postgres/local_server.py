@@ -15,7 +15,7 @@ import psycopg
 from psycopg import pq
 
 from harness.reference import reference_dsn
-from harness.sql import check as compare, expect_raises, local_dsn, observe, psql
+from harness.sql import check as compare, check_mutations, expect_raises, local_dsn, observe, psql
 
 HERE = Path(__file__).resolve().parent
 wire = runpy.run_path(str(HERE / "simple_frames.py"))
@@ -237,7 +237,7 @@ def controls(transcript):
         ("reconnect", (0, "1|固\n2|keep\n3|private\n".encode(), b"")),
         ("reuse", (1, b"BEGIN\n", b"ERROR:  55P03\n")),
     ]
-    return wire["check_mutations"](verify, transcript, changes)
+    return check_mutations(verify, transcript, changes)
 
 
 def reference(dsn):

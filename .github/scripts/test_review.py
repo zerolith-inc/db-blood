@@ -118,8 +118,8 @@ class ReviewTest(unittest.TestCase):
         }
         compacted, payload = compact(inputs, 500)
         self.assertLessEqual(len(payload.encode()), 500)
-        for path in ("docs/milestones.md", ".ael/phase1.k", ".ael/evidence.k"):
-            self.assertEqual(compacted["contracts"][path], inputs["contracts"][path])
+        for path, expected in (("docs/milestones.md", "m"), (".ael/phase1.k", "p"), (".ael/evidence.k", "base_evidence")):
+            self.assertEqual(compacted["contracts"][path], expected)
         self.assertIn("read_source", compacted["contracts"][".ael/control.k"])
 
     def test_safety_block_falls_back_through_configured_models_only_on_safety_errors(self):

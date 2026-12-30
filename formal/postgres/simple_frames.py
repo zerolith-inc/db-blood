@@ -6,7 +6,7 @@ from struct import pack, unpack_from
 
 from psycopg import pq
 
-from harness.sql import check as compare, expect_raises
+from harness.sql import check as compare, check_mutations
 # local_process.py and tls_process.py also load message and string via runpy.
 from harness.wire import IDLE, WireSession, column, columns, complete, description, message, query, receive, row, string
 
@@ -155,14 +155,3 @@ def controls(transcript):
         ("after rollback", [*transcript["private"][:-1], result[-1]]),
     ]
     return check_mutations(verify, transcript, changes)
-
-
-def check_mutations(verify, transcript, changes):
-    """Require each altered stage to fail on the exact expected and observed values."""
-    count = 0
-    for stage, changed in changes:
-        exc = expect_raises(AssertionError, verify, transcript | {stage: changed})
-        if exc.args != ((stage, transcript[stage], changed),):
-            raise exc
-        count += 1
-    return count

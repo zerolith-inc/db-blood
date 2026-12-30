@@ -1,6 +1,5 @@
 """Exercise authenticated libpq and pgJDBC startup on a disposable loopback server."""
 import os
-import runpy
 import secrets
 import socket
 import ssl
@@ -16,11 +15,9 @@ from psycopg.pq import TransactionStatus
 
 from harness.local import free_port, init_cluster
 from harness.reference import clear_pg_env
-from harness.sql import check as compare, observe, psql
+from harness.sql import check as compare, check_mutations, observe, psql
 from harness.wire import (ACTIVE, FAILED, IDLE, NESTED, NO_TX, WireSession, complete, query as query_frame,
                           receive, startup as packet, status)
-
-check_mutations = runpy.run_path(str(Path(__file__).with_name("simple_frames.py")))["check_mutations"]
 
 
 def check(label, actual, expected):

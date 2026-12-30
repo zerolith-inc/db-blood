@@ -174,6 +174,17 @@ def expect_raises(exc_type, fn, *args, **kwargs):
     raise AssertionError(("unexpected success", getattr(fn, "__name__", fn), args))
 
 
+def check_mutations(verify, transcript, changes):
+    """Require each altered stage to fail on the exact expected and observed values."""
+    count = 0
+    for stage, changed in changes:
+        exc = expect_raises(AssertionError, verify, transcript | {stage: changed})
+        if exc.args != ((stage, transcript[stage], changed),):
+            raise exc
+        count += 1
+    return count
+
+
 def expect_sqlstate(conn, sql, code):
     exc = expect_raises(psycopg.Error, conn.execute, sql)
     if exc.sqlstate != code:
