@@ -1,0 +1,130 @@
+namespace zerolith
+
+@tag("native")
+test "parked read leaves queued bytes in the socket and arms an edge only on new input" {
+    provide { runtime.Live, tls.OpenSsl } {
+        let listener = std.sys.Net.listen(.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.Net.connect(.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let c = read_client(7, "SELECT 1")
+        c.fd = accept_registered_raw(listener, mut poll, 7)?
+        defer close_socket(c.fd, mut c.stream)
+        update_watch(mut c, mut poll)?
+        assert c.watch is .Parked
+        c.queued = 0
+        c.input.clear()
+        c.query = .Reading(1)
+        update_watch(mut c, mut poll)?
+        assert c.watch is .Parked
+        c.query = .Complete
+        update_watch(mut c, mut poll)?
+        assert c.watch is .Read
+
+        c.query = .Reading(2)
+        update_watch(mut c, mut poll)?
+        send_query_frame(peer, "SELECT 2")?
+        let events = Vec.with_capacity(std.sys.POLL_BATCH)
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(1000000000))? == 1
+        c.notified = true
+        assert !prepare(mut c, 2) && c.input.is_empty()
+        update_watch(mut c, mut poll)?
+        assert c.watch is .Paused
+        // The modification can rearm an existing edge once.
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0
+        c.query = .Complete
+        update_watch(mut c, mut poll)?
+        assert c.watch is .Read
+        let _ = prepare(mut c, 3)
+        assert pgwire.decode(c.input.view_of())? is .Some((.Query("SELECT 2"), _))
+    }
+}
+
+priv layer ShortWrite(short_fd: i32, blocked_fd: i32): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, buf: std.bytes.Bytes, start: u64) -> u64 fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() == short_fd {
+            let prefix = std.bytes.Bytes.from_vec(buf.view_of()[start..start + 2].to_vec())
+            return std.sys.Net.send_from(fd, prefix, 0)?
+        }
+        if fd.borrow().raw_fd() == blocked_fd { fail std.sys.io(.WouldBlock, "backpressure") }
+        fail std.sys.io(.BrokenPipe, "peer disconnected")
+    }
+    ..
+}
+
+@tag("native")
+test "read send handoff returns unsent bytes, isolates disconnect and preserves socket ownership" {
+    provide { runtime.Live, tls.OpenSsl, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = transactions.Engine.new(branches.Database.open(path, .Create, .{ bytes: [4; 16] })?)
+        defer transactions.Engine.close(move e)
+        let listener = std.sys.Net.listen(.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let waker = std.sys.Poller.waker(mut poll, .{ raw: WAL_WAKE_TOKEN })?
+        defer std.sys.Waker.release(move waker)
+        let (lane, fast, scans, replies) = open_read_lane(false, true)
+        defer release_read_lane(move lane, move fast, move scans, move replies)
+        let (jobs, done, wake) = open_read_writer(mut lane)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Sink.release(move done)
+        defer std.sync.Shared.release_atomic(move wake)
+        let clients: Vec<Client> = []
+        defer { for i in 0..clients.len() { close_socket(clients[i].fd, mut clients[i].stream) } }
+        let peers: Vec<std.os.Fd> = []
+        defer { for fd in move peers { std.sys.Net.close_quiet(move fd) } }
+        let active: Vec<u64> = []
+        let slots: Map<u64, u64> = Map.new()
+        let owner = executor.Session.new(0)
+        let _ = owner.query_live(mut e, "CREATE TABLE t(k int PRIMARY KEY); INSERT INTO t VALUES (7)")?
+        for i in 0..4 {
+            peers.push(std.sys.Net.connect(.localhost(port), .None)?)
+            let pid = (i + 1).to_u32()
+            let c = read_client(pid, "SELECT k FROM t WHERE k=7")
+            c.fd = accept_registered_raw(listener, mut poll, pid.to_u64())?
+            assert dispatch_read(mut lane, fast, scans, mut c, mut e, 0, true)
+            update_watch(mut c, mut poll)?
+            slots.insert(pid.to_u64(), i)
+            clients.push(move c)
+        }
+        stop_read_lane(fast, scans)
+        run_read_worker(read_worker_context(lane, 1), waker, fast, scans, replies)
+        drain_read_lane(mut lane, replies, mut clients, mut active, slots, mut e, mut poll)?
+        assert lane.sending && lane.outstanding == 0 && jobs.len() == 1
+        for c in clients { assert c.query is .SendingRead && c.output.is_empty() }
+        assert !cancel_inflight_read(mut lane, mut clients[0], mut e, 1)?
+        std.sync.Channel.close(jobs)
+        // A reset during a loan cannot release the socket to another client.
+        clients[2].closing = true
+        activate(mut active, mut clients[2], 2)
+        let (_, line) = pgwire.mint()?
+        let verifier = pgwire.Verifier.parse(line)?
+        service_clients(mut clients, mut active, mut slots, verifier, .None, mut e, mut poll, mut lane)?
+        assert clients.len() == 4 && slots.lookup(3) == .Some(2)
+        assert !prepare(mut clients[0], 2) && clients[0].queued == 0
+        provide { ShortWrite(clients[0].fd, clients[1].fd) } {
+            send_read_replies(true, jobs, done, wake, waker)
+        }
+        drain_read_lane(mut lane, replies, mut clients, mut active, slots, mut e, mut poll)?
+        assert !lane.sending && active.len() == 4
+        assert clients[0].watch is .Write && clients[1].watch is .Write
+        let full = clients[1].output.view_of().to_vec()
+        assert clients[0].output.len() + 2 == full.len()
+        assert clients[2].closing && clients[2].query is .Complete && clients[2].output.is_empty()
+        assert clients[3].closing && clients[3].query is .Complete && clients[3].output.is_empty()
+        assert transfer(mut clients[0], true)
+        let received = std.bytes.Bytes.new()
+        while received.len() < full.len() { assert std.sys.Net.recv_upto(peers[0], mut received, 256)? != 0 }
+        assert std.bytes.eq(received.view_of(), full)
+        let frames = decode_wire_frames(full)?
+        assert frames.len() == 4 && frames[1] == ('D', [0, 1, 0, 0, 0, 1, '7']) && frames[3] == ('Z', ['I'])
+    }
+}
