@@ -498,8 +498,64 @@ def _extract_test_item_name(item):
         return None
     name_literal = item[i:end_lit]
     j = end_lit
-    while j < n and item[j] in " \t\r\n":
+    while j < n:
+        if item[j] in " \t\r\n":
+            j += 1
+            continue
+        if item.startswith("//", j):
+            nl = item.find("\n", j + 2)
+            j = n if nl < 0 else nl + 1
+            continue
+        break
+    # Optional seeded / property test parameters, e.g. `(seed: u64, mut t: std.Tape)`.
+    if j < n and item[j] == "(":
+        pdepth = 1
         j += 1
+        while j < n and pdepth > 0:
+            jumped = _skip_blood_token(item, j)
+            if jumped is not None:
+                j = jumped
+                continue
+            if item[j] == "(":
+                pdepth += 1
+            elif item[j] == ")":
+                pdepth -= 1
+            j += 1
+        if pdepth != 0:
+            return None
+    # Optional `needs { ... }` / `fails { ... }` clauses before the test body `{ ... }`.
+    while j < n:
+        while j < n:
+            if item[j] in " \t\r\n":
+                j += 1
+                continue
+            if item.startswith("//", j):
+                nl = item.find("\n", j + 2)
+                j = n if nl < 0 else nl + 1
+                continue
+            break
+        clause = re.match(r"(needs|fails)\b", item[j:])
+        if not clause:
+            break
+        j += clause.end()
+        while j < n and item[j] in " \t\r\n":
+            j += 1
+        if j >= n or item[j] != "{":
+            return None
+        cdepth = 1
+        j += 1
+        while j < n and cdepth > 0:
+            jumped = _skip_blood_token(item, j)
+            if jumped is not None:
+                j = jumped
+                continue
+            if item[j] == "{":
+                cdepth += 1
+            elif item[j] == "}":
+                cdepth -= 1
+            j += 1
+        if cdepth != 0:
+            return None
     if j >= n or item[j] != "{":
         return None
     depth = 0
@@ -554,7 +610,7 @@ def modifies_existing_tests(file_entry, read_base_blob=None):
             bi += 1
         else:
             added.append(item)
-    if bi != len(base_items) or not added:
+    if bi != len(base_items):
         return True
     for item in added:
         name = _extract_test_item_name(item)
@@ -749,13 +805,17 @@ def format_rejection_comment(stage_label, reasons):
     )
 
 
-def ensure_label(name):
-    color, description = LABELS[name]
-    try:
-        api_request(f"{API}/labels", {"name": name, "color": color, "description": description})
-    except urllib.error.HTTPError as exc:
-        if exc.code != 422:
-            raise
+def clear_readiness_labels(number, pr, *, req=api_request):
+    """Immediately drop stale readiness/manual labels from an older revision before new checks."""
+    present = {lbl.get("name") for lbl in (pr.get("labels") or []) if isinstance(lbl, dict)}
+    for stale in ("triage/ready", "triage/manual"):
+        if stale in present:
+            encoded = stale.replace("/", "%2F")
+            try:
+                req(f"{API}/issues/{number}/labels/{encoded}", method="DELETE")
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
 
 
 def set_triage_label(number, target_label, *, req=api_request):
@@ -945,6 +1005,24 @@ def reconcile_reused_verdict(number, head_sha, snapshot_body, conclusion, *, req
     label_pr_for_snapshot(number, head_sha, snapshot_body, target, req=req)
 
 
+def resolve_patch_base_sha(pr, head_sha, *, req=api_request):
+    """Return the exact trusted merge-base commit that GitHub diffed the fork against, or None."""
+    base_ref_sha = ((pr.get("base") or {}).get("sha") or "").strip()
+    if not base_ref_sha:
+        return None
+    try:
+        cmp_data = req(f"{API}/compare/{base_ref_sha}...{head_sha}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    mb = ((cmp_data.get("merge_base_commit") or {}).get("sha") or "").strip()
+    if re.fullmatch(r"[0-9a-f]{40}", mb):
+        if subprocess.run(["git", "merge-base", "--is-ancestor", mb, "HEAD"]).returncode == 0:
+            return mb
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("gate", "slop"), required=True)
@@ -967,11 +1045,22 @@ def main(argv=None):
         print("Superseded revision")
         return 0
 
+    # Drop any readiness/manual badge from a previous revision before further network or git work.
+    clear_readiness_labels(number, pr)
+
     base_sha = (
         git("merge-base", pr["base"]["sha"], "HEAD")
         if (pr.get("base") or {}).get("sha")
         else git("rev-parse", "HEAD")
     )
+    patch_base_cache = []
+
+    def read_fork_base_blob(path):
+        if not patch_base_cache:
+            patch_base_cache.append(resolve_patch_base_sha(pr, head_sha))
+        mb = patch_base_cache[0]
+        return None if mb is None else git_blob_exact(mb, path)
+
     check_name = f"triage/fork · PR #{number}"
     gate_id = f"{number}:gate:{head_sha}"
     files = fetch_pr_files(number)
@@ -990,7 +1079,7 @@ def main(argv=None):
         files,
         open_prs,
         resolve_issue,
-        read_base_blob=lambda path: git_blob_exact(base_sha, path),
+        read_base_blob=read_fork_base_blob,
     )
 
     if args.stage == "gate":
@@ -1006,13 +1095,6 @@ def main(argv=None):
                 )
             write_github_output(args.github_output, "passed", "false")
             return 0
-
-        # Clear any stale triage/* label from an earlier revision before Stage 2 runs.
-        slop_id = slop_identity(number, base_sha, head_sha, pr, accepted_issues)
-        existing_runs = api_request(f"{API}/commits/{head_sha}/check-runs?per_page=100").get("check_runs") or []
-        if find_matching_slop_run(existing_runs, check_name, slop_id) is None:
-            if pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
-                set_triage_label(number, None)
 
         write_github_output(args.github_output, "passed", "true")
         print(f"PR #{number} passed Stage 1 structural triage.")
@@ -1039,16 +1121,12 @@ def main(argv=None):
         print(f"Reconciled cached Stage 2 triage verdict ({prior_run['conclusion']}) for {head_sha[:12]}")
         return 0
 
-    if pr_matches_snapshot(api_request(f"{API}/pulls/{number}"), head_sha, snapshot_body):
-        set_triage_label(number, None)
-
     payload = build_slop_payload(pr, files, accepted_issues)
-    existing_labels = {lbl.get("name") for lbl in (pr.get("labels") or []) if isinstance(lbl, dict)}
     incomplete_patches = not has_complete_patches(pr, files)
     if (
         incomplete_patches
         or len(payload.encode("utf-8")) > MAX_TRIAGE_BYTES
-        or ("triage/ready" in existing_labels and count_prior_slop_runs(number) > MAX_SLOP_RUNS_PER_PR * 5)
+        or count_prior_slop_runs(number) > MAX_SLOP_RUNS_PER_PR * 5
     ):
         if not label_pr_for_snapshot(number, head_sha, snapshot_body, "triage/manual"):
             print("Superseded revision or edited body before manual handoff")

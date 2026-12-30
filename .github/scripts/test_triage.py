@@ -11,8 +11,11 @@ has_complete_patches = TRIAGE["has_complete_patches"]
 slop_identity = TRIAGE["slop_identity"]
 pr_matches_snapshot = TRIAGE["pr_matches_snapshot"]
 split_blood_top_level_items = TRIAGE["split_blood_top_level_items"]
+extract_test_item_name = TRIAGE["_extract_test_item_name"]
 close_pr_for_snapshot = TRIAGE["close_pr_for_snapshot"]
 reconcile_reused_verdict = TRIAGE["reconcile_reused_verdict"]
+clear_readiness_labels = TRIAGE["clear_readiness_labels"]
+resolve_patch_base_sha = TRIAGE["resolve_patch_base_sha"]
 
 VALID_BODY = """## Summary
 
@@ -46,7 +49,7 @@ test "existing check stays intact" {
 
 
 def make_pr(*, body=VALID_BODY, login="alice", user_type="User", assoc="FIRST_TIME_CONTRIBUTOR",
-            number=200, head_sha="a" * 40, changed_files=None):
+            number=200, head_sha="a" * 40, changed_files=None, labels=None):
     pr = {
         "number": number,
         "title": "fix(executor): handle empty array literal slice",
@@ -54,6 +57,7 @@ def make_pr(*, body=VALID_BODY, login="alice", user_type="User", assoc="FIRST_TI
         "state": "open",
         "draft": False,
         "author_association": assoc,
+        "labels": labels or [],
         "user": {"login": login, "type": user_type},
         "head": {"sha": head_sha, "repo": {"full_name": f"{login}/db"}},
         "base": {"sha": "b" * 40},
@@ -64,19 +68,28 @@ def make_pr(*, body=VALID_BODY, login="alice", user_type="User", assoc="FIRST_TI
 
 
 class TriageStage1Test(unittest.TestCase):
-    def test_blood_top_level_splitter_parses_all_repository_test_files(self):
+    def test_blood_top_level_splitter_recognizes_every_repository_test(self):
         test_files = [
             p for p in REPO_ROOT.rglob("*_tests.blood")
             if ".agents/" not in p.as_posix()
         ]
         self.assertGreater(len(test_files), 50)
+        recognized_tests = 0
         for path in test_files:
             items = split_blood_top_level_items(path.read_text(encoding="utf-8"))
             self.assertGreaterEqual(len(items), 2, path)
+            for item in items:
+                if extract_test_item_name(item) is not None:
+                    recognized_tests += 1
+        # Every test in the workspace (including seeded & Tape tests in visibility_tests.blood) is recognized.
+        self.assertGreaterEqual(recognized_tests, 1033)
 
-    def test_ordinary_bugfix_with_new_test_file_or_appended_top_level_test_passes(self):
+    def test_ordinary_bugfix_with_new_seeded_or_appended_tests_and_comment_fixes_passes(self):
         pr = make_pr()
-        base_blobs = {"pkg/executor/integer_tests.blood": SAMPLE_BASE_TEST}
+        base_blobs = {
+            "pkg/executor/integer_tests.blood": SAMPLE_BASE_TEST,
+            "visibility_tests.blood": SAMPLE_BASE_TEST,
+        }
         files = [
             {
                 "filename": "pkg/executor/array_expr.blood",
@@ -93,21 +106,40 @@ class TriageStage1Test(unittest.TestCase):
                 "patch": "@@ -0,0 +1,4 @@\n+namespace executor\n+test \"empty_array\" {\n+    assert true\n+}\n",
             },
             {
+                # Appending both a seeded property test and a fails-clause test + standalone top-level comment.
                 "filename": "pkg/executor/integer_tests.blood",
                 "status": "modified",
-                "additions": 6,
+                "additions": 10,
                 "deletions": 0,
                 "patch": (
-                    "@@ -5,3 +5,9 @@\n"
+                    "@@ -5,3 +5,13 @@\n"
                     "     let msg = \"interpolation ${if true { \"{ok}\" } else { \"no\" }}\"\n"
                     "     assert msg.len() > 0\n"
                     " }\n"
                     "+\n"
                     "+// Regression for empty array slice\n"
-                    "+@tag(\"native\")\n"
-                    "+test \"appended regression test\" {\n"
+                    "+@tag(\"generated\")\n"
+                    "+test \"appended generated test\" (seed: u64, mut t: std.Tape) {\n"
+                    "+    assert seed >= 0 && t.pick(2) < 2\n"
+                    "+}\n"
+                    "+\n"
+                    "+test \"appended fallible test\" fails { NotFound } {\n"
                     "+    assert 1 + 1 == 2\n"
                     "+}\n"
+                ),
+            },
+            {
+                # Standalone comment-only addition leaving all declarations unchanged.
+                "filename": "visibility_tests.blood",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 0,
+                "patch": (
+                    "@@ -1,3 +1,4 @@\n"
+                    " namespace executor\n"
+                    "+// Clarify test module purpose\n"
+                    " \n"
+                    " @tag(\"native\")\n"
                 ),
             },
         ]
@@ -117,6 +149,25 @@ class TriageStage1Test(unittest.TestCase):
         self.assertTrue(passed, reasons)
         self.assertEqual(reasons, [])
         self.assertEqual(accepted, [])
+
+    def test_resolve_patch_base_sha_uses_fork_merge_base_when_main_moved_ahead(self):
+        old_anc = TRIAGE["git"]("rev-parse", "HEAD~1")
+        main_tip = TRIAGE["git"]("rev-parse", "HEAD")
+        pr = make_pr()
+        pr["base"]["sha"] = main_tip
+
+        def fake_compare(url, data=None, method=None):
+            self.assertIn(f"/compare/{main_tip}...{'a' * 40}", url)
+            return {"merge_base_commit": {"sha": old_anc}}
+
+        resolved = resolve_patch_base_sha(pr, "a" * 40, req=fake_compare)
+        self.assertEqual(resolved, old_anc)
+
+        # Untrusted non-ancestor SHA from compare fails closed to None.
+        bad = resolve_patch_base_sha(
+            pr, "a" * 40, req=lambda *a, **k: {"merge_base_commit": {"sha": "f" * 40}}
+        )
+        self.assertIsNone(bad)
 
     def test_html_comment_issue_reference_does_not_count_as_linked_issue(self):
         body = VALID_BODY.replace("## Summary\n", "## Summary\n<!-- Closes #42 -->\n")
@@ -305,8 +356,50 @@ class TriageStage1Test(unittest.TestCase):
         pr_neg = make_pr(body=negated)
         self.assertFalse(evaluate_stage1(pr_neg, file_ok, [pr_neg], lambda _: None)[0])
 
-    def test_stage2_completeness_close_rollback_and_reuse_reconciliation(self):
-        pr_a = make_pr(body=VALID_BODY, head_sha="1" * 40, changed_files=1)
+    def test_rejects_bot_accounts_blank_verification_and_flooding(self):
+        file_ok = [{"filename": "docs/development.md", "status": "modified", "additions": 2, "deletions": 2, "patch": "@@\n-a\n+b\n"}]
+
+        bot_pr = make_pr(login="autopr[bot]", user_type="Bot")
+        passed, reasons, _ = evaluate_stage1(bot_pr, file_ok, [bot_pr], lambda _: None)
+        self.assertFalse(passed)
+        self.assertTrue(any("Autonomous bot accounts" in r for r in reasons))
+
+        blank_ver = VALID_BODY.replace(
+            "- Commands run: `nix develop -c blood test -k array_expr`\n"
+            "- Observed results: 14 passed, 0 failed\n"
+            "- Unexecuted checks / remaining gaps: Full sanitizer matrix not run locally on laptop",
+            "- Commands run:\n- Observed results:\n- Unexecuted checks / remaining gaps:",
+        )
+        pr_blank = make_pr(body=blank_ver)
+        passed, reasons, _ = evaluate_stage1(pr_blank, file_ok, [pr_blank], lambda _: None)
+        self.assertFalse(passed)
+        self.assertTrue(any("## Verification" in r for r in reasons))
+
+        pr = make_pr()
+        flood = [make_pr(number=200 + i) for i in range(4)]
+        passed, reasons, _ = evaluate_stage1(pr, file_ok, flood, lambda _: None)
+        self.assertFalse(passed)
+        self.assertTrue(any("at most 3 pull requests" in r for r in reasons))
+
+    def test_stage2_identity_readiness_cleanup_completeness_and_race_guards(self):
+        pr_a = make_pr(body=VALID_BODY, head_sha="1" * 40, changed_files=1, labels=[{"name": "triage/ready"}])
+        pr_b = make_pr(body=VALID_BODY + "\nExtra verification claim", head_sha="1" * 40, changed_files=1)
+        pr_c = make_pr(body=VALID_BODY, head_sha="2" * 40, changed_files=1)
+
+        id_a = slop_identity(200, "b" * 40, "1" * 40, pr_a, [])
+        id_b = slop_identity(200, "b" * 40, "1" * 40, pr_b, [])
+        id_c = slop_identity(200, "b" * 40, "2" * 40, pr_c, [])
+        self.assertTrue(id_a.startswith("200:slop:"))
+        self.assertNotEqual(id_a, "200:gate:" + "1" * 40)
+        self.assertNotEqual(id_a, id_b)
+        self.assertNotEqual(id_a, id_c)
+
+        deleted = []
+        clear_readiness_labels(200, pr_a, req=lambda url, data=None, method=None: deleted.append((method, url)))
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(deleted[0][0], "DELETE")
+        self.assertTrue(deleted[0][1].endswith("/labels/triage%2Fready"))
+
         complete_file = {"filename": "docs/a.md", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@\n+ok\n"}
         binary_file = {"filename": "docs/logo.png", "status": "added", "additions": 0, "deletions": 0}
         empty_patch = {"filename": "docs/a.md", "status": "modified", "additions": 1, "deletions": 0, "patch": ""}
@@ -315,8 +408,11 @@ class TriageStage1Test(unittest.TestCase):
         self.assertFalse(has_complete_patches(pr_a, [empty_patch]))
         self.assertFalse(has_complete_patches(make_pr(changed_files=401), [complete_file]))
 
-        # Simulate a contributor push racing right between GET and PATCH(state=closed):
-        # close_pr_for_snapshot must immediately reopen and omit stale labels/comments.
+        self.assertTrue(pr_matches_snapshot(pr_a, "1" * 40, VALID_BODY))
+        self.assertFalse(pr_matches_snapshot(pr_c, "1" * 40, VALID_BODY))
+        self.assertFalse(pr_matches_snapshot(pr_b, "1" * 40, VALID_BODY))
+        self.assertFalse(pr_matches_snapshot(dict(pr_a, state="closed"), "1" * 40, VALID_BODY))
+
         calls = []
 
         def raced_api(url, data=None, method=None):
@@ -329,12 +425,10 @@ class TriageStage1Test(unittest.TestCase):
                 return make_pr(body=VALID_BODY, head_sha="2" * 40)
             raise AssertionError(f"Unexpected call after raced close: {(method, url, data)}")
 
-        closed = close_pr_for_snapshot(200, "1" * 40, VALID_BODY, ["slop"], "Stage 2", req=raced_api)
-        self.assertFalse(closed)
+        self.assertFalse(close_pr_for_snapshot(200, "1" * 40, VALID_BODY, ["slop"], "Stage 2", req=raced_api))
         self.assertEqual([c[0] for c in calls], ["GET", "PATCH", "PATCH"])
         self.assertEqual(calls[-1][2], {"state": "open"})
 
-        # Simulate cached Stage 2 verdict reconciliation on reopen / revert.
         recon_calls = []
 
         def ok_api(url, data=None, method=None):
