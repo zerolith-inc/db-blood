@@ -18,7 +18,7 @@ flowchart TD
     view["Versioned catalog and storage"] -->|"Visible rows and indexes"| exec
     exec -->|"Bounded result batches"| sql
     exec -->|"Private transaction changes"| order["Validate in database order"]
-    admin["Scoped management operation"] -->|"Intent and request identity"| order
+    admin["Management dispatch"] -->|"Authorized intent and request identity"| order
     order -->|"Ordered group"| log["Durable log and HA agreement"]
     log -->|"Durable prefix"| publish["Publish one coherent version per commit"]
     publish -->|"New roots"| view
@@ -31,13 +31,17 @@ Edges show ownership and data movement. A worker can call several stages inline.
 | Owner | Owns | Boundary |
 | --- | --- | --- |
 | Session | Socket, protocol order, transaction handle, prepared statements, portal position, cancellation | Decode once. Preserve Simple and Extended error timing, formats, Flush and Sync. Workers never race to write a socket. |
+| Management dispatch | CLI and API authorization, request identity, retry lookup and rollout state | Check current authority before consulting a receipt. Match the canonical payload under the [request key](../.ael/control.k). Return a recorded outcome or reject a mismatch. Submit new work to Commit, which repeats the check in order to settle concurrent retries. |
 | Admission | Global capacity, fair scheduling by protected branch, work-branch surplus | Reserve progress for recovery and cancellation. Charge queue slots, outstanding bytes and CPU across all session owners. |
+| Workers | Execution of admitted tasks, local scratch and cancellation checks | Return results and release reservations on completion or cancellation. Never select a new view or publish edits independently. |
 | Catalog and binder | Object identity, schema revision, dependency edges, type and operator semantics | Produce typed slots, coercions, comparison and hashing rules, volatility, privileges and result metadata. Names resolve within the effective namespace. |
 | Planner | Equivalent rewrites, eligible access paths, required order, row demand and work estimates | Every path states its ordering, columns, residual checks, blocking behavior and memory needs. |
 | Executor | Operator state, bounded batches and backpressure | Consume demand from a client or parent operator. Produce rows or stage edits without publishing them. |
 | Transactions | View acquisition, private changes, predicates, locks, savepoints and logical charges | All access paths use the same visibility and conflict rules, including empty reads. |
 | Storage | Sorted runs, point and range cursors, block cache, checkpoint and reclamation | Return versions in key order under a pin. Expose observed work, never decide user authorization. |
-| Commit | Per-database order, durability, receipts, publication and recovery | Publish only complete durable decisions. The archive advertises its own independently restorable position. |
+| Commit | Per-database order, durability, receipts, publication and recovery | Publish only complete durable decisions. Record terminal management rejections as well as successful outcomes. |
+| Background scheduler | Bounded scheduling and retries for checkpoint, compaction, archive and collection jobs | Charge each job to Admission. Storage controls local generations and deletion. The archive publisher controls the external restore point. |
+| Archive publisher | Pinned uploads, dependency verification and conditional publication | Resolve a lost publication reply against the selected manifest before retrying. Advertise only an independently restorable position. |
 
 ### Read example
 
@@ -68,13 +72,17 @@ Use stable internal object IDs for new storage keys. Resolve SQL names and Postg
 
 Start with shared immutable indexed runs and branch-local deltas. Read overlapping blocks on demand, bound cache residency by bytes, and keep pinned data recoverable even after cache eviction. Compare point seeks and streaming merges with the eager branch model. Measure startup memory, cold reads, reclaimed bytes, write amplification and temporary space under concurrent checkpoints. An ordinary fork shares the committed tail and run roots. A masked fork must prevent access to unmasked ancestors. A diff pins both cuts and the common base, traverses changed ranges and drops reverted edits.
 
-Every task needs a bounded queue and memory reservation. Stop producing batches on a full output buffer. Reserve resources for lock wakeups, cancellation and recovery independently. Blocking operators may spill only to accounted temporary storage with cancellation cleanup. If exact execution cannot complete within limits, surface the applicable error. Never truncate silently. Budget compaction and archive I/O separately, recheck retained roots immediately before deletion, and apply backpressure before losing space needed for safe publication.
+Compare against a copy-on-write tree on the same update and retention trace. Reject a layout that loses a retained view, copies inherited rows on an ordinary fork, or exceeds the agreed write amplification or peak space budget during checkpoint and catch-up. Count both generations, temporary output and retained log bytes. A faster seek cannot offset a failed bound.
+
+Storage coordinates [collection](../.ael/archive_gc.k) with the archive publisher. Register the upload pin before copying and protect the previous restore point until its replacement is verified and published. Serialize the final deletion check with pin admission and root changes. Include late pins, retained branches, published roots, in-flight uploads and their transitive dependencies. Stop collection if reachability is uncertain. Retain uncovered log records during an outage.
+
+Every task needs a bounded queue and memory reservation. Stop producing batches on a full output buffer. Reserve resources for lock wakeups, cancellation and recovery independently. Blocking operators may spill only to accounted temporary storage with cancellation cleanup. If exact execution cannot complete within limits, surface the applicable error. Never truncate silently. Budget compaction and archive I/O separately and apply backpressure before losing space needed for safe publication.
 
 ## Phase 2 boundaries
 
 | Work | Design consequence |
 | --- | --- |
-| [M9 rollout](https://github.com/zerolith-inc/db/issues/217) and [SDK](https://github.com/zerolith-inc/db/issues/218) | Keep rollout first. Freeze destination IDs. Recheck authority and schema per destination and commit DDL with its receipt. Lost replies must resume without reapplying. Keep typed clients on public SQL and management protocols. |
+| [M9 rollout](https://github.com/zerolith-inc/db/issues/217) and [SDK](https://github.com/zerolith-inc/db/issues/218) | Keep rollout first. Freeze destination IDs and migration definition. Require explicit canary start and stage promotion. Recheck authority and schema per destination and commit DDL, checks and receipt together. On failure roll back that destination's uncommitted work, pause new admissions and reconcile in-flight receipts, including lost replies. Resume only unfinished work. Repair committed changes by forward migration. Keep typed clients on public SQL and management protocols. |
 | [M10 exact retrieval](https://github.com/zerolith-inc/db/issues/219) | Bind graph, text and vector operators to the same scoped row identities and view. Establish exact execution before indexed alternatives. Exclude unauthorized candidates before computing statistics, ranks or limits. |
 | [M11 indexes](https://github.com/zerolith-inc/db/issues/220) | Track coverage by generation and cut. Incorporate private writes, branch overlays and tombstones. Fall back to the exact authorized scan when coverage is incomplete. Recheck results after rebuild and recovery. |
 | [M12 review and MCP](https://github.com/zerolith-inc/db/issues/221) | Pin cited versions and the reviewed change set. Revalidate approvals and conflicts at application. Use the same scoped management operations from all clients. |
@@ -119,13 +127,14 @@ Use independent reader credentials and management authority. Start with rows (1,
 | --- | --- | --- |
 | Revoke one reader before the second fetch | Deny that resume. After commit the other reader still sees 20 for key 2. A fresh authorized statement sees 21. | Reuse Bind authorization or replace the pinned view. |
 | Publish the fork before or after the parent | The child has (10,20) or (11,21) respectively, even if the fork was requested first. | Capture at request time or publish a mixed pair. |
-| Lose the successful fork response and restart | Every authorized retry returns the original child ID. Exactly one child exists. | Repeat the effect or resolve a new branch by name. |
+| Lose the successful fork response and restart | Observe the original child A independently. Retry with the same authorized request. Require A and a single creation for that request. | Repeat the effect. |
+| Retire A and reuse its name for B under a new request ID | Retry the original request with current authority. Require A's original ID and source cut. B remains live and unchanged. | Resolve the retry by name or revive A. |
 
 Finish the portal observations before the restart. Preserve [retry and retirement cases](authority-retry.md) as separate controls. This combined test remains pending.
 
 ### How to reject a slower design
 
-Use PostgreSQL 18.7 as the common baseline. The design target is 3× aggregate OLTP throughput and 5× for primary-key reads. A large gain in one workload cannot excuse losses in another. Keep these goals distinct from CI floors. Before a formal comparison, agree on the exact workload set, weighting, per-case limits, noise treatment and disqualifying errors.
+Use PostgreSQL 18.7 as the common baseline. The maintainer's design goals for the Rust transition are 3× aggregate OLTP throughput and 5× throughput for primary-key reads. These are planning goals, independent of CI floors and benchmark approval. A large gain in one workload cannot excuse losses in another. Obtain separate agreement on any benchmark change before **any affected run or claim**, including exploratory runs. Specify the workload set, weighting, metrics, per-case limits, noise treatment and disqualifying errors.
 
 Keep the [recorded read workloads](read-scaling.md), [write workloads](local-frame-preparation.md) and [small-page case](design-assessment.md#repeat-investigation) separate from the combined witness. Compare the existing implementation, a narrower fix where feasible, the candidate and pinned PostgreSQL on supported common inputs. Freeze populations and thresholds before running. Match cores, storage, protocol, durability, isolation, offered load and successful writer progress. Report failures, retries, queue delay, first page, drain, peak bytes, inspected entries, copies, syncs and latency distributions. Preserve per-workload misses alongside any aggregate.
 
