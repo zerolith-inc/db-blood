@@ -23,11 +23,15 @@ For example, fork a child while the parent contains A, then update only the pare
 
 ### Pre-commit checks
 
-In a new clone, inspect existing settings and hooks with `git config --get core.hooksPath` and `git rev-parse --git-path hooks`. If there are no existing hooks, run the following command once. Worktrees of the same clone share this setting. If a hook already exists, have it invoke [pre-commit](../.githooks/pre-commit).
+In a new clone, inspect existing settings and hooks with `git config --get core.hooksPath` and `git rev-parse --git-path hooks`. If there are no existing hooks, run the following commands once to enable the staged contract hook and the deterministic `.ael/ael.pins` merge driver ([`tools/merge-ael-pins`](../tools/merge-ael-pins)). Worktrees of the same clone share these settings. If a hook already exists, have it invoke [pre-commit](../.githooks/pre-commit).
 
 ```sh
 git config --local core.hooksPath .githooks
+git config --local merge.ael-pins.name "Recompute AEL verifier hashes across branch merges"
+git config --local merge.ael-pins.driver "tools/merge-ael-pins %O %A %B %P %S %X %Y"
 ```
+
+To avoid recurring conflicts across parallel pull requests, ship each independently verifiable single concern (target `<= 1,500` changed lines and `<= 25` files) directly to `main`, place new regression tests in dedicated `*_tests.blood` files rather than appending to crowded shared test files, and update a branch from `main` once when ready to merge instead of rebasing repeatedly mid-review.
 
 For product or verification changes, the hook exports the staged files to a temporary directory and runs `ael check --strict` and `tools/verify before`. A verifier that differs from its pin or an incomplete operation or invariant mapping blocks the commit. On failure, inspect the staged changes with `git diff --cached`. Review intentional changes before recording them with `ael pin`. The hook cannot assess the order of experiments or the validity of expected results. The required `evidence` job compares the checkout with the base revision in parallel with the other checks. A failed or skipped comparison blocks verification, including on documentation-only changes. On pull requests, CI runs the verification groups affected by the changed paths (skipping unchanged independent groups and heavy suites on documentation-only changes, while failing closed to the full suite on CI, Nix, AEL, or unrecognized paths). The Verification workflow runs all groups for pushes to `main`, manual dispatches and scheduled runs.
 
