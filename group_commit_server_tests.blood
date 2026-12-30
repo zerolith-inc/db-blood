@@ -1410,9 +1410,52 @@ priv fn run_replicated_group_clients(
     assert read_until_ready(mut d)?.len() == 1
     assert (probe.with { s => s.quorum_rounds.load(.Acquire) }) == before_ext + 2
 
-    send_query_frame(a.fd, "SELECT count(*) FROM ha_items")?
-    let .Ok(cnt_tags) = try command_tags(read_until_ready(mut a)?) else { fail std.sys.io(.Invalid, "ha count") }
-    assert cnt_tags == ["SELECT 1"]
+    send_query_frame(a.fd, "SELECT id, tag FROM ha_items ORDER BY id")?
+    let final_frames = read_until_ready(mut a)?
+    let .Ok(cnt_tags) = try command_tags(final_frames) else { fail std.sys.io(.Invalid, "ha rows") }
+    assert cnt_tags == ["SELECT 6"]
+    let data_rows: Vec<Vec<str>> = []
+    for (tag, body) in final_frames {
+        if tag != 'D' { continue }
+        let cols = std.bytes.load_u16_be(body, 0).to_u64()
+        let at = 2u64
+        let cells: Vec<str> = []
+        for _ in 0..cols {
+            let len = std.bytes.load_u32_be(body, at).to_u64()
+            at += 4
+            let .Ok(val) = try std.text.from_utf8_slice(body[at..at + len]) else {
+                fail std.sys.io(.Invalid, "bad utf8 cell")
+            }
+            cells.push(val.clone())
+            at += len
+        }
+        data_rows.push(move cells)
+    }
+    assert data_rows == [
+        ["1", "a"],
+        ["2", "b"],
+        ["3", "c"],
+        ["4", "d"],
+        ["20", "ext_c"],
+        ["21", "ext_d"],
+    ]
+
+    // 3. If the voter disconnects while two concurrent SQL commits are queued,
+    // serve_sql fences the sessions with 57P03 without exiting the server loop.
+    probe.with { s => s.gate_arm.store(true, .Release) }
+    send_query_frame(ctl.fd, "UPDATE ctl_gate SET v = v + 1 WHERE id = 1")?
+    let _ = try entered_ch.recv()
+    send_query_frame(a.fd, "INSERT INTO ha_items VALUES (30, 'lost_a')")?
+    send_query_frame(b.fd, "INSERT INTO ha_items VALUES (31, 'lost_b')")?
+    stop_state.with { s => s.voter_stop.store(true, .Release) }
+    let _ = release_ch.send(())
+    let _ = read_until_ready(mut ctl) ?? []
+    let lost_a_frames: Vec<(u8, Vec<u8>)> = []
+    while read_backend_frame(a.fd, mut a.buf)? is .Some(fr) { lost_a_frames.push(move fr) }
+    let lost_b_frames: Vec<(u8, Vec<u8>)> = []
+    while read_backend_frame(b.fd, mut b.buf)? is .Some(fr) { lost_b_frames.push(move fr) }
+    assert sqlstate_of(lost_a_frames) == .Some("57P03") || sqlstate_of(lost_a_frames) == .Some("08007")
+    assert sqlstate_of(lost_b_frames) == .Some("57P03") || sqlstate_of(lost_b_frames) == .Some("08007")
 }
 
 @tag("live")

@@ -520,26 +520,47 @@ test "wave5 descending disjoint range scans coalesce and detect rw conflicts in 
         assert try { let _ = e.commit_tx(reader, 1)?; false }
             catch { Error.Serialization => true, _ => ? }
 
-        // Zero-clone group-commit fallback: if one batch entry targets an expired branch (.Invalid),
-        // moved EditLog payloads are restored and surviving peers commit via single-commit fallback.
-        let fork_id = e.request(10, branches.Actor { principal: "admin" }, "f_exp",
-            .Fork { branch: 0, at: .Head, name: "exp", ttl: .Some(5) })?.version
+        // Zero-clone group-commit fallback: both transactions pass readmit and have their EditLog
+        // payloads moved into writes, then write_batch fails with Capacity when combined (> 6000 B),
+        // invoking restore_taken_batch_edits so single-commit fallback publishes good's restored 4096-byte value.
         let good = e.begin_at(0, .ReadCommitted, false, 12)?
         e.start_at(good, 12)?
         let large = Vec.filled(4096, 0x5au8)
         assert e.lock(good, [42, 1], .Wait)? is .Locked(_)
         e.stage(good, .{ key: [42, 1], value: .Some(large.clone()) })?
         e.end_statement(good)?
-        let expiring = e.begin_at(fork_id, .ReadCommitted, false, 12)?
-        e.start_at(expiring, 12)?
-        assert e.lock(expiring, [42, 2], .Wait)? is .Locked(_)
-        e.stage(expiring, .{ key: [42, 2], value: .Some([7]) })?
-        e.end_statement(expiring)?
+        let second = e.begin_at(0, .ReadCommitted, false, 12)?
+        e.start_at(second, 12)?
+        let second_payload = Vec.filled(4096, 0x33u8)
+        assert e.lock(second, [42, 2], .Wait)? is .Locked(_)
+        e.stage(second, .{ key: [42, 2], value: .Some(second_payload) })?
+        e.end_statement(second)?
         e.enqueue_commit(good, 12)?
-        e.enqueue_commit(expiring, 12)?
-        let fallback_res = e.finish_queued_commits(20, [good, expiring])?
+        e.enqueue_commit(second, 12)?
+        let cap_trips = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        defer std.sync.Shared.release(move cap_trips)
+        let fallback_res = provide { RejectFirstBatchCapacity(move cap_trips.share()) } {
+            e.finish_queued_commits(12, [good, second])?
+        }
+        assert (cap_trips.with { a => a.load(.Acquire) }) == 3
         assert fallback_res[0] is .Ok(.Published(_))
-        assert fallback_res[1] == .Err(.Branch(.Invalid))
+        assert fallback_res[1] == .Err(.Branch(.Capacity))
         assert e.db.latest(0, [42, 1])? == .Some(large)
+        assert e.db.latest(0, [42, 2])?.is_none()
     }
+}
+
+priv fn release_cap_trips(move trips: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release(move trips)
+}
+
+priv layer RejectFirstBatchCapacity(
+    move trips: std.sync.Shared<std.sync.Atomic<u64>>
+): commit.Events {
+    defer release_cap_trips(move trips)
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> {
+        let n = trips.with { a => a.fetch_add(1, .AcqRel) }
+        if n == 0 || n == 2 { .Some((0, 0, 4096)) } else { .None }
+    }
+    fn reached(_stage: str) fails { std.sys.IoError } {}
 }

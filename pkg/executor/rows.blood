@@ -12,15 +12,32 @@ priv fn column(table: catalog.Table, name: str, position: i32) -> u64 fails { Di
     found ?? fail Diagnostic { code: "42703", position }
 }
 
-// A single unfiltered heap projection can retain native values until
-// INSERT assignment or the requested NO SCROLL page. Use the ordinary
-// binder for aliases, stars, privileges and the result descriptor.
-priv struct DirectProjection { table: catalog.Table, fields: Vec<Field>, slots: Vec<u64>, needed: Vec<bool> }
+// A single heap projection can retain native values until INSERT assignment
+// or the requested NO SCROLL page. Use the ordinary binder for aliases, stars,
+// privileges, optional cursor predicates and the result descriptor.
+priv struct DirectProjection {
+    table: catalog.Table,
+    fields: Vec<Field>,
+    slots: Vec<u64>,
+    needed: Vec<bool>,
+    where_predicate: Option<Scalar> = .None,
+    eval_data: CatalogData = .{},
+}
 
-priv fn direct_projection(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
-    mut cache: SchemaCache) -> Option<DirectProjection> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+priv fn bind_heap_projection(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
+    mut cache: SchemaCache, allow_where: bool) -> Option<DirectProjection>
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let allowed: [str] = if allow_where {
+        ["targetList", "fromClause", "whereClause", "op", "limitOption"]
+    } else {
+        ["targetList", "fromClause", "op", "limitOption"]
+    }
     if sources.len != 1 || sources[0].temporary ||
-        (try parser.value_fields(query, ["targetList","fromClause","op","limitOption"])) is .Err(_) { return .None }
+        (try parser.value_fields(query, allowed)) is .Err(_) { return .None }
+    if allow_where && ((try attribute(query, "op")) != .Ok("SETOP_NONE") ||
+        (try attribute(query, "limitOption")) == .Ok("LIMIT_OPTION_WITH_TIES")) {
+        return .None
+    }
     let .Ok(from) = try query.get("fromClause") else { return .None }
     if from.len() != 1 { return .None }
     let .Ok(var) = try { from.at(0)?.get("RangeVar")? } else { return .None }
@@ -30,10 +47,20 @@ priv fn direct_projection(mut e: transactions.Engine, s: Session, query: std.jso
     }
     let (heap, input) = open_heap(mut e, s, sources[0], mut cache)?
     if heap.access.enabled || !heap.table.view.is_empty() { return .None }
+    let eval_data = if allow_where {
+        CatalogData {
+            types: catalog_types(),
+            user_name: current_user(s),
+            login: session_user(s),
+            time_zone: session_zone(s),
+            date_style: date_style(s),
+            interval_style: s.interval_style(),
+        }
+    } else { CatalogData {} }
     let aliases: Set<str> = Set.new()
     let bound: Option<CatalogRows> = try {
         let named = named_source(move input, var, mut aliases)?
-        catalog_project(.{}, move named, query, true)?
+        catalog_project(eval_data, move named, query, true)?
     }
     let .Some(output) = move bound else { return .None }
     let fields: Vec<Field> = []
@@ -46,7 +73,19 @@ priv fn direct_projection(mut e: transactions.Engine, s: Session, query: std.jso
         slots.push(pos)
         fields.push(output.columns[i].field.clone())
     }
-    .Some(.{ table: move heap.table, fields, slots, needed })
+    let where_predicate: Option<Scalar> = if allow_where && (try query.get("whereClause")).is_ok() {
+        if output.bindings.len() <= output.columns.len() { return .None }
+        .Some(output.bindings[output.columns.len()].clone())
+    } else { .None }
+    .Some(.{
+        table: move heap.table, fields, slots, needed,
+        where_predicate: move where_predicate, eval_data: move eval_data,
+    })
+}
+
+priv fn direct_projection(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
+    mut cache: SchemaCache) -> Option<DirectProjection> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    bind_heap_projection(mut e, s, query, sources, mut cache, false)?
 }
 
 // Resolve a batch of named writes once, retaining ambiguous-column errors.
