@@ -105,6 +105,11 @@ priv fn relation_scope(mut e: transactions.Engine, s: Session, stmt: parser.Stat
                 if !target.view.is_empty() { fail Diagnostic { code: "42809" } }
                 check_truncate(mut e, s, target)?
                 add_name(mut scope.locks, name)
+                if !e.temporary_selected(tx)? {
+                    for edge in catalog.inheritance(e.get(tx,catalog.inheritance_key())?)? {
+                        if edge.parent == name { add_name(mut scope.locks,edge.child) }
+                    }
+                }
             }
             let related = scope.locks.clone()
             add_dependents(scope.tables, mut related, cascade)
@@ -180,6 +185,16 @@ priv fn change_relations(mut e: transactions.Engine, s: Session, now: u64, stmt:
             for name in scope.locks {
                 let table = named_table(scope.tables, name) ?? fail catalog.Error.Corrupt
                 truncate_table(mut e, tx, table)?
+                if !temporary && e.temporary_visible(tx,catalog.inheritance_key())? {
+                    let id = object_id(mut e,tx,name)?
+                    e.use_temporary(tx,true)?
+                    for edge in catalog.inheritance(e.get(tx,catalog.inheritance_key())?)? {
+                        if edge.parent_oid != id { continue }
+                        let child = read_schema(mut e,tx,edge.child,catalog.table_key(edge.child)?,0)?
+                        truncate_table(mut e,tx,child)?
+                    }
+                    e.use_temporary(tx,false)?
+                }
             }
         },
         _ => fail catalog.Error.Invalid,
@@ -238,6 +253,7 @@ priv fn truncate_table(mut e: transactions.Engine, tx: u64, table: catalog.Table
         e.record_row(tx, logical_record(object, table, row.id, .Delete, row.values, [])?.len())?
         put(mut e, tx, catalog.heap(table.name, row.id)?, .None)?
     }
+    clear_group(mut e,tx,catalog.heap_positions(object.oid))?
     for item in table_indexes(mut e, tx, table)? { clear_index(mut e, tx, table, item)? }
 }
 
@@ -258,7 +274,8 @@ priv fn remove_tables(mut e: transactions.Engine, tx: u64, scope: RelationScope,
 priv fn drop_schemas(mut e: transactions.Engine, s: Session, scope: RelationScope, names: Vec<str>, missing_ok: bool, cascade: bool) -> bool
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
-    if current_user(s) != login_name(s) { fail Diagnostic { code: "42501" } }
+    let user = current_user(s)
+    let auth = catalog.authorization(e.get(tx,catalog.authorization_key())?)?
     let skipped = false
     let present: Vec<str> = []
     for name in names {
@@ -266,7 +283,12 @@ priv fn drop_schemas(mut e: transactions.Engine, s: Session, scope: RelationScop
         if e.get(tx, catalog.schema_key(name)?)?.is_none() || locked(mut e, tx, catalog.schema_key(name)?)?.is_none() {
             if !missing_ok { fail Diagnostic { code: "3F000" } }
             skipped = true
-        } else { add_name(mut present, name) }
+        } else {
+            if !catalog.role(auth,user).superuser && !(for item in auth.schemas {
+                if item.name == name && catalog.member(auth,user,item.owner,"USAGE") { break true }
+            } else { false }) { fail Diagnostic { code: "42501", message: "must be owner of schema $name" } }
+            add_name(mut present, name)
+        }
     }
     let targets: Vec<str> = []
     for table in scope.tables { if present.contains(schema_of(table.name)) { targets.push(table.name.clone()) } }
@@ -281,6 +303,7 @@ priv fn drop_schemas(mut e: transactions.Engine, s: Session, scope: RelationScop
     for key in others { put(mut e, tx, key, .None)? }
     if e.get(tx, catalog.authorization_key())?.is_some() {
         let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
+        state.schemas.retain { item => !present.contains(item.name) }
         for item in std.mem.replace(mut state.grants, []) { if !item.schema || !present.contains(item.object) { state.grants.push(item.clone()) } }
         store_authorization(mut e, tx, state)?
     }
@@ -384,6 +407,7 @@ priv fn rename_schema(mut e: transactions.Engine, s: Session, scope: RelationSco
     }
     let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
     let changed = false
+    for item in mut state.schemas { if item.name == old { item.name = new.clone(); changed = true } }
     for item in mut state.grants { if item.schema && item.object == old { item.object = new.clone(); changed = true } }
     if changed { store_authorization(mut e, tx, state)? }
     move_entry(mut e, tx, prior, next, oid)?
@@ -405,6 +429,14 @@ priv fn move_name(mut e: transactions.Engine, tx: u64, old: str, new: str) fails
 // IDs, row locators and counters keep their identity.
 priv fn move_relations(mut e: transactions.Engine, tx: u64, all: [catalog.Table], tables: Map<str, str>, indexes: Map<str, str>)
     needs { Pglz, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if !tables.is_empty() && e.get(tx,catalog.inheritance_key())?.is_some() {
+        let edges = catalog.inheritance(locked(mut e,tx,catalog.inheritance_key())?)?
+        for edge in mut edges {
+            if tables.get_cloned(edge.parent) is .Some(parent) { edge.parent = parent }
+            if tables.get_cloned(edge.child) is .Some(child) { edge.child = child }
+        }
+        store_inheritance(mut e,tx,edges)?
+    }
     for table in all {
         let next = table.clone()
         next.name = tables.get_cloned(table.name) ?? table.name.clone()
@@ -536,4 +568,115 @@ priv fn requalified(node: std.json.Value, old: str, new: str) -> std.json.Value 
         cells.push(move value)
     }
     .Object { keys: names, values: cells }
+}
+
+priv fn store_inheritance(mut e: transactions.Engine, tx: u64, edges: Vec<catalog.Inheritance>)
+    fails { transactions.Error, branches.Error } {
+    let bytes: Option<Vec<u8>> = if edges.is_empty() { .None } else { .Some(std.bytes.of_str(std.json.encode(edges))) }
+    put(mut e,tx,catalog.inheritance_key(),bytes)?
+}
+
+priv fn change_inheritance(mut e: transactions.Engine, tx: u64, parent: str, child: str, parent_oid: u32, child_oid: u32, add: bool)
+    fails { catalog.Error, transactions.Error, branches.Error, Diagnostic } {
+    let edges = catalog.inheritance(locked(mut e,tx,catalog.inheritance_key())?)?
+    let size = edges.len()
+    edges.retain { edge => edge.parent_oid != parent_oid || edge.child_oid != child_oid }
+    if add {
+        if edges.len() != size { fail Diagnostic { code: "42P07" } }
+        let descendants = [child.clone()].to_vec()
+        let i = 0u64
+        while i < descendants.len() {
+            if descendants[i] == parent { fail Diagnostic { code: "42P07" } }
+            for edge in edges { if edge.parent == descendants[i] { add_name(mut descendants,edge.child) } }
+            i += 1
+        }
+        edges.push(.{ parent: parent.clone(),child: child.clone(),parent_oid,child_oid })
+    } else if edges.len() == size { fail Diagnostic { code: "42P01" } }
+    store_inheritance(mut e,tx,edges)?
+}
+
+priv fn inherited_columns(parent: catalog.Table, child: catalog.Table) -> Vec<u64> fails { Diagnostic } {
+    let slots: Vec<u64> = []
+    for field in parent.columns {
+        let i = column(child,field.name,0)?
+        if field_oid(field) != field_oid(child.columns[i]) || field_modifier(field) != field_modifier(child.columns[i]) {
+            fail Diagnostic { code: "42804", message: "attribute \"${field.name}\" of relation \"${local_name(child.name)}\" does not match parent's type" }
+        }
+        slots.push(i)
+    }
+    slots
+}
+
+priv fn alter_inheritance(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.Authorization)
+    -> Option<Output> needs { std.sys.Fs,commit.Events }
+    fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
+    if limited(e,s)? || s.target is .Historical(_,_) { fail Diagnostic { code: "42501" } }
+    let tx = s.tx
+    let child = relation_name(cmd.schema,cmd.table)
+    let parent = relation_name(cmd.command,cmd.name)
+    let child_key = catalog.table_key(child)?
+    let parent_key = catalog.table_key(parent)?
+    let temp = cmd.schema.is_empty() && e.temporary_exists(tx,child_key)?
+    let add = cmd.action == "AT_AddInherit"
+    if !e.resume_write(tx)? {
+        e.use_temporary(tx,temp)?
+        if e.pending_relation(tx)? != .Some(parent_key.clone()) && !e.relation(tx,child_key,.TableAccessExclusive)? { return .None }
+        e.use_temporary(tx,false)?
+        if !e.relation(tx,parent_key,if add { .TableShareUpdateExclusive } else { .TableAccessShare })? { return .None }
+        e.start_at(tx,now)?
+    }
+    e.use_temporary(tx,false)?
+    let base = read_schema(mut e,tx,parent,parent_key,0)?
+    if add { let _ = row_access(mut e,s,base,"owner",false,false,0)? }
+    let base_id = object_id(mut e,tx,parent)?
+    e.use_temporary(tx,temp)?
+    let table = read_schema(mut e,tx,child,child_key,0)?
+    let _ = row_access(mut e,s,table,"owner",false,false,0)?
+    if add { let _ = inherited_columns(base,table)? }
+    let child_id = object_id(mut e,tx,child)?
+    change_inheritance(mut e,tx,parent,child,base_id,child_id,add)?
+    e.end_statement(tx)?
+    .Some(.Command("ALTER TABLE"))
+}
+
+priv struct Descendant { table: catalog.Table, temporary: bool, slots: Vec<u64> }
+
+// Discover descendants on the statement reader. A waiting read retains
+// that list, then rechecks the locked relation's current OID and row type.
+// A committed DROP is skipped. Detaching alone does not remove the child
+// from a reader that saw the link before the wait.
+priv fn descendants(mut e: transactions.Engine, tx: u64, parent: catalog.Table, mode: locks.Mode)
+    -> Vec<Descendant> fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
+    if e.temporary_selected(tx)? { return [] }
+    let key = catalog.inheritance_key()
+    let shared = e.get(tx,key)?
+    let local = e.temporary_visible(tx,key)?
+    if shared.is_none() && !local { return [] }
+    let id = object_id(mut e,tx,parent.name)?
+    let ids = [id].to_vec()
+    let result: Vec<Descendant> = []
+    for temp in [false,true] {
+        if temp && !local { continue }
+        e.use_temporary(tx,temp)?
+        let edges = catalog.inheritance(if temp { e.get(tx,key)? } else { std.mem.replace(mut shared,.None) })?
+        let i = 0u64
+        while i < ids.len() {
+            for edge in edges {
+                if edge.parent_oid != ids[i] || ids.contains(edge.child_oid) { continue }
+                let table_key = catalog.table_key(edge.child)?
+                let bytes = if temp { e.get(tx,table_key)? } else { e.inherited_definition(tx,table_key,mode)? }
+                let .Some(definition) = bytes else { continue }
+                let oid_key = catalog.relation_oid(edge.child)?
+                let oid = if temp { e.get(tx,oid_key)? } else { e.inherited_identity(tx,oid_key)? }
+                if oid is .None || decode_oid(oid ?? fail catalog.Error.Corrupt)? != edge.child_oid { continue }
+                let table = decode_table_schema(edge.child,definition)?
+                let slots = inherited_columns(parent,table)?
+                ids.push(edge.child_oid)
+                result.push(.{ table, temporary: temp, slots })
+            }
+            i += 1
+        }
+    }
+    e.use_temporary(tx,false)?
+    result
 }

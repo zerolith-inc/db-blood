@@ -61,7 +61,7 @@ tlc_jobs=$(nproc 2>/dev/null || echo 2)
 if (( tlc_jobs > 6 )); then tlc_jobs=6; fi
 tlc_models=()
 tlc_pids=()
-for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SerialPivot SafeSnapshot TupleLockChain AsyncNotify SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart ArchiveClose Quorum Handoff PeerDecision TcpDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in InheritTempLock BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SerialPivot SafeSnapshot TupleLockChain AsyncNotify SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart ArchiveClose Quorum Handoff PeerDecision TcpDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     tlc_models+=("$model")
     mkdir -p "$work/tlc-$model"
     cp "$model.tla" "$model.cfg" "$work/tlc-$model/"
@@ -85,6 +85,20 @@ for i in "${!tlc_models[@]}"; do
     grep -Fxq 'Model checking completed. No error has been found.' "$work/$model.log"
     echo "TLC checked $model"
 done
+
+grep -Fxq '"private read during truncate"' "$work/InheritTempLock.log"
+grep -Fxq '"detached after discovery"' "$work/InheritTempLock.log"
+(
+    cd "$work/tlc-InheritTempLock"
+    for mutation in LeakTemp:Private SkipWait:Exclusive RefreshTree:Stable; do
+        sed "s/${mutation%:*} = FALSE/${mutation%:*} = TRUE/" InheritTempLock.cfg > bad.cfg
+        if tlc -workers 1 -config bad.cfg InheritTempLock.tla > bad.log 2>&1; then
+            echo "InheritTempLock accepted $mutation" >&2
+            exit 1
+        fi
+        grep -F "Invariant ${mutation#*:} is violated" bad.log || { cat bad.log >&2; exit 1; }
+    done
+)
 
 for witness in '"TCP echo after death"' '"TCP delayed publication"' '"TCP closed exchange"' \
     '<<"TCP success", "fresh">>' '<<"TCP success", "publish">>'; do

@@ -470,6 +470,7 @@ priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     let input = if candidates is .Some(rows) { move rows }
         else { row_candidates(mut e, tx, table, filter, path, forced_heap)? }
     let was_heap = input.kind is .Heap
+    if was_heap && input.entries.len() > 1 { heap_scan_order(mut e,tx,table,mut input)? }
     if bitmap_only && !was_heap {
         input = bitmap_heap_candidates(table.name, move input)?
     }
@@ -478,6 +479,26 @@ priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
     let effective_limit = if deferred { std.u64.MAX } else { limit }
     let _ = decode_candidates(mut e, tx, table, filter, access, command, move input, effective_limit, false, projection, mut out)?
     move out
+}
+
+priv fn heap_scan_order(mut e: transactions.Engine, tx: u64, table: catalog.Table, mut input: Candidates)
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let oid = object_id(mut e,tx,table.name)?
+    let span = catalog.heap_positions(oid)
+    if e.get(tx,span.lower)?.is_none() { return }
+    let positions: Map<u64,u64> = Map.new()
+    for entry in e.scan(tx,span.lower,span.upper)? {
+        if entry.key.len() == span.lower.len() { continue }
+        let bytes = entry.value ?? fail catalog.Error.Corrupt
+        if bytes.len() != 8 || entry.key.len() != 15 { fail catalog.Error.Corrupt }
+        positions.insert(std.bytes.load_u64_be(entry.key,7),std.bytes.load_u64_be(bytes,0))
+    }
+    if positions.is_empty() { return }
+    input.entries.sort_by { a,b =>
+        let left = std.bytes.load_u64_be(a.key,a.key.len()-8)
+        let right = std.bytes.load_u64_be(b.key,b.key.len()-8)
+        (positions.lookup(left) ?? left).cmp(positions.lookup(right) ?? right)
+    }
 }
 
 priv fn decode_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter,
@@ -712,6 +733,12 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
     let mask: Option<[bool]> = if sort is .WholeRow { .None } else { .Some(needed) }
     let stop = if !count && slice.limit != std.u64.MAX { slice.offset + slice.limit } else { std.u64.MAX }
     let (data, total, ordered) = read_select(mut e, tx, table, scan, terms, selected, sort, access, stop, count, descending, forced_heap, mask, fetch.bitmap_only)?
+    let inherited = descendant_rows(mut e,tx,table,scan,access)?
+    if !inherited.is_empty() {
+        ordered = false
+        total += inherited.len()
+        if !count { for row in move inherited { data.push(move row) } }
+    }
     if count { return count_rows(mut fetch, total, selected, at.count_name)? }
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
@@ -852,4 +879,21 @@ priv fn regclass_part(part: str) -> str fails { Diagnostic } {
     // Validate before clipping so a qualifier beyond byte 63 cannot disappear.
     let end = std.text.floor_char_boundary(identifier, 63)
     std.text.ascii_lower_str(identifier[..end].clone())
+}
+
+// Apply the parent's policy and predicates to the projected tuple. A
+// manually attached table may have a different physical column order.
+priv fn descendant_rows(mut e: transactions.Engine, tx: u64, parent: catalog.Table, filter: RowFilter, access: RowAccess)
+    -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic,catalog.Error,transactions.Error,branches.Error } {
+    let result: Vec<Record> = []
+    for child in descendants(mut e,tx,parent,.TableAccessShare)? {
+        e.use_temporary(tx,child.temporary)?
+        for record in records(mut e,tx,child.table,.All,.Heap)? {
+            let values: Vec<keys.Value> = []
+            for pos in child.slots { values.push(record.values[pos].clone()) }
+            if accepts(filter,values)? && permits_row(access,values,"select")? { result.push(.{ id: record.id,values }) }
+        }
+        e.use_temporary(tx,false)?
+    }
+    result
 }
