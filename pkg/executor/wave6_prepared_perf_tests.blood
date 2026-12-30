@@ -1,0 +1,169 @@
+namespace executor
+
+@tag("native")
+test "wave6 prepared scalars share constants but Close and re-Parse keep each portal independent" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let parsed = s.parse_live(mut e, "SELECT 7 AS a, 9 AS b", [], "q")?
+        let formats: Vec<(str,Vec<u16>)> = [("", [0]), ("binary", [1]), ("mixed", [1,0])]
+        for (name, codes) in formats {
+            assert s.resolve_live(mut e, .Some(0), .{ formats: codes.clone() }, "q", name)?.results == parsed.results
+            assert s.describe_portal(mut e, name)?.formats == codes
+            assert s.portals.get_view(name) is .Some(p) && p.scalar_source == .Some("q") &&
+                p.execution is .Ready(b) && b.statements.is_empty() && b.fetch.data.is_empty() && b.params.constants.is_none()
+        }
+        let _ = s.close_live(mut e, false, "q")?
+        let _ = s.parse_live(mut e, "SELECT 99", [], "q")?
+        assert s.execute_live(mut e)?.results[0] is .Rows { rows, .. } && rows == [[.Some("7"), .Some("9")]]
+        assert s.execute_live(mut e, 0, "binary")?.formats == [1]
+        let page = s.execute_live(mut e, 1, "mixed")?
+        assert page.suspended && page.formats == [1,0]
+        let .TypedRows { fields, rows: typed, .. } = page.results[0] else { fail NotFound {} }
+        let wire = std.bytes.Bytes.new()
+        typed[0].write(mut wire, fields, page.formats)?
+        assert wire.view_of() == [0,2, 0,0,0,4,0,0,0,7, 0,0,0,1,'9']
+        assert s.execute_live(mut e, 0, "mixed")?.results == [.Command("SELECT 0")]
+        assert s.describe_portal(mut e, "mixed")?.results == parsed.results
+        let _ = s.parse_live(mut e, "SELECT 1")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "", "old")?
+        let _ = s.parse_live(mut e, "SELECT 2")?
+        assert s.execute_live(mut e, 0, "old")?.results[0] is .Rows { rows: prior, .. } && prior == [[.Some("1")]]
+        assert s.sync_live(mut e)? == .Idle
+    }
+}
+
+@tag("native")
+test "wave6 wide constant portals survive DEALLOCATE ALL before and after the first fetch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "BEGIN")?
+        let targets: Vec<str> = []
+        for i in 0..64 { targets.push("$i AS c$i") }
+        let parsed = s.parse_live(mut e, "SELECT ${std.text.join(targets,",")}", [], "wide")?
+        for name in ["first", "second"] {
+            assert s.resolve_live(mut e, .Some(0), .{}, "wide", name)?.results == parsed.results
+        }
+        let first = s.execute_live(mut e, 1, "first")?
+        assert first.suspended && first.results[0] is .Rows { rows, .. } &&
+            rows[0].len() == 64 && rows[0][0] == .Some("0") && rows[0][63] == .Some("63")
+        assert s.query_live(mut e, "DEALLOCATE ALL")?.results == [.Command("DEALLOCATE ALL")]
+        assert s.describe_portal(mut e, "first")?.results == parsed.results
+        assert s.execute_live(mut e, 0, "first")?.results == [.Command("SELECT 0")]
+        assert s.execute_live(mut e, 0, "second")?.results == first.results
+        assert s.query_live(mut e, "ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "wave6 prepared scalar errors keep Bind, Execute and failed-block timing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.parse_live(mut e, r"SELECT 10 / $1::int", [], "q")?
+        let input = BindInputs { count: 1, values: [.{ format: 0, bytes: .Some(['2']) }], formats: [1,0] }
+        assert s.resolve_live(mut e, .Some(0), input, "q")?.results == [.Failure(.{ code: "08P01" })]
+        assert s.sync_live(mut e)? == .Idle
+        input.formats = [2]
+        assert s.resolve_live(mut e, .Some(0), input, "q")?.results[0] is .Rows { .. }
+        assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(b) &&
+            b.fetch.data.len() == 1 && b.params.values.is_empty() && b.params.projection.is_none()
+        assert s.execute_live(mut e)?.results == [.Failure(.{ code: "22023" })]
+        assert s.sync_live(mut e)? == .Idle
+        let _ = s.query_live(mut e, "BEGIN")?
+        input.values[0].bytes = .Some(['0'])
+        assert s.resolve_live(mut e, .Some(0), input, "q")?.results[0] is .Failure(err) && err.code == "22012"
+        assert s.execute_live(mut e)?.results.is_empty()
+        assert s.sync_live(mut e)? == .InError
+        assert s.resolve_live(mut e, .Some(0), input, "q")?.results == [.Failure(.{ code: "25P02" })]
+        assert s.sync_live(mut e)? == .InError
+        assert s.query_live(mut e, "ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "wave6 prepared SELECT keeps its Bind namespace and scan while checking Execute policies" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        s.describe_sources()
+        let setup = s.query_live(mut e, """
+            CREATE TABLE t(id int PRIMARY KEY, label text, visible int);
+            INSERT INTO t VALUES (1,'a',1),(2,'b',0);
+            CREATE ROLE reader; GRANT SELECT ON t TO reader;
+            ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY shown ON t USING (visible = 1)
+        """)?
+        assert setup.results.len() == 6 && setup.results[5] is .Command(_)
+        assert s.query_live(mut e, "BEGIN")?.state == .InTrans
+        let input = BindInputs { count: 1, values: [.{ format: 0, bytes: .Some(['1']) }] }
+        let _ = s.parse_live(mut e, r"SELECT label FROM t WHERE id >= $1 ORDER BY id", [], "scan")?
+        let descriptor = s.resolve_live(mut e, .Some(0), input, "scan", "p")?
+        assert s.portals.get_view("p") is .Some(p) && p.execution is .Ready(b) && b.fetch.bound_select.is_some()
+        assert s.query_live(mut e, "SET ROLE reader")?.results == [.Command("SET")]
+        let .Rows { fields, rows, .. } = s.execute_live(mut e, 0, "p")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("a")]] && descriptor.results[0] is .Rows { fields: expected, .. } && expected == fields
+        assert s.query_live(mut e, "RESET ROLE")?.state == .InTrans
+        assert s.query_live(mut e, "ALTER TABLE t ADD n int")?.results == [.Failure(.{ code: "55006" })]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+        assert s.parse_live(mut e, "SELECT * FROM t", [], "star")?.results[0] is .Rows { .. }
+        assert s.sync_live(mut e)? == .Idle
+        assert s.query_live(mut e, "ALTER TABLE t ADD n int")?.results == [.Command("ALTER TABLE")]
+        assert s.resolve_live(mut e, .Some(0), .{}, "star")?.results == [.Failure(.{ code: "0A000" })]
+        assert s.sync_live(mut e)? == .Idle
+    }
+}
+
+@tag("native")
+test "wave6 prepared SELECT keeps the bound schema across search_path reset and temporary shadowing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE SCHEMA app; CREATE TABLE app.t(id int); INSERT INTO app.t VALUES(7); BEGIN; SET search_path TO app")?
+        let _ = s.parse_live(mut e, "SELECT id FROM t", [], "read")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "read", "prior")?
+        let _ = s.query_live(mut e, "RESET search_path; CREATE TEMP TABLE t(id int); INSERT INTO t VALUES(8)")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "read", "temp")?
+        assert s.execute_live(mut e, 0, "prior")?.results[0] is .Rows { rows, .. } && rows == [[.Some("7")]]
+        assert s.execute_live(mut e, 0, "temp")?.results[0] is .Rows { rows: tmp, .. } && tmp == [[.Some("8")]]
+        let _ = s.query_live(mut e, "CREATE TEMP TABLE pg_type(id bigint PRIMARY KEY); INSERT INTO pg_type VALUES(42)")?
+        let _ = s.parse_live(mut e, "SELECT id FROM pg_type", [], "catalog")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "catalog", "shadow")?
+        assert s.execute_live(mut e, 0, "shadow")?.results[0] is .Rows { rows: ids, .. } && ids == [[.Some("42")]]
+        assert s.query_live(mut e, "ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "wave6 intermediate replies follow local output settings, savepoint rollback and RESET ALL" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "SET application_name = 'base'; BEGIN; SAVEPOINT sp")?
+        let _ = s.parse_live(mut e, "SELECT 1", [], "q")?
+        let _ = s.query_live(mut e, "SET LOCAL TimeZone = 'Asia/Tokyo'; SET LOCAL DateStyle = 'ISO, DMY'; SET LOCAL IntervalStyle = 'iso_8601'; SET LOCAL application_name = 'local'")?
+        let bound = s.resolve_live(mut e, .Some(0), .{}, "q", "p")?
+        assert bound.time_zone == "Asia/Tokyo" && bound.date_style == "ISO, DMY" &&
+            bound.interval_style == "iso_8601" && bound.application_name == .Some("local")
+        assert s.execute_live(mut e, 0, "p")?.time_zone == "Asia/Tokyo"
+        let _ = s.query_live(mut e, "ROLLBACK TO sp")?
+        let restored = s.resolve_live(mut e, .None, .{}, "q")?
+        assert restored.time_zone == "UTC" && restored.date_style == "ISO, MDY" &&
+            restored.interval_style == "postgres" && restored.application_name == .Some("base")
+        assert s.query_live(mut e, "RESET ALL")?.application_name.is_none()
+        assert s.query_live(mut e, "ROLLBACK")?.application_name.is_none()
+    }
+}

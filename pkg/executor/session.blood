@@ -86,6 +86,7 @@ priv fn allows_recovery(item: parser.Located) -> bool {
 priv enum Binding { Deferred, Reads(Vec<str>), Scan { table: str, path: Path }, NoRows, Insert(u64), Modify(u32) }
 
 priv struct Pending {
+    scalar: bool = false,
     // SQL PREPARE stores a nested query with the enclosing batch's text.
     // Only wire statements have an exact text key for syntax reuse.
     nested: bool = false,
@@ -133,6 +134,8 @@ priv struct Prepared {
 // consume a nonempty batch but leave its descriptor for Describe.
 priv enum Execution { Empty, Ready(Pending), Suspended(Fetch), Finished, Failed }
 priv struct Portal {
+    // Shared until Close Statement or replacement detaches this portal.
+    scalar_source: Option<str> = .None,
     temporary: bool = false,
     depth: u64, execution: Execution, description: Output, formats: Vec<u16>,
     binding: Binding = .Deferred,
@@ -352,6 +355,7 @@ pub fn Session.take_completed(mut s: Session) -> Vec<Output> {
 priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error } {
     if s.target is .Closed { fail transactions.Error.Invalid }
     s.completed = []
+    cache_reply_settings(mut s)
     let instance = e.instance_id()
     if s.owner is .Some(id) {
         if id != instance { fail transactions.Error.Invalid }
@@ -563,11 +567,18 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, input_co
         response.parameter_types = .Some(move types)
         return response
     }
-    let cached: Option<Vec<parser.Located>> = if plan.batch.nested { .None }
-        else { take_syntax(mut s.syntax, plan.batch.sql, .Some(statement.clone())) }
-    let batch = Pending { sql: plan.batch.sql.clone(), statement: statement.clone(), nested: plan.batch.nested,
-        statements: cached ?? plan.batch.statements.clone(), params: plan.batch.params.clone(),
-        temporary: plan.batch.temporary, path: plan.batch.path.clone(), at: 0, phase: .Describe }
+    let batch = if plan.batch.params.constants.is_some() || plan.batch.params.projection.is_some() {
+        // SQL EXECUTE still needs the original tree. Wire portals need
+        // only the parameter types and the row produced at Bind.
+        Pending { scalar: true, sql: plan.batch.sql.clone(), statement: statement.clone(), statements: [],
+            params: .{ types: plan.batch.params.types.clone() }, path: .None, at: 0, phase: .Describe }
+    } else {
+        let cached: Option<Vec<parser.Located>> = if plan.batch.nested { .None }
+            else { take_syntax(mut s.syntax, plan.batch.sql, .Some(statement.clone())) }
+        Pending { sql: plan.batch.sql.clone(), statement: statement.clone(), nested: plan.batch.nested,
+            statements: cached ?? plan.batch.statements.clone(), params: plan.batch.params.clone(),
+            temporary: plan.batch.temporary, path: plan.batch.path.clone(), at: 0, phase: .Describe }
+    }
     if input_codes is .Some(codes) {
         batch.phase = .Bind(inputs.formats.len())
         // Bind can fail before run_statements checks the target. Admit the
@@ -611,7 +622,7 @@ priv fn drop_portal(mut s: Session, mut e: transactions.Engine, name: str = "", 
 pub fn Session.close_live(mut s: Session, mut e: transactions.Engine, portal: bool, name: str = "") -> Reply
     fails { transactions.Error, branches.Error } {
     if discarding(mut s, e)? { return reply(s, []) }
-    if portal { drop_portal(mut s, mut e, name, true)? } else { let _ = s.prepared.remove(name) }
+    if portal { drop_portal(mut s, mut e, name, true)? } else { let _ = close_statement(mut s, name) }
     reply(s, [.Empty])
 }
 
@@ -637,12 +648,13 @@ pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine, name:
     if !s.portals.contains(name) { return s.protocol_error(mut e, "34000")? }
     recheck_cached(mut s, mut e)?
     let .Some(plan) = s.portals.get_view(name) else { fail transactions.Error.Invalid }
-    if s.state == .InError && (plan.returning.is_some() || output_fields(plan.description).is_some()) {
+    let description = portal_description(s, plan)?
+    if s.state == .InError && (plan.returning.is_some() || output_fields(description).is_some()) {
         return s.protocol_error(mut e, "25P02")?
     }
-    if plan.description is .WideReturning(_) { return s.protocol_error(mut e, "XX000")? }
-    let response = reply(s, [plan.description.clone()])
-    if output_fields(plan.description).is_some() { response.formats = plan.formats.clone() }
+    if description is .WideReturning(_) { return s.protocol_error(mut e, "XX000")? }
+    let response = reply(s, [description.to_owned()])
+    if output_fields(description).is_some() { response.formats = plan.formats.clone() }
     response
 }
 
@@ -667,7 +679,7 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
     let .Some(portal) = s.portals.remove(name) else { return s.protocol_error(mut e, "34000")? }
     // An Execute rejected before startup must not consume a parent plan or
     // its unread rows. A portal that itself failed cannot be executed again.
-    let recovery = portal.execution is .Ready(batch) && allows_recovery(batch.statements[0])
+    let recovery = portal.execution is .Ready(batch) && !batch.scalar && allows_recovery(batch.statements[0])
     if portal.execution is .Failed || (s.state == .InError && !recovery && !(portal.execution is .Empty)) {
         s.portals.insert(name.clone(), move portal)
         recheck_cached(mut s, mut e)?
@@ -692,7 +704,7 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
     recheck_cached(mut s, mut e)?
     let .Some(plan) = s.portals.get_view(name) else { fail transactions.Error.Invalid }
     if plan.execution is .Empty { return reply(s, [.Empty]) }
-    let .Some(fields) = output_fields(plan.description) else { return s.protocol_error(mut e, "55000")? }
+    let .Some(fields) = output_fields(portal_description(s, plan)?) else { return s.protocol_error(mut e, "55000")? }
     let .Some(fetch) = move remaining else {
         return reply(s, [.Command(plan.returning.clone() ?? "SELECT 0")])
     }
@@ -818,7 +830,7 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
     if discarding(mut s, e)? { return reply(s, []) }
     // Unnamed Parse and decoded Simple Query retire only the unnamed
     // statement, even when the protocol switch is rejected below.
-    if name == "" { let _ = s.prepared.remove("") }
+    if name == "" { let _ = close_statement(mut s, "") }
     let now = seconds(fixed)
     observe_dispatch(mut s, mut e, now, phase != .Simple)?
     // Every Simple Query entry point can otherwise commit the open unit.
@@ -1008,6 +1020,7 @@ priv fn finalize_commit_state(mut s: Session, outcome: transactions.Resolution, 
     }
     if !(outcome is .RolledBack) {
         s.temporary.install(move updates)
+        if !settings.is_empty() { s.settings.reply = .None }
         for key in settings.keys() {
             if settings.get_cloned(key) is .Some(.Some(value)) {
                 s.committed_settings.insert(key.clone(), move value)
@@ -1127,7 +1140,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let results = std.mem.replace(mut batch.deferred_tags, [])
     try {
-        if batch.statements.is_empty() {
+        if batch.statements.is_empty() && !batch.scalar {
             if analyzing(batch.phase) { recheck_cached(mut s, mut e)? }
             // No statement will finish the implicit analysis transaction.
             if batch.phase == .Simple && s.state == .Idle { abort_unit(mut s, mut e)? }
@@ -1140,7 +1153,12 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             let stage_dml = s.defer_commit && batch.phase == .Simple && (s.state is .Idle) &&
                 tree.len() == 1 && batch.at == 0 && !(s.target is .Historical(_, _))
             e.with_deferred_commit_staging(stage_dml) { mut e =>
-                run_statements(mut s, mut e, fixed, tree, mut batch, mut results)?
+                if batch.scalar {
+                    // Use only the read-only Catalog dispatch tag for rights,
+                    // admission and deadlines. No syntax enters the portal.
+                    let scalar: [parser.Located; 1] = [.{ statement: .Catalog(.Null), at: .{ values: [] } }]
+                    run_statements(mut s, mut e, fixed, scalar, mut batch, mut results)?
+                } else { run_statements(mut s, mut e, fixed, tree, mut batch, mut results)? }
             }?
             if std.mem.replace(mut s.pending, .None) is .Some(wait) {
                 wait.statements = move tree
@@ -1169,23 +1187,28 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             } else {
                 let .Some(plan) = s.prepared.get_view(batch.statement) else { fail transactions.Error.Invalid }
                 let dynamic_execute = !batch.statements.is_empty() && batch.statements[0].statement is .Execute(_, _)
-                if !dynamic_execute && !same_result(plan.description, results[0]) { return s.protocol_error(mut e, "0A000")? }
+                if !batch.scalar && !dynamic_execute && !same_result(plan.description, results[0]) { return s.protocol_error(mut e, "0A000")? }
                 if batch.phase == .Describe && results[0] is .WideReturning(_) { return s.protocol_error(mut e, "XX000")? }
                 if batch.phase is .Bind(count) {
-                    remember_plan(mut s, batch, false)?
+                    if !batch.scalar { remember_plan(mut s, batch, false)? }
                     // A wrong result count fails after installing the descriptor.
-                    if !batch.statements.is_empty() {
+                    if batch.scalar || !batch.statements.is_empty() {
                         let .Some(portal) = s.portals.remove(batch.portal) else { fail transactions.Error.Invalid }
                         portal.binding = batch.binding.clone()
-                        portal.returning = drained_tag(batch.statements[0].statement)
                         portal.temporary = batch.temporary
                         batch.fetch.formats = portal.formats.clone()
                         batch.statement_at = 0
                         batch.lock_at = 0
                         let empty = Pending { sql: "", statements: [], path: .None, at: 0,
                             phase: batch.phase, portal: batch.portal.clone() }
+                        if batch.scalar {
+                            portal.scalar_source = .Some(batch.statement.clone())
+                            batch.params = .{}
+                        } else {
+                            portal.returning = drained_tag(batch.statements[0].statement)
+                            portal.description = results[0].clone()
+                        }
                         portal.execution = .Ready(std.mem.replace(mut batch, move empty))
-                        portal.description = results[0].clone()
                         s.portals.insert(batch.portal.clone(), move portal)
                     }
                     let width = match results[0] {
@@ -1235,7 +1258,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
         }
     }
     if !results.is_empty() && results[results.len()-1] is .Failure(_) {
-        if batch.phase is .Bind(_) { remember_plan(mut s, batch, true)? }
+        if batch.phase is .Bind(_) && !batch.scalar { remember_plan(mut s, batch, true)? }
         if batch.phase == .Execute { fail_portal(mut s, batch.portal) }
         reject(mut s, mut e, batch.phase != .Simple)?
     }
@@ -1323,6 +1346,19 @@ priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: 
     }
 }
 
+// Keep both choices borrowed from the immutable tree. An owned conditional
+// would recursively copy even a read-only Catalog query at each dispatch.
+priv fn dispatch_statement(located: parser.Located, locking: bool) -> view parser.Statement from { located } {
+    if locking && located.locking is .Some(stmt) { return stmt }
+    located.statement
+}
+
+priv fn resolved_statement(located: parser.Located, stmt: parser.Statement, temporary: bool)
+    -> view parser.Statement from { located, stmt } {
+    if temporary && located.shadow is .Some((_, ordinary)) { return ordinary }
+    stmt
+}
+
 priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, statements: [parser.Located], mut batch: Pending,
     mut results: Vec<Output>)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
@@ -1362,7 +1398,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         let historical = s.target is .Historical(_, _)
         let locking = located.locking.is_some() && (historical || located.at.update_lock.is_some())
-        let stmt = if locking { located.locking ?? located.statement } else { located.statement }
+        let stmt = dispatch_statement(located, locking)
         // Check the original identity before analysis or a failed-block
         // diagnostic. A newly bound rollback remains available for cleanup.
         if historical && !ends_block(stmt) { check_target(s, mut e, now)? }
@@ -1479,7 +1515,9 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 !(stmt is .Set { .. } || stmt is .SetTransaction(_,_) || stmt is .Show(_) || stmt is .LockTable(_,_,_)) {
                 e.safe_snapshot(s.tx, now)?
             }
-            if stmt is .LockTable(targets, mode, nowait) {
+            if batch.scalar {
+                .Some(run_scalar(mut e, s, now, mut batch)?)
+            } else if stmt is .LockTable(targets, mode, nowait) {
                 lock_table(mut e, s, targets, mode, nowait, fixed.is_none(), mut batch.deadlock_at)?
             } else if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
@@ -1511,17 +1549,17 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 s.temporary = transactions.Temporary.new()
                 let _ = e.advisory_unlock(s.connection, .None)
                 s.cursors.clear()
-                s.prepared.clear()
+                close_statements(mut s)?
                 s.current_values.clear()
                 .Some(.Command("DISCARD ALL"))
             } else if stmt is .AdvisoryCalls(calls) {
                 .Some(advisory_select(mut e, s, now, calls, analyzing(batch.phase), mut batch.params, mut batch.advisory, batch.fetch.formats)?)
             } else if stmt is .Deallocate(name) {
                 if name is .Some(id) {
-                    if s.prepared.remove(id).is_none() { fail Diagnostic { code: "26000" } }
+                    if !close_statement(mut s, id) { fail Diagnostic { code: "26000" } }
                     .Some(.Command("DEALLOCATE"))
                 } else {
-                    s.prepared.clear()
+                    close_statements(mut s)?
                     .Some(.Command("DEALLOCATE ALL"))
                 }
             } else if stmt is .Constraints(defer_all) {
@@ -1635,7 +1673,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if located.shadow is .Some((name, _)) && batch.phase != .Execute {
                     batch.temporary = e.temporary_exists(s.tx, catalog.table_key(name)?)?
                 }
-                let resolved = if batch.temporary && located.shadow is .Some((_, ordinary)) { ordinary } else { stmt }
+                let resolved = resolved_statement(located, stmt, batch.temporary)
                 if stmt is .Copy { .. } || stmt is .CopyFile { .. } {
                     batch.fetch.limit = 0
                     batch.fetch.formats = []
@@ -1767,7 +1805,7 @@ pub fn Session.protocol_error(mut s: Session, mut e: transactions.Engine, code: 
     if discarding(mut s, e)? && !(source is .Sync) { return reply(s, []) }
     // Queued cancellation bypasses submit. Apply its statement lifetime
     // rule before rejecting the unit, leaving unrelated frames alone.
-    if source is .CancelledQuery || source is .CancelledParse { let _ = s.prepared.remove("") }
+    if source is .CancelledQuery || source is .CancelledParse { let _ = close_statement(mut s, "") }
     reject(mut s, mut e, source is .Extended || source is .CancelledParse)?
     reply(s, [.Failure(.{ code: code.clone() })])
 }
