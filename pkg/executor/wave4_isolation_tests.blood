@@ -1,0 +1,300 @@
+namespace executor
+
+@tag("native")
+test "KEY SHARE retains compatible versions and protects the successor from key changes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e, 1, "CREATE TABLE t(k int, v int); CREATE UNIQUE INDEX u ON t(k); INSERT INTO t VALUES(1,0)")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("INSERT 0 1")]
+        assert a.query(mut e, 1, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT * FROM t")?.state is .InTrans
+        assert b.query(mut e, 2, "UPDATE t SET v=1")?.results == [.Command("UPDATE 1")]
+        assert a.query(mut e, 2, "SELECT * FROM t FOR KEY SHARE")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1"),.Some("0")]]
+        assert b.query(mut e, 3, "UPDATE t SET v=v+1")?.results == [.Command("UPDATE 1")]
+        assert b.query(mut e, 3, "UPDATE t SET k=2")?.waiting
+        assert a.query(mut e, 3, "COMMIT")?.state is .Idle
+        assert b.resume(mut e, 3)?.results == [.Command("UPDATE 1")]
+        assert a.query(mut e, 4, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT * FROM t")?.state is .InTrans
+        assert b.query(mut e, 4, "UPDATE t SET k=3")?.results == [.Command("UPDATE 1")]
+        assert a.query(mut e, 4, "SELECT * FROM t FOR KEY SHARE")?.results[0] is .Failure(Diagnostic { code: "40001", dependency: false, .. })
+    }
+}
+
+@tag("native")
+test "shared advisory grants distinguish namespaces and modes and wait for every owner" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        for _ in 0..2 {
+            assert a.query(mut e, 1, "SELECT pg_try_advisory_lock_shared(0,7)")?.results[0] is .Rows { rows, .. } && rows == [[.Some("t")]]
+        }
+        assert b.query(mut e, 1, "SELECT pg_try_advisory_lock_shared(0,7), pg_try_advisory_lock(7)")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("t"),.Some("t")]]
+        assert a.query(mut e, 1, "SELECT pg_advisory_unlock(0,7), pg_try_advisory_lock(0,7)")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("f"),.Some("f")]]
+        assert c.query(mut e, 1, "SELECT pg_advisory_lock(0,7)")?.waiting
+        let unlock = "SELECT pg_advisory_unlock_shared(0,7)"
+        assert a.query(mut e, 1, unlock)?.results[0] is .Rows { rows, .. } && rows == [[.Some("t")]]
+        assert b.query(mut e, 1, unlock)?.results[0] is .Rows { rows, .. } && rows == [[.Some("t")]]
+        assert c.lock_blocked(e)
+        assert a.query(mut e, 1, unlock)?.results[0] is .Rows { rows, .. } && rows == [[.Some("t")]]
+        assert !c.lock_blocked(e)
+        assert c.resume(mut e, 1)?.results[0] is .Rows { .. }
+    }
+}
+
+@tag("native")
+test "DML replays advisory predicates once while recomputing assignments on the locked row" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(k int PRIMARY KEY, v int); INSERT INTO t VALUES (1,0),(2,0); SELECT pg_advisory_lock(2)")?
+        assert b.query(mut e, 1, "UPDATE t SET v=v+1 WHERE pg_advisory_lock_shared(k) IS NOT NULL")?.waiting
+        assert a.query(mut e, 1, "UPDATE t SET v=5 WHERE k=2; SELECT pg_advisory_unlock(2)")?.results[0] == .Command("UPDATE 1")
+        assert b.resume(mut e, 1)?.results == [.Command("UPDATE 2")]
+        assert b.query(mut e, 1, "SELECT v FROM t ORDER BY k")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")],[.Some("6")]]
+        assert b.query(mut e, 1, "SELECT pg_advisory_unlock_shared(1), pg_advisory_unlock_shared(2)")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("t"),.Some("t")]]
+        assert a.query(mut e, 1, "SELECT pg_try_advisory_lock(1), pg_try_advisory_lock(2)")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("t"),.Some("t")]]
+    }
+}
+
+@tag("native")
+test "timeout settings normalize units, reject out-of-range values and respect local scopes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        for name in ["statement_timeout","lock_timeout"] {
+            for (input, expected) in [("500us","0"), ("1500us","2ms"), ("2500us","2ms"), ("1.5s","1500ms"),
+                ("120000","2min"), ("1.1h","66min"), ("24h","1d"), ("2147483647","2147483647ms")] {
+                assert s.query(mut e, 1, "SET $name = '$input'")?.results == [.Command("SET")]
+                assert s.query(mut e, 1, "SHOW $name")?.results[0] is .Rows { rows, .. } && rows == [[.Some(expected.clone())]]
+            }
+            for input in ["-1","2147483648","1MS"] {
+                assert s.query(mut e, 1, "SET $name = '$input'")?.results[0] is .Failure(Diagnostic { code: "22023", .. })
+            }
+            assert s.query(mut e, 1, "RESET $name; BEGIN; SET LOCAL $name = 100; ROLLBACK")?.results ==
+                [.Command("RESET"),.Command("BEGIN"),.Command("SET"),.Command("ROLLBACK")]
+            // The same Simple Query rolled back RESET as well as SET LOCAL.
+            assert s.query(mut e, 1, "SHOW $name")?.results[0] is .Rows { rows, .. } && rows == [[.Some("2147483647ms")]]
+            assert s.query(mut e, 1, "RESET $name")?.results == [.Command("RESET")]
+            assert s.query(mut e, 1, "SHOW $name")?.results[0] is .Rows { rows, .. } && rows == [[.Some("0")]]
+        }
+    }
+}
+
+@tag("native")
+test "each row wait gets a fresh timeout within a single statement deadline" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let _ = a.query_live(mut e, "CREATE TABLE t(k int PRIMARY KEY); INSERT INTO t VALUES (1),(2)")?
+        assert a.query_live(mut e, "BEGIN; SELECT * FROM t WHERE k=1 FOR UPDATE")?.state is .InTrans
+        assert b.query_live(mut e, "BEGIN; SELECT * FROM t WHERE k=2 FOR UPDATE")?.state is .InTrans
+        let _ = c.query_live(mut e, "SET lock_timeout='3s'; SET statement_timeout='4s'")?
+        assert c.query_live(mut e, "DELETE FROM t")?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert a.query_live(mut e, "COMMIT")?.state is .Idle
+        assert c.resume_live(mut e)?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert c.lock_blocked(e)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert !c.lock_blocked(e)
+        assert c.resume_live(mut e)?.results == [.Failure(.{ code: "57014", message: "canceling statement due to statement timeout" })]
+        assert c.query_live(mut e, "DELETE FROM t WHERE k=2")?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(4))
+        assert c.resume_live(mut e)?.results == [.Failure(.{ code: "55P03", message: "canceling statement due to lock timeout" })]
+        assert b.query_live(mut e, "ROLLBACK")?.state is .Idle
+        assert c.query_live(mut e, "SELECT count(*) FROM t")?.results[0] is .Rows { rows, .. } && rows == [[.Some("2")]]
+    }
+}
+
+@tag("native")
+test "a waited DO NOTHING probe retains no lock and distinguishes snapshot collisions from duplicates" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(k int PRIMARY KEY)")?
+        let insert = "INSERT INTO t VALUES(1)"
+        assert a.query(mut e, 1, "BEGIN; $insert")?.state is .InTrans
+        assert b.query(mut e, 1, "BEGIN; $insert ON CONFLICT DO NOTHING")?.waiting
+        assert a.query(mut e, 1, "COMMIT")?.state is .Idle
+        assert b.resume(mut e, 1)?.results == [.Command("INSERT 0 0")]
+        assert a.query(mut e, 1, "DELETE FROM t")?.results == [.Command("DELETE 1")]
+        assert b.query(mut e, 1, "COMMIT")?.state is .Idle
+        for (suffix, code) in [("","23505"), (" ON CONFLICT DO NOTHING","40001")] {
+            let _ = a.query(mut e, 1, "BEGIN; $insert")?
+            assert b.query(mut e, 1, "BEGIN ISOLATION LEVEL SERIALIZABLE; $insert$suffix")?.waiting
+            assert a.query(mut e, 1, "COMMIT")?.state is .Idle
+            assert b.resume(mut e, 1)?.results[0] is .Failure(err) && err.code == code && !err.dependency
+            assert b.query(mut e, 1, "ROLLBACK")?.state is .Idle
+            assert a.query(mut e, 1, "DELETE FROM t")?.results == [.Command("DELETE 1")]
+        }
+    }
+}
+
+@tag("native")
+test "standalone unique references follow index order and DROP OWNED rolls back dependency cleanup" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE ROLE author; CREATE ROLE reader; CREATE TABLE p(i int PRIMARY KEY,a int,b int); CREATE UNIQUE INDEX u ON p(a,b); CREATE TABLE c(y int,x int,FOREIGN KEY(y,x) REFERENCES p(b,a) ON UPDATE CASCADE)"
+        assert s.query(mut e, 1, setup)?.results == [.Command("CREATE ROLE"),.Command("CREATE ROLE"),.Command("CREATE TABLE"),.Command("CREATE INDEX"),.Command("CREATE TABLE")]
+        assert s.query(mut e, 1, "INSERT INTO p VALUES(1,15,17); INSERT INTO c VALUES(17,15); UPDATE p SET a=22")?.results ==
+            [.Command("INSERT 0 1"),.Command("INSERT 0 1"),.Command("UPDATE 1")]
+        let _ = s.query(mut e, 1, "ALTER TABLE p OWNER TO author; GRANT ALL ON p TO reader; SET ROLE reader")?
+        assert s.query(mut e, 1, "TRUNCATE p CASCADE")?.results == [.Failure(.{ code: "42501", message: "permission denied for table c" })]
+        let _ = s.query(mut e, 1, "RESET ROLE")?
+        assert s.query(mut e, 1, "DROP OWNED BY author RESTRICT")?.results[0] is .Failure(Diagnostic { code: "2BP01", .. })
+        assert s.query(mut e, 1, "BEGIN; DROP OWNED BY author CASCADE; ROLLBACK")?.results ==
+            [.Command("BEGIN"),.Command("DROP OWNED"),.Command("ROLLBACK")]
+        assert s.query(mut e, 1, "DELETE FROM p")?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert s.query(mut e, 1, "DROP OWNED BY author CASCADE")?.results == [.Command("DROP OWNED")]
+        assert s.query(mut e, 1, "SELECT * FROM c")?.results[0] is .Rows { rows, .. } && rows == [[.Some("17"),.Some("22")]]
+        assert s.query(mut e, 1, "SELECT * FROM p")?.results[0] is .Failure(Diagnostic { code: "42P01", .. })
+    }
+}
+
+@tag("native")
+test "a concurrent successor reevaluates serial DEFAULT once after an advisory wait" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(k int PRIMARY KEY, v serial); INSERT INTO t VALUES(1,DEFAULT); SELECT pg_advisory_lock(7)")?
+        assert b.query(mut e, 2, "UPDATE t SET v=DEFAULT WHERE pg_advisory_lock_shared(7) IS NOT NULL RETURNING v")?.waiting
+        assert a.query(mut e, 3, "UPDATE t SET v=DEFAULT; SELECT pg_advisory_unlock(7)")?.results[0] == .Command("UPDATE 1")
+        assert b.resume(mut e, 4)?.results[0] is .Rows { rows, .. } && rows == [[.Some("4")]]
+    }
+}
+
+@tag("native")
+test "recheck re-evaluates changed advisory arguments and extended Parse and Bind honor statement_timeout" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, k int, v text); INSERT INTO t VALUES(1,1,'orig')")?
+        assert a.query_live(mut e, "SELECT pg_try_advisory_lock(2)")?.results[0] is .Rows { rows, .. } && rows == [[.Some("t")]]
+        assert a.query_live(mut e, "BEGIN; UPDATE t SET k=2 WHERE id=1")?.state is .InTrans
+        assert b.query_live(mut e, "UPDATE t SET v='changed' WHERE pg_try_advisory_lock(k)")?.waiting
+        assert a.query_live(mut e, "COMMIT")?.state is .Idle
+        assert b.resume_live(mut e)?.results == [.Command("UPDATE 0")]
+        assert a.query_live(mut e, "SELECT k, v FROM t")?.results[0] is .Rows { rows, .. } && rows == [[.Some("2"), .Some("orig")]]
+
+        assert b.parse_live(mut e, "SELECT * FROM t", [], "sel")?.results[0] is .Rows { .. }
+        assert b.query_live(mut e, "SET statement_timeout = '2s'; SET lock_timeout = 0")?.results == [.Command("SET"), .Command("SET")]
+        assert a.query_live(mut e, "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE")?.state is .InTrans
+        assert b.parse_live(mut e, "SELECT * FROM t", [], "blocked_parse")?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        assert b.resume_live(mut e)?.results == [.Failure(.{ code: "57014", message: "canceling statement due to statement timeout" })]
+        let _ = b.sync_reply(mut e)?
+        assert b.resolve_live(mut e, .Some(0), .{}, "sel", "p1")?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        assert b.resume_live(mut e)?.results == [.Failure(.{ code: "57014", message: "canceling statement due to statement timeout" })]
+        let _ = b.sync_reply(mut e)?
+        assert a.query_live(mut e, "ROLLBACK")?.state is .Idle
+
+        let _ = a.query_live(mut e, "CREATE TABLE dfk_p(id int PRIMARY KEY); INSERT INTO dfk_p VALUES (1); CREATE TABLE dfk_c(id int REFERENCES dfk_p(id) DEFERRABLE INITIALLY DEFERRED)")?
+        assert b.parse_live(mut e, "INSERT INTO dfk_c VALUES (1)", [], "ins_dfk")?.results == [.Empty]
+        assert b.query_live(mut e, "SET statement_timeout = '10s'; SET lock_timeout = '1s'")?.results == [.Command("SET"), .Command("SET")]
+        assert a.query_live(mut e, "BEGIN; DELETE FROM dfk_p WHERE id = 1")?.state is .InTrans
+        assert b.resolve_live(mut e, .Some(0), .{}, "ins_dfk", "p_dfk")?.results == [.Empty]
+        assert b.execute_live(mut e, 0, "p_dfk")?.results == [.Command("INSERT 0 1")]
+        let sync1 = b.sync_reply(mut e)?
+        assert sync1.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let res1 = b.resume_live(mut e)?
+        assert res1.state is .Idle && res1.results == [.Failure(.{ code: "55P03", message: "canceling statement due to lock timeout" })]
+        assert b.query_live(mut e, "SET lock_timeout = 0; SET statement_timeout = '2s'")?.results == [.Command("SET"), .Command("SET")]
+        assert b.resolve_live(mut e, .Some(0), .{}, "ins_dfk", "p_dfk2")?.results == [.Empty]
+        assert b.execute_live(mut e, 0, "p_dfk2")?.results == [.Command("INSERT 0 1")]
+        assert b.sync_reply(mut e)?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        let res2 = b.resume_live(mut e)?
+        assert res2.state is .Idle && res2.results == [.Failure(.{ code: "57014", message: "canceling statement due to statement timeout" })]
+        assert a.query_live(mut e, "ROLLBACK")?.state is .Idle
+        assert a.query_live(mut e, "SELECT count(*) FROM dfk_c")?.results[0] is .Rows { rows, .. } && rows == [[.Some("0")]]
+    }
+}
+
+@tag("native")
+test "DROP INDEX enforces standalone unique FK dependencies and PRIMARY KEY and ADD UNIQUE preserve INCLUDE" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE TABLE p(id int, note text, code int, PRIMARY KEY (id) INCLUDE (note)); CREATE UNIQUE INDEX p_u ON p(code); CREATE TABLE c(code int REFERENCES p(code))")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("CREATE TABLE")]
+        assert s.query(mut e, 2, "ALTER TABLE p ADD UNIQUE (id) INCLUDE (code)")?.results == [.Command("ALTER TABLE")]
+        let defs = s.query(mut e, 3, "SELECT conname, pg_get_constraintdef(oid), pg_get_indexdef(conindid) FROM pg_constraint WHERE conrelid = 'p'::regclass AND contype IN ('p','u') ORDER BY contype")?
+        assert defs.results[0] is .Rows { rows, .. } && rows == [
+            [.Some("p_pkey"), .Some("PRIMARY KEY (id) INCLUDE (note)"), .Some("CREATE UNIQUE INDEX p_pkey ON public.p USING btree (id) INCLUDE (note)")],
+            [.Some("p_id_code_key"), .Some("UNIQUE (id) INCLUDE (code)"), .Some("CREATE UNIQUE INDEX p_id_code_key ON public.p USING btree (id) INCLUDE (code)")],
+        ]
+        assert s.query(mut e, 4, "DROP INDEX p_u")?.results[0] is .Failure(err) && err.code == "2BP01"
+        assert s.query(mut e, 5, "INSERT INTO p VALUES (1, 'n', 10); INSERT INTO c VALUES (10)")?.results ==
+            [.Command("INSERT 0 1"), .Command("INSERT 0 1")]
+        assert s.query(mut e, 6, "DELETE FROM p WHERE id = 1")?.results[0] is .Failure(fk_err) && fk_err.code == "23503"
+        assert s.query(mut e, 7, "DROP INDEX p_u CASCADE; DELETE FROM p WHERE id = 1")?.results ==
+            [.Command("DROP INDEX"), .Command("DELETE 1")]
+
+        assert s.query(mut e, 8, "CREATE TABLE mp(id int PRIMARY KEY, uq int CONSTRAINT mp_uq UNIQUE, st int); CREATE UNIQUE INDEX mp_st ON mp(st); CREATE TABLE mc_pk(id int REFERENCES mp(id)); CREATE TABLE mc_uq(id int REFERENCES mp(uq)); CREATE TABLE mc_st(id int REFERENCES mp(st) ON UPDATE CASCADE)")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("CREATE TABLE"), .Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        assert s.query(mut e, 9, "INSERT INTO mp VALUES (1, 10, 100), (2, 20, 200); INSERT INTO mc_uq VALUES (10); INSERT INTO mc_st VALUES (100), (200)")?.results ==
+            [.Command("INSERT 0 2"), .Command("INSERT 0 1"), .Command("INSERT 0 2")]
+        assert s.query(mut e, 10, "MERGE INTO mp USING (VALUES (2, 999)) s(id, st) ON mp.id = s.id WHEN MATCHED THEN DELETE")?.results[0] is .Failure(m_del) && m_del.code == "23503"
+        assert s.query(mut e, 11, "MERGE INTO mp USING (VALUES (1, 150)) s(id, st) ON mp.id = s.id WHEN MATCHED THEN UPDATE SET st = s.st")?.results ==
+            [.Command("MERGE 1")]
+        assert s.query(mut e, 12, "SELECT id FROM mc_st ORDER BY id")?.results[0] is .Rows { rows: st_rows, .. } &&
+            st_rows == [[.Some("150")], [.Some("200")]]
+        assert s.query(mut e, 13, "ALTER TABLE mp DROP CONSTRAINT mp_uq")?.results[0] is .Failure(c_err) && c_err.code == "2BP01"
+        assert s.query(mut e, 14, "ALTER TABLE mp DROP CONSTRAINT mp_pkey CASCADE")?.results == [.Command("ALTER TABLE")]
+        let remaining_fks = s.query(mut e, 15, "SELECT conrelid::regclass::text FROM pg_constraint WHERE contype = 'f' AND confrelid = 'mp'::regclass ORDER BY 1")?
+        assert remaining_fks.results[0] is .Rows { rows: fk_rows, .. } && fk_rows == [[.Some("mc_st")], [.Some("mc_uq")]]
+        assert s.query(mut e, 16, "ALTER TABLE mp DROP CONSTRAINT mp_uq CASCADE")?.results == [.Command("ALTER TABLE")]
+        let remaining_fks2 = s.query(mut e, 17, "SELECT conrelid::regclass::text FROM pg_constraint WHERE contype = 'f' AND confrelid = 'mp'::regclass ORDER BY 1")?
+        assert remaining_fks2.results[0] is .Rows { rows: fk_rows2, .. } && fk_rows2 == [[.Some("mc_st")]]
+
+        assert s.query(mut e, 18, "CREATE TABLE rp(id int PRIMARY KEY, code int); CREATE UNIQUE INDEX rp_code ON rp(code); CREATE TABLE rc_pk(id int PRIMARY KEY, pid int REFERENCES rp(id) ON DELETE CASCADE); CREATE TABLE rc_code(id int PRIMARY KEY, code int REFERENCES rp(code) ON UPDATE CASCADE ON DELETE CASCADE); INSERT INTO rp VALUES (1, 10), (2, 20)")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("CREATE TABLE"), .Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        let child = e.manage(19, .Fork { branch: 0, at: .Head, name: [1] })?
+        let cs = Session.new(child)
+        assert s.query(mut e, 20, "INSERT INTO rc_pk VALUES (1, 1), (2, 2); INSERT INTO rc_code VALUES (1, 10), (2, 20)")?.results ==
+            [.Command("INSERT 0 2"), .Command("INSERT 0 2")]
+        assert cs.query(mut e, 21, "UPDATE rp SET code = 11 WHERE id = 1; DELETE FROM rp WHERE id = 2")?.results ==
+            [.Command("UPDATE 1"), .Command("DELETE 1")]
+        let proposal = e.with_comparison(22, .Branch { id: child, at: .Head }, .Branch { id: 0, at: .Head }) { db, readers => stage_review(db, readers, [])? }?
+        proposal.validate()
+        assert proposal.status == "ready" && proposal.actions.len() == 3
+    }
+}

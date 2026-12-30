@@ -512,7 +512,13 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                         report["strict_harness"][kind] = res
                         record_strict_crash(res, kind, report["crashes"], proc=s_proc)
 
-                cand_env = dict(env_base, PGPASSFILE=str(creds_dir / "pgpass"))
+                cand_env = dict(
+                    env_base,
+                    PGPASSFILE=str(creds_dir / "pgpass"),
+                    PGDATESTYLE="Postgres, MDY",
+                    PGTZ="America/Los_Angeles",
+                    PGOPTIONS="-c intervalstyle=postgres_verbose",
+                )
                 setup_sql = (regress_dir / "sql/test_setup.sql").read_bytes()
                 reg_root = tmp_root / "reg_direct"
                 gen = 0

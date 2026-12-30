@@ -1,5 +1,16 @@
 namespace executor
 
+priv fn advisory_argument(mut params: Parameters, arg: parser.Literal, position: i32, kind: keys.Kind)
+    -> Option<i64> fails { Diagnostic } {
+    let value = if arg is .Parameter(n) {
+        resolve_parameter(mut params, n, kind, position, position)?
+    } else { coerce(kind, arg)? }
+    match value {
+        .Null => .None, .Bigint(n) => .Some(n), .Int4(n) => .Some(n.to_i64()),
+        _ => fail Diagnostic { code: "42883" },
+    }
+}
+
 // Save already completed calls across a lock wait. Replaying a preceding
 // pg_advisory_lock would otherwise increase its session reference count.
 priv fn advisory_select(mut e: transactions.Engine, s: Session, now: u64, calls: [parser.Advisory],
@@ -10,12 +21,15 @@ priv fn advisory_select(mut e: transactions.Engine, s: Session, now: u64, calls:
     let fields: Vec<Field> = []
     let keys: Vec<Option<i64>> = []
     for call in calls {
-        let boolean = call.name.starts_with("pg_try_") || call.name == "pg_advisory_unlock"
+        let boolean = call.name.starts_with("pg_try_") || call.name.starts_with("pg_advisory_unlock") && call.name != "pg_advisory_unlock_all"
         fields.push(.{ name: call.label.clone(), oid: if boolean { 16 } else { 2278 } })
-        let value = if call.key is .Parameter(n) {
-            resolve_parameter(mut params, n, .Bigint, call.position, call.position)?
-        } else { coerce(.Bigint, call.key)? }
-        keys.push(match value { .Null => .None, .Bigint(n) => .Some(n), _ => fail Diagnostic { code: "42883" } })
+        if call.second is .Some(arg) {
+            let first = advisory_argument(mut params, call.key, call.position, .Int4)?
+            let second = advisory_argument(mut params, arg, call.second_position, .Int4)?
+            if first is .Some(a) && second is .Some(b) {
+                keys.push(.Some(((a & 0xFFFFFFFF) << 32) | (b & 0xFFFFFFFF)))
+            } else { keys.push(.None) }
+        } else { keys.push(advisory_argument(mut params, call.key, call.position, .Bigint)?) }
     }
     if describe { return .Rows { tag: "", fields, rows: [], path: .Heap } }
     check_output_formats(formats)?
@@ -29,11 +43,13 @@ priv fn advisory_select(mut e: transactions.Engine, s: Session, now: u64, calls:
             continue
         }
         let .Some(key) = keys[i] else { completed.push(.None); continue }
-        if name == "pg_advisory_unlock" {
-            completed.push(.Some(pg_bool(e.advisory_unlock(s.connection, .Some(key)))))
+        let shared = name.ends_with("_shared")
+        let two_keys = calls[i].second.is_some()
+        if name.starts_with("pg_advisory_unlock") {
+            completed.push(.Some(pg_bool(e.advisory_unlock(s.connection, .Some(.{ key, shared, two_keys })))))
         } else {
             let wait = !name.starts_with("pg_try_")
-            let granted = e.advisory_lock(s.tx, s.connection, .{ key, session: !name.contains("_xact_"), wait })?
+            let granted = e.advisory_lock(s.tx, s.connection, .{ key, session: !name.contains("_xact_"), wait, shared, two_keys })?
             completed.push(.Some(if wait { "" } else { pg_bool(granted) }))
         }
     }

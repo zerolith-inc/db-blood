@@ -17,7 +17,7 @@ priv fn lock_record(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
     -> Option<Vec<keys.Value>> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let mark = e.lock_mark(tx)?
     let key = catalog.heap(table.name, id)?
-    let locked = try { e.lock(tx, key, wait, mode)? } catch {
+    let locked = try { e.lock(tx, key, wait, mode, mode is .KeyShare)? } catch {
         transactions.Error.LockUnavailable => fail Diagnostic {
             code: "55P03", message: "could not obtain lock on row in relation \"${local_name(table.name)}\"",
         },
@@ -25,16 +25,37 @@ priv fn lock_record(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
     }
     let bytes = match locked {
         .Waiting => fail transactions.Error.Waiting,
-        .Skipped | .Locked(.None) => return .None,
+        .Skipped => return .None,
+        .Locked(.None) => {
+            if mode is .KeyShare { let _ = e.reference_value(tx, key)? }
+            return .None
+        },
         .Locked(.Some(found)) => found,
     }
     let values = catalog.decode_row(table, bytes)?
-    // Child foreign-key checks lock the parent's primary-key mapping with
-    // KeyShare; FOR UPDATE must conflict on that mapping as well.
+    // A non-key successor remains compatible with KEY SHARE. A change
+    // to the original mapping also detects a chain that changed a key back.
+    if mode is .KeyShare && e.changed_since_snapshot(tx, key)? {
+        if e.get(tx, key)? is .Some(original) {
+            let before = Record { id, values: catalog.decode_row(table, original)? }
+            let bound = StoredExpressions {}
+            let conflict = for item in table_indexes(mut e, tx, table)? {
+                if !item.primary && !item.index.unique { continue }
+                let idx = item.index
+                if key_values(before.values, idx.column, idx.tail) != key_values(values, idx.column, idx.tail) { break true }
+                if uniqueness_key(table, item, before, mut bound)? is .Some(mapping) &&
+                    e.changed_since_snapshot(tx, mapping)? { break true }
+            } else { false }
+            if !conflict { return .Some(move before.values) }
+        }
+        let _ = e.reference_value(tx, key)?
+    }
+    // Child checks can hold any referenced unique mapping.
     if mode is .Update && e.get(tx, catalog.referenced(table.name)?)?.is_some() {
-        for col in 0..table.columns.len() {
-            if !table.columns[col].primary { continue }
-            let pk_key = catalog.composite(table.name, key_kinds(table, col, table.primary_tail), key_cells(table, values, col, table.primary_tail)?)?
+        let bound = StoredExpressions {}
+        let row = Record { id, values: values.clone() }
+        for item in table_indexes(mut e, tx, table)? {
+            let .Some(pk_key) = uniqueness_key(table, item, row, mut bound)? else { continue }
             let pk_locked = try { e.lock(tx, pk_key, wait, .Update)? } catch {
                 transactions.Error.LockUnavailable => fail Diagnostic {
                     code: "55P03", message: "could not obtain lock on row in relation \"${local_name(table.name)}\"",
@@ -49,14 +70,13 @@ priv fn lock_record(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
                 },
                 .Locked(_) => {},
             }
-            break
         }
     }
     .Some(move values)
 }
 
 priv fn eval_locking_condition(mut e: transactions.Engine, tx: u64, table: catalog.Table, values: [keys.Value],
-    expr: Scalar, params: Parameters, row_id: u64, mut ordinal: u64) -> Option<str>
+    expr: Scalar, params: Parameters, row_id: u64) -> Option<str>
     needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error } {
     let runtime = params.runtime.clone()
     runtime.locator = row_id
@@ -85,13 +105,12 @@ priv fn eval_locking_condition(mut e: transactions.Engine, tx: u64, table: catal
             _ => ?,
         }
         if step is .Some(answer) {
-            ordinal += local_results.len()
             return answer
         }
         let .Some(req) = effects.advisory_pending else {
             fail Diagnostic { code: "0A000", table: table.name.clone() }
         }
-        let granted = e.predicate_lock(tx, ordinal + local_results.len(), req)?
+        let granted = e.predicate_lock(tx, row_id, local_results.len(), req)?
         local_results.push(granted)
     }
 }
@@ -106,7 +125,6 @@ priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Tab
     let (mode, wait) = row_lock(at, policy)?
     let condition = write_expression(table, at.condition, at.target_alias, mut params, false, true)?
     let cond_wall = !at.condition.is_empty() && uses_wall_clock(condition)
-    let ordinal = 0u64
     let pre_filtered = fetch.lock_pre_filtered
     let candidates: Vec<Record> = if fetch.lock_initialized {
         fetch.candidates.clone()
@@ -130,7 +148,7 @@ priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Tab
         if explicit_sort && !at.condition.is_empty() {
             for row in move raw_data {
                 check_time(fetch.until)?
-                if eval_locking_condition(mut e, tx, table, row.values, condition, params, row.id, mut ordinal)? == .Some("t") {
+                if eval_locking_condition(mut e, tx, table, row.values, condition, params, row.id)? == .Some("t") {
                     filtered.push(move row)
                 }
             }
@@ -165,12 +183,12 @@ priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Tab
         let cand = candidates[cursor].clone()
         cursor += 1
         if !pre_filtered && !at.condition.is_empty() &&
-            eval_locking_condition(mut e, tx, table, cand.values, condition, params, cand.id, mut ordinal)? != .Some("t") {
+            eval_locking_condition(mut e, tx, table, cand.values, condition, params, cand.id)? != .Some("t") {
             continue
         }
         let .Some(values) = lock_record(mut e, tx, table, cand.id, mode, wait)? else { continue }
         if !at.condition.is_empty() && (values != cand.values || cond_wall) &&
-            eval_locking_condition(mut e, tx, table, values, condition, params, cand.id, mut ordinal)? != .Some("t") {
+            eval_locking_condition(mut e, tx, table, values, condition, params, cand.id)? != .Some("t") {
             continue
         }
         if !accepts(scan, values)? || !permits_row(access, values, "select")? { continue }

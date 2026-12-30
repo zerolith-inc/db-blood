@@ -147,6 +147,9 @@ priv fn catalog_value(source: u64, value: Option<str>, oid: u64, position: i32, 
         return .Some(bytea_text(bytes))
     }
     if source == oid || oid == 25 || oid == 1043 { return value.clone() }
+    if oid == 30 { return .Some(oid_vector_input(text, position)?) }
+    if oid == 829 { return .Some(mac_input(text, position)?) }
+    if oid == 600 || oid == 601 || oid == 602 { return .Some(geometry_input(text, oid, position)?) }
     // regtype keeps its OID until explicitly cast to text.
     if (source == 2206 && oid == 26) || (source == 26 && oid == 2206) { return value.clone() }
     if oid == 26 {
@@ -225,7 +228,14 @@ priv fn catalog_operator(a: u64, b: u64, name: str, position: i32) -> (u64, u64)
     if name != "=" && name != "<>" && name != ">" && name != "<" && name != ">=" && name != "<=" { fail NotFound {} }
     let left = if a == 705 { catalog_output_type(b) } else { a }
     let right = if b == 705 { left } else { b }
-    if left == right && (left == 17 || left == 3802) { return (left, right) }
+    if left == right && (left == 17 || left == 30 || left == 3802 || left == 829) { return (left, right) }
+    if (left == 600 || right == 600) && !(left == 600 && right == 600 && name == "<>") {
+        fail missing_operator(a, b, name, position)
+    }
+    if left == 602 && right == 602 {
+        if name == "<>" { fail missing_operator(a, b, name, position) }
+        return (602, 602)
+    }
     if (left == 26 && catalog_oid_alias(right)) || (catalog_oid_alias(left) && right == 26) { return (26, 26) }
     if catalog_integer(left) && catalog_integer(right) { return (left, right) }
     if numeric_type(left) && numeric_type(right) {
@@ -372,28 +382,173 @@ priv fn integer_function(name: str, a: i64, b: i64, oid: u64) -> i64 fails { Dia
     if x < 0 { integer_math(0, x, "-", oid)? } else { x }
 }
 
-// In a 9/V integer picture V scales the input before it is rendered.
-// Both the scale factor and the product must fit the selected overload.
-priv fn integer_picture(raw: str, source: u64, picture: str) -> str fails { NotFound, Diagnostic } {
-    let oid = if source == 20 { 20u64 } else { 23u64 }
-    let width = 0u64
+// A picture has two passes: resolve its precision, scaling and sign policy,
+// then place the rounded digits among separators and literal text.
+priv struct NumberPicture {
+    tokens: Vec<str> = [], width: i64 = 0, places: i64 = 0, scale: i64 = 0,
+    zero_from: i64 = -1, zero_to: i64 = 0, fill: bool = false, decimal: bool = false,
+    sign: str = "", roman: str = "", scientific: bool = false,
+}
+
+priv fn number_picture(mask: str) -> NumberPicture fails { Diagnostic } {
+    let spec = NumberPicture {}
+    let upper = std.text.ascii_upper_str(mask)
+    let at = 0u64
     let scaling = false
-    let factor = 1i64
-    let overflow = Diagnostic { code: "22003", message: "${integer_name(oid)} out of range" }
-    for c in std.bytes.of_str(picture) {
-        if c == 'V' || c == 'v' { scaling = true; continue }
-        if c != '9' { fail NotFound {} }
-        width += 1
-        if scaling { factor = integer_math(factor, 10, "*", oid) ?? fail overflow }
+    while at < mask.len() {
+        if mask.byte(at) == '"' {
+            let literal: Vec<u8> = ['"']
+            at += 1
+            while at < mask.len() && mask.byte(at) != '"' {
+                if mask.byte(at) == '\\' && at+1 < mask.len() { at += 1 }
+                literal.push(mask.byte(at))
+                at += 1
+            }
+            if at < mask.len() { at += 1 }
+            spec.tokens.push(std.text.from_utf8(literal) ?? fail Diagnostic { code: "XX000" })
+            continue
+        }
+        let start = at
+        let token = for word in ["EEEE", "FM", "TH", "SG", "MI", "PL", "PR", "RN"] {
+            if upper[at..].starts_with(word) { break word.clone() }
+        } else { input_character(upper, at) }
+        at += token.len()
+        if spec.scientific { fail Diagnostic { code: "42601", message: "\"EEEE\" must be the last pattern used" } }
+        match token {
+            "9" | "0" => {
+                if spec.decimal {
+                    spec.places += 1
+                    if token == "0" { spec.zero_to = spec.places }
+                } else {
+                    if token == "0" && spec.zero_from == -1 { spec.zero_from = spec.width }
+                    spec.width += 1
+                    if scaling { spec.scale += 1 }
+                }
+            },
+            "." | "D" => {
+                if spec.decimal { fail Diagnostic { code: "42601", message: "multiple decimal points" } }
+                spec.decimal = true
+            },
+            "V" => { scaling = true; continue },
+            "FM" => { spec.fill = true; continue },
+            "S" => { spec.sign = if spec.width == 0 { "pre" } else { "post" }; continue },
+            "MI" | "SG" | "PR" => { spec.sign = token.clone() },
+            "RN" => { spec.roman = mask[start..at].clone(); continue },
+            "EEEE" => {
+                if scaling || spec.fill || !spec.sign.is_empty() || !spec.roman.is_empty() {
+                    fail Diagnostic { code: "42601", message: "\"EEEE\" is incompatible with other formats",
+                        detail: "\"EEEE\" may only be used together with digit and decimal point patterns." }
+                }
+                spec.scientific = true
+                continue
+            },
+            "TH" => { token = mask[start..at].clone() },
+            "G" | "," | "L" | "PL" => {},
+            _ => { token = "\"${mask[start..at]}" },
+        }
+        spec.tokens.push(move token)
     }
-    if width == 0 { fail NotFound {} }
-    let number = std.num.parse_i64(raw) ?? fail NotFound {}
-    let scaled = integer_math(number, factor, "*", oid) ?? fail overflow
-    let digits = "$scaled"
-    let length = if scaled < 0 { digits.len()-1 } else { digits.len() }
-    if length > width {
-        let sign = if scaled < 0 { "-" } else { " " }
-        return "$sign${std.text.repeat("#", width)}"
+    if scaling && spec.decimal { fail Diagnostic { code: "42601", message: "cannot use \"V\" and decimal point together" } }
+    if spec.places > 16383 || spec.width > 131072 { fail Diagnostic { code: "54000" } }
+    spec
+}
+
+priv fn roman_number(move value: Decimal, spec: NumberPicture) -> str fails { Diagnostic } {
+    decimal_round(mut value, 0)
+    let n = std.num.parse_i64(decimal_output(value)?) ?? 0
+    if n < 1 || n > 3999 { return std.text.repeat("#", 15) }
+    let letters = ""
+    for (unit, label) in [(1000i64,"M"),(900,"CM"),(500,"D"),(400,"CD"),(100,"C"),(90,"XC"),(50,"L"),
+        (40,"XL"),(10,"X"),(9,"IX"),(5,"V"),(4,"IV"),(1,"I")] {
+        while n >= unit { letters = "$letters$label"; n -= unit }
     }
-    "${std.text.repeat(" ", width+1-digits.len())}$digits"
+    if spec.roman == "rn" { letters = std.text.ascii_lower_str(letters) }
+    if spec.fill { letters } else { "${std.text.repeat(" ", 15-letters.len())}$letters" }
+}
+
+priv fn numeric_picture(raw: str, source: u64, picture: str) -> str fails { NotFound, Diagnostic } {
+    let spec = number_picture(picture)?
+    let n = decimal_input(raw)?
+    if !spec.roman.is_empty() { return roman_number(move n, spec)? }
+    if spec.scale > 0 && catalog_integer(source) {
+        // Integer V scales at the overload's original width, before any
+        // picture overflow can replace the result with hash marks.
+        let oid = if source == 20 { 20u64 } else { 23u64 }
+        let value = std.num.parse_i64(raw) ?? fail NotFound {}
+        let overflow = Diagnostic { code: "22003", message: "${integer_name(oid)} out of range" }
+        let factor = 1i64
+        for _ in 0..spec.scale.to_u64() { factor = integer_math(factor, 10, "*", oid) ?? fail overflow }
+        let _ = integer_math(value, factor, "*", oid) ?? fail overflow
+    }
+    n.value.scale -= spec.scale
+    let exponent = 0i64
+    if spec.scientific && !n.value.digits.is_empty() {
+        exponent = n.value.digits.len().to_i64() - n.value.scale - 1
+        n.value.scale += exponent
+    }
+    let floating = source == 21 || source == 23 || source == 700 || source == 701
+    decimal_round(mut n, spec.places, false, spec.scientific && floating)
+    if spec.scientific {
+        // The int4/float overloads use exponential output. The bigint
+        // and numeric overloads retain the exponent chosen before rounding.
+        if floating && n.value.digits.len().to_i64() > spec.places+1 {
+            n.value.scale += 1
+            decimal_round(mut n, spec.places)
+            exponent += 1
+        }
+        let leading = if n.value.negative { "" } else { " " }
+        let sign = if exponent < 0 { "-" } else { "+" }
+        let power = two_digits(if exponent < 0 { -exponent } else { exponent })
+        return "$leading${decimal_output(n)?}e$sign$power"
+    }
+    let negative = n.value.negative || n.special == -1
+    let length = std.num.max(0i64, n.value.digits.len().to_i64()-spec.places)
+    let overflow = length > spec.width || n.special != 0
+    let first = spec.width-length
+    if spec.zero_from >= 0 { first = std.num.min(first, spec.zero_from) }
+    let last = spec.places
+    if spec.fill {
+        while last > spec.zero_to && n.value.digit(spec.places-last) == 0 { last -= 1 }
+    }
+    if spec.width > 0 && (!spec.decimal || (spec.fill && last == 0)) { first = std.num.min(first, spec.width-1) }
+    let sign = if negative { "-" } else { "+" }
+    let blank = if spec.fill { "" } else { " " }
+    let prefix = match spec.sign {
+        "pre" => sign.clone(), "post" | "MI" | "SG" => "",
+        "PR" if negative => "<", _ => if negative { "-" } else { blank.clone() },
+    }
+    let out: Vec<u8> = []
+    let index = 0i64
+    let started = false
+    for token in spec.tokens {
+        match token {
+            "9" | "0" | "D" | "." => {
+                let point = token == "." || token == "D"
+                if index < first { out.push_str(blank) }
+                else {
+                    if !started { out.push_str(prefix); started = true }
+                    if point { out.push('.') }
+                    else if overflow { out.push('#') }
+                    else if index < spec.width+last { out.push('0'+n.value.digit(spec.width+spec.places-1-index)) }
+                }
+                if !point { index += 1 }
+            },
+            "G" | "," => { out.push_str(if started { "," } else { blank }) },
+            "L" => { out.push(' ') },
+            "MI" => { out.push_str(if negative { "-" } else { blank }) },
+            "PL" => { out.push_str(if negative { blank } else { "+" }) },
+            "SG" => { out.push_str(sign) },
+            "PR" => { out.push_str(if negative { ">" } else { blank }) },
+            "TH" | "th" if !negative && !overflow && !spec.decimal => {
+                let suffix = if n.value.digit(1) == 1 { "TH" } else {
+                    match n.value.digit(0) { 1 => "ST", 2 => "ND", 3 => "RD", _ => "TH" }
+                }
+                out.push_str(if token == "th" { std.text.ascii_lower_str(suffix) } else { suffix })
+            },
+            _ if token.starts_with("\"") => { out.push_str(token[1..]) },
+            _ => {},
+        }
+    }
+    if spec.sign == "post" { out.push_str(sign) }
+    std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
 }

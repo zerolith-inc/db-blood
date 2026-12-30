@@ -1,0 +1,131 @@
+namespace executor
+
+@tag("native")
+test "scalar calls retain argument types, aggregate results and diagnostic positions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let digest = s.query(mut e, 1, "SELECT md5('abc'), md5('\\x00'::bytea), md5(NULL), 'four: ' || 2+2")?
+        assert digest.results[0] is .Rows { rows, .. } && rows ==
+            [[.Some("900150983cd24fb0d6963f7d28e17f72"), .Some("93b885adfe0da089cdf634904fd59f71"), .None, .Some("four: 4")]]
+        let grouped = s.query(mut e, 2, "SELECT format(string_agg('%s',','), VARIADIC array_agg(i)) FROM generate_series(5::bigint,1,-2) g(i)")?
+        assert grouped.results[0] is .Rows { rows, .. } && rows == [[.Some("5,3,1")]]
+        let limit = s.query(mut e, 3, "SELECT * FROM generate_series(9223372036854775806::bigint,9223372036854775807)")?
+        assert limit.results[0] is .Rows { fields, rows, .. } && fields[0].oid == 20 &&
+            rows == [[.Some("9223372036854775806")], [.Some("9223372036854775807")]]
+        let dates = s.query(mut e, 4, "SET DateStyle TO 'Postgres, MDY'; SELECT concat_ws('/',1,to_date('20100309','YYYYMMDD'))")?
+        assert dates.results[1] is .Rows { rows, .. } && rows == [[.Some("1/03-09-2010")]]
+        for (sql, code, pos, message) in [
+            ("SELECT length(42)", "42883", 8i32, "function length(integer) does not exist"),
+            ("SELECT md5(42)", "42883", 8, "function md5(integer) does not exist"),
+            ("SELECT format(42)", "42883", 8, "function format(integer) does not exist"),
+            ("SELECT format()", "42883", 8, "function format() does not exist"),
+            ("SELECT concat()", "42883", 8, "function concat() does not exist"),
+            ("SELECT concat_ws(42, 1)", "42883", 8, "function concat_ws(integer, integer) does not exist"),
+            ("SELECT quote_ident(42)", "42883", 8, "function quote_ident(integer) does not exist"),
+            ("SELECT 3 || 4.0", "42883", 10, "operator does not exist: integer || numeric"),
+            ("SELECT concat(VARIADIC 1)", "42804", 24, "VARIADIC argument must be an array"),
+            ("SELECT format('%I',NULL)", "22004", 0, "null values cannot be formatted as an SQL identifier"),
+            ("SELECT format('%0$$s','bad')", "22023", 0, "format specifies argument 0, but arguments are numbered from 1"),
+            ("SELECT * FROM generate_series(1,2,0)", "22023", 0, "step size cannot equal zero"),
+        ] {
+            let reply = s.query(mut e, 5, sql)?
+            assert reply.results[0] is .Failure(err) && err.code == code && err.position == pos && err.message == message
+        }
+    }
+}
+
+test "number pictures round before overflow and retain the selected overload's exponent" {
+    for (raw, oid, mask, expected) in [
+        ("9999", 23u64, "9.99EEEE", " 1.00e+04"), ("9999", 20, "9.99eeee", " 10.00e+03"),
+        ("-456", 20, "FM999THPR", "<456>"), ("121", 20, "FM999TH", "121ST"),
+        ("12", 23, "9V99", " ###"), ("-12", 23, "L999PL", "  -12 "),
+        ("1234", 20, "FM9G999D00", "1,234.00"), ("3999", 20, "FMrn", "mmmcmxcix"),
+        ("4000", 20, "RN", "###############"), ("1.2345", 1700, "FM99.900", "1.235"),
+    ] { assert numeric_picture(raw, oid, mask)? == expected }
+}
+
+@tag("native")
+test "time precision, named zones and extraction preserve wall time and numeric scale" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let times = s.query(mut e, 1, "SELECT time '2003-03-07 15:36:39 America/New_York', '23:59:59.999'::time(2), time '11:59:59.9999999 PM', time '12:59:59.9999999 AM'")?
+        assert times.results[0] is .Rows { rows, .. } && rows == [[.Some("15:36:39"), .Some("24:00:00"), .Some("24:00:00"), .Some("01:00:00")]]
+        let parts = s.query(mut e, 2, "SELECT extract(second FROM time '13:14:15'), date_part('epoch', time '00:00:00.5'), pg_input_is_valid('15:36:39 America/New_York','time')")?
+        assert parts.results[0] is .Rows { fields, rows, .. } && fields[0].oid == 1700 && fields[1].oid == 701 &&
+            rows == [[.Some("15.000000"), .Some("0.5"), .Some("f")]]
+        let illegal = s.query(mut e, 3, "SELECT '12:00'::time + '00:01'::time")?
+        assert illegal.results[0] is .Failure(err) && err.code == "42725" && err.position == 22 && !err.hint.is_empty()
+    }
+}
+
+@tag("native")
+test "oid ordering survives indexing and network and geometric inputs round trip" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = s.query(mut e, 1, "CREATE TABLE ids(v oid); INSERT INTO ids VALUES ('-1'),('-2147483648'),('1'),('10'),('2')")?
+        assert setup.results == [.Command("CREATE TABLE"), .Command("INSERT 0 5")]
+        for indexed in [false,true] {
+            if indexed { assert s.query(mut e, 2, "CREATE INDEX ids_v ON ids(v)")?.results == [.Command("CREATE INDEX")] }
+            let result = s.query(mut e, 3, "SELECT v FROM ids WHERE v > 1 ORDER BY v")?
+            assert result.results[0] is .Rows { fields, rows, .. } && fields[0].oid == 26 &&
+                rows == [[.Some("2")], [.Some("10")], [.Some("2147483648")], [.Some("4294967295")]]
+        }
+        let vector = s.query(mut e, 4, "SELECT * FROM pg_input_error_info('01 01XYZ 1','oidvector')")?
+        assert vector.results[0] is .Rows { rows, .. } && rows == [[.Some("invalid input syntax for type oid: \"XYZ 1\""), .None, .None, .Some("22P02")]]
+        let mac = s.query(mut e, 5, "SELECT '08-00-2B-01-02-03'::macaddr & 'ff:ff:00:00:ff:ff', ~'00:11:22:33:44:55'::macaddr")?
+        assert mac.results[0] is .Rows { rows, .. } && rows == [[.Some("08:00:00:00:02:03"), .Some("ff:ee:dd:cc:bb:aa")]]
+        let geom = s.query(mut e, 6, "SELECT lseg(point '1,2',point(1.5,-2)), pclose('[1,2,3,4]'::path), popen('((1,2))'::path)")?
+        assert geom.results[0] is .Rows { rows, .. } && rows == [[.Some("[(1,2),(1.5,-2)]"), .Some("((1,2),(3,4))"), .Some("[(1,2)]")]]
+        assert s.query(mut e, 7, "CREATE TABLE pts AS SELECT point(1, 2) AS p; CREATE TABLE macs(id oid, m macaddr); INSERT INTO macs VALUES (10, '08:00:2b:01:02:03'), (2, '08:00:2b:01:02:04')")?.results ==
+            [.Command("SELECT 1"), .Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        assert s.query(mut e, 8, "CREATE INDEX macs_m_hash ON macs USING hash (m); CREATE INDEX ids_v_hash ON ids USING hash (v)")?.results ==
+            [.Command("CREATE INDEX"), .Command("CREATE INDEX")]
+        let meta = s.query(mut e, 9, "SELECT c.relam, i.indclass, pg_get_indexdef(c.oid) FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname IN ('macs_m_hash', 'ids_v_hash', 'ids_v') ORDER BY c.relname")?
+        assert meta.results[0] is .Rows { rows, .. } && rows == [
+            [.Some("403"), .Some("1981"), .Some("CREATE INDEX ids_v ON public.ids USING btree (v)")],
+            [.Some("405"), .Some("10031"), .Some("CREATE INDEX ids_v_hash ON public.ids USING hash (v)")],
+            [.Some("405"), .Some("10025"), .Some("CREATE INDEX macs_m_hash ON public.macs USING hash (m)")],
+        ]
+        let oid_ops = s.query(mut e, 10, "SELECT min(id), max(id), greatest(2::oid, 10::oid), least(2::oid, 10::oid), ARRAY[2::oid] < ARRAY[10::oid], ARRAY[2] < ARRAY[10] FROM macs")?
+        assert oid_ops.results[0] is .Rows { rows, .. } && rows == [[.Some("2"), .Some("10"), .Some("10"), .Some("2"), .Some("t"), .Some("t")]]
+        let joined = s.query(mut e, 11, "SELECT m.m FROM macs m JOIN ids i ON m.id = i.v WHERE i.v = 10::oid")?
+        assert joined.results[0] is .Rows { rows, .. } && rows == [[.Some("08:00:2b:01:02:03")]]
+        let path_ops = s.query(mut e, 12, "SELECT '[(1,2),(3,4)]'::path = '((5,6),(7,8))'::path, '[(1,2)]'::path < '((5,6),(7,8))'::path, '[(1,2),(3,4)]'::path IS DISTINCT FROM '((5,6),(7,8))'::path, NULLIF('[(1,2)]'::path, '((5,6))'::path)")?
+        assert path_ops.results[0] is .Rows { rows, .. } && rows == [[.Some("t"), .Some("t"), .Some("f"), .None]]
+        assert s.query(mut e, 13, "CREATE TABLE ov(v oidvector, va oidvector[]); INSERT INTO ov VALUES (' 1 -1 010 0x10 ', ARRAY[' 2 3 '::oidvector]), ('2', NULL), ('10', NULL), ('2 1', NULL), ('', NULL)")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 5")]
+        assert s.query(mut e, 14, "CREATE INDEX ov_b ON ov(v); CREATE INDEX ov_h ON ov USING hash(v)")?.results ==
+            [.Command("CREATE INDEX"), .Command("CREATE INDEX")]
+        let ov_info = s.query(mut e, 15, "SELECT data_type, udt_name FROM information_schema.columns WHERE table_name = 'ov' ORDER BY ordinal_position")?
+        assert ov_info.results[0] is .Rows { rows: ov_cols, .. } && ov_cols == [[.Some("ARRAY"), .Some("oidvector")], [.Some("ARRAY"), .Some("_oidvector")]]
+        let ov_idx = s.query(mut e, 16, "SELECT c.relname, i.indclass FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname IN ('ov_b', 'ov_h') ORDER BY c.relname")?
+        assert ov_idx.results[0] is .Rows { rows: ov_classes, .. } && ov_classes == [[.Some("ov_b"), .Some("10032")], [.Some("ov_h"), .Some("10033")]]
+        let ov_ord = s.query(mut e, 17, "SELECT v FROM ov ORDER BY v")?
+        assert ov_ord.results[0] is .Rows { rows: ov_rows, .. } && ov_rows == [
+            [.Some("")], [.Some("2")], [.Some("10")], [.Some("2 1")], [.Some("1 4294967295 8 16")],
+        ]
+        for (sql, code) in [
+            ("CREATE INDEX ON pts (p)", "42704"),
+            ("CREATE INDEX ON pts USING hash (p)", "42704"),
+            ("CREATE TABLE bad_pk(s lseg PRIMARY KEY)", "42704"),
+            ("CREATE TABLE bad_uq(p path UNIQUE)", "42704"),
+            ("SELECT p FROM pts ORDER BY p", "42883"),
+            ("SELECT DISTINCT p FROM pts", "42883"),
+            ("SELECT greatest(point(1,2), point(3,4))", "42883"),
+            ("SELECT ARRAY[point(1,2)] = ARRAY[point(1,2)]", "42883"),
+            ("SELECT min(m) FROM macs", "42883"),
+        ] {
+            let reply = s.query(mut e, 18, sql)?
+            assert reply.results[0] is .Failure(err) && err.code == code
+        }
+    }
+}

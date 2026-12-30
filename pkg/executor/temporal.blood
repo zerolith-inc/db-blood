@@ -49,9 +49,15 @@ priv fn clock_value(text: str, position: i32, interval: bool) -> i64 fails { Dia
     if fields.len() == 2 {
         let digits = fields[1]
         for ch in std.bytes.of_str(digits) { if ch < '0' || ch > '9' { fail invalid } }
-        if digits.len() > 6 { fail Diagnostic { code: "0A000" } }
         let padded = "${digits}000000"
         micros = std.num.parse_i64(padded[..6]) ?? fail invalid
+        // PostgreSQL rounds fractional seconds to nearest, ties to even,
+        // before applying the column's (possibly coarser) precision.
+        if digits.len() > 6 {
+            let last = digits.byte(6)
+            let tail = for ch in std.bytes.of_str(digits[7..]) { if ch != '0' { break true } } else { false }
+            if last > '5' || (last == '5' && (tail || micros%2 != 0)) { micros += 1 }
+        }
     }
     if h < 0 || h > 10000000 || m < 0 || m >= 60 || sec < 0 || sec > 60 || micros < 0 ||
         (sec == 60 && micros != 0) { fail Diagnostic { code: "22008", position } }
@@ -338,7 +344,8 @@ priv fn stamp_value(raw: str, oid: u64, zone: str, position: i32) -> i64 fails {
     let text = raw.trim()
     let stamp = 0i64
     let rest = text.clone()
-    if oid != 1083 {
+    let dated = text.len() >= 10 && text.byte(4) == '-' && text.byte(7) == '-'
+    if oid != 1083 || dated {
         if text.len() < 10 { fail temporal_error("22007", raw, oid, position) }
         for i in 0..10 {
             let ch = text.byte(i)
@@ -348,7 +355,7 @@ priv fn stamp_value(raw: str, oid: u64, zone: str, position: i32) -> i64 fails {
         }
         let d = std.time.parse_date(text[..10]) ?? fail temporal_error("22008", raw, oid, position)
         if d.year == 0 { fail temporal_error("22008", raw, oid, position) }
-        stamp = std.time.days_from_civil(d)*DAY_US
+        if oid != 1083 { stamp = std.time.days_from_civil(d)*DAY_US }
         if oid == 1082 && text.len() == 10 { return stamp }
         if text.len() > 10 && text.byte(10) != ' ' && text.byte(10) != 'T' { fail temporal_error("22007", raw, oid, position) }
         rest = if text.len() > 10 { text[11..].clone() } else { "" }
@@ -367,6 +374,31 @@ priv fn stamp_value(raw: str, oid: u64, zone: str, position: i32) -> i64 fails {
         }
     }
     else if oid == 1083 { fail temporal_error("22007", raw, oid, position) }
+    if oid == 1083 {
+        let suffix = std.text.ascii_lower_str(rest[end..].trim())
+        let invalid = temporal_error("22007", raw, oid, position)
+        if suffix == "am" || suffix == "pm" || suffix.starts_with("am ") || suffix.starts_with("pm ") {
+            // The fractional carry can already have advanced the hour.
+            let hour = std.num.parse_i64(rest.split(":")[0]) ?? fail invalid
+            if hour > 12 { fail temporal_error("22008", raw, oid, position) }
+            if hour == 12 { stamp -= 12*HOUR_US }
+            if suffix.starts_with("pm") { stamp += 12*HOUR_US }
+            suffix = suffix[2..].trim()
+        }
+        if !suffix.is_empty() {
+            // A named zone needs a date to disambiguate DST. Only check
+            // its identity here: time without time zone keeps local hours.
+            if suffix == "america/new_york" || suffix == "america/los_angeles" || suffix == "asia/tokyo" || suffix == "pst8pdt" {
+                if !dated { fail invalid }
+            } else if suffix.starts_with("+") || suffix.starts_with("-") {
+                let _ = zone_offset(suffix, stamp, true, true)?
+            } else if zone_abbreviation_offset(suffix).is_none() {
+                if suffix.contains("/") { fail Diagnostic { code: "22023", position, message: "time zone \"$suffix\" not recognized" } }
+                fail invalid
+            }
+        }
+        return stamp
+    }
     if oid == 1184 {
         let source = if end == rest.len() { zone.clone() } else { rest[end..].clone().trim() }
         stamp -= zone_offset(source,stamp,true,end != rest.len())?
@@ -474,8 +506,8 @@ priv fn time_call(data: CatalogData, columns: [CatalogColumn], call: std.json.Va
     let key = catalog_expr(data,columns,nodes.at(0)?)?
     let input = catalog_expr(data,columns,nodes.at(1)?)?
     let id = input.field.oid
-    if id != 1114 && id != 1184 { fail NotFound {} }
-    let oid = if name == "extract" { 1700u64 } else if id == 1114 { 1184u64 } else { 1114u64 }
+    if id != 1114 && id != 1184 && !(id == 1083 && name != "timezone") { fail NotFound {} }
+    let oid = if name == "extract" { 1700u64 } else if name == "date_part" { 701u64 } else if id == 1114 { 1184u64 } else { 1114u64 }
     .{ field: .{ name: name.clone(), oid }, op: .Call("time:$name"), args: [move key, move input] }
 }
 
@@ -493,11 +525,16 @@ priv fn temporal_operation(data: CatalogData, op: str, expr: Scalar, inputs: [Op
     let y = expr.args[1].field.oid
     let oid = expr.field.oid
     let zone = data.time_zone
-    if op == "extract" {
+    if op == "extract" || op == "date_part" {
+        if y == 1083 {
+            let value = time_part(std.text.ascii_lower_str(a), stamp_value(b,y,zone,0)?)?
+            return if op == "date_part" { float_value(value,701,0)? } else { value }
+        }
         if a != "epoch" { fail NotFound {} }
         if b == "infinity" { return "Infinity" }
         if b == "-infinity" { return "-Infinity" }
         let stamp = stamp_value(b,y,zone,0)?
+        if op == "date_part" { return float_value("${stamp}e-6",701,0)? }
         return decimal_cast("${stamp}e-6", -1, 0)?
     }
     if op == "timezone" {
@@ -791,4 +828,42 @@ priv fn format_page(s: Session, move result: Output, formats: [u16]) -> Output f
         }
     }
     .Rows { tag, fields, rows, path, settings }
+}
+
+priv fn time_part(unit: str, stamp: i64) -> str fails { Diagnostic } {
+    let part = stamp%MINUTE_US
+    match unit {
+        "microsecond" | "microseconds" | "us" => "$part",
+        "millisecond" | "milliseconds" | "ms" => decimal_cast("${part}e-3", -1, 0)?,
+        "second" | "seconds" | "sec" => decimal_cast("${part}e-6", -1, 0)?,
+        "minute" | "minutes" | "min" => "${stamp/MINUTE_US%60}",
+        "hour" | "hours" => "${stamp/HOUR_US}",
+        "epoch" => decimal_cast("${stamp}e-6", -1, 0)?,
+        "day" | "days" | "month" | "months" | "year" | "years" | "quarter" | "week" | "dow" | "doy" |
+        "isodow" | "isoyear" | "decade" | "century" | "millennium" | "julian" | "timezone" | "timezone_hour" | "timezone_minute" =>
+            fail Diagnostic { code: "0A000", message: "unit \"$unit\" not supported for type time without time zone" },
+        _ => fail Diagnostic { code: "22023", message: "unit \"$unit\" not recognized for type time without time zone" },
+    }
+}
+
+// Fixed-width calendar fields may be adjacent or separated by punctuation.
+priv fn picture_date(raw: str, picture: str) -> str fails { Diagnostic, NotFound } {
+    let mask = std.text.ascii_lower_str(picture)
+    let year = "0001"
+    let month = "01"
+    let day = "01"
+    let at = 0u64
+    while at < mask.len() {
+        if mask.byte(at) >= 128 { fail NotFound {} }
+        let token = mask[at..]
+        let width = if token.starts_with("yyyy") { 4u64 }
+            else if token.starts_with("mm") || token.starts_with("dd") { 2u64 }
+            else if !std.text.is_ascii_alpha(mask.byte(at)) { 1u64 } else { fail NotFound {} }
+        if at+width > raw.len() || !raw.is_char_boundary(at+width) { fail Diagnostic { code: "22007" } }
+        let part = raw[at..at+width].clone()
+        if width == 4 { year = part } else if token.starts_with("mm") { month = part }
+        else if token.starts_with("dd") { day = part }
+        at += width
+    }
+    temporal_text(705, "$year-$month-$day", 1082, "UTC", 0)?
 }
