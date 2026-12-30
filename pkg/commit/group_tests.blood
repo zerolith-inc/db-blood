@@ -1,0 +1,248 @@
+namespace commit
+
+priv layer TraceGroup(log: i32, move trace: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs } {
+    defer release_trace(move trace)
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(trace) { mut seen => seen.push("write") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let name = if fd.borrow().raw_fd() == log {
+            if how is .Ordered { "ordered" } else { "stable" }
+        } else { "head" }
+        std.sync.Shared.with_mutex(trace) { mut seen => seen.push(name.clone()) }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(trace) { mut seen => seen.push("directory") }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    ..
+}
+
+@tag("live")
+test "group commit uses one WAL write and flush, one durable head replacement" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = types.DatabaseId { bytes: [2; 16] }
+        let entries: Vec<Vec<u8>> = [[], Vec.filled(65536, 42u8), [9]]
+        {
+            let journal = Journal.open(tmp.path(), .Create, db)?
+            defer Journal.close(move journal)
+            journal.append([7])?
+            let trace: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+            defer release_trace(move trace)
+            provide { TraceGroup(journal.store.log.borrow().raw_fd(), move trace.share()) } {
+                let versions = journal.append_batch(entries)?
+                assert versions == [.{ value: 2 }, .{ value: 3 }, .{ value: 4 }]
+            }
+            let seen = std.sync.Shared.with_mutex(trace) { mut events => events.clone() }
+            let mode = if std.os.linux() { "ordered" } else { "stable" }
+            assert seen == ["write", mode.clone(), "head", "directory"]
+            assert journal.tail()? == [[7], [], entries[1].clone(), [9]]
+        }
+        let reopened = Journal.open(tmp.path(), .Recover, db)?
+        defer Journal.close(move reopened)
+        assert reopened.tail()? == [[7], [], entries[1].clone(), [9]]
+    }
+}
+
+priv fn release_trace(move trace: std.sync.Shared<std.sync.Mutex<Vec<str>>>) {
+    std.sync.Shared.release_mutex(move trace)
+}
+
+@tag("native")
+test "group commit exposes every KV version and rejects invalid groups before writing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let store = open_test(.Create)?
+            defer Store.close(move store)
+            assert store.write(pair(1))?.value == 1
+            let head = std.sys.Fs.read("data/head.v2")?
+            let log = std.sys.Fs.read("data/wal.v2")?
+            let invalid: Vec<Vec<types.Change>> = [pair(2), [], pair(4)]
+            assert (try { let _ = store.write_batch(invalid)?; false } catch { Error.Invalid => true, _ => ? })
+            assert (try { let _ = store.write_batch([])?; false } catch { Error.Invalid => true, _ => ? })
+            assert std.sys.Fs.read("data/head.v2")? == head && std.sys.Fs.read("data/wal.v2")? == log
+            let batches: Vec<Vec<types.Change>> = [pair(2), pair(3), pair(4)]
+            assert store.write_batch(batches)? == [.{ value: 2 }, .{ value: 3 }, .{ value: 4 }]
+            let _ = history(store, [1, 2, 3, 4])?
+            assert store.write(pair(5))?.value == 5
+        }
+        std.sim.Disk.crash(0)
+        let recovered = open_test(.Recover)?
+        defer Store.close(move recovered)
+        let _ = history(recovered, [1, 2, 3, 4, 5])?
+    }
+}
+
+priv layer StopGroup(when: str): Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == when { fail std.sys.io(.Invalid, stage) }
+    }
+}
+
+@tag("native")
+test "group commit recovers the synchronized prefix across every publication boundary" {
+    for stage in ["before", "written", "wal_synced", "head_synced", "published"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let entries: Vec<Vec<u8>> = [[2], [3], [4]]
+            {
+                let journal = test_journal(.Create)?
+                defer Journal.close(move journal)
+                journal.append([1])?
+                let path = "data/log2-0/head.v2"
+                let prior = std.sys.Fs.read(path)?
+                provide { StopGroup(stage) } {
+                    assert (try { let _ = journal.append_batch(entries)?; false } catch {
+                        std.sys.IoError { .. } => stage == "before",
+                        Error.Unknown => stage != "before",
+                        _ => ?
+                    })
+                }
+                if stage == "before" { assert journal.tail()? == [[1]] }
+                else { assert (try journal.tail()) is .Err(Error.Unavailable) }
+                assert (std.sys.Fs.read(path)? != prior) == (stage == "head_synced" || stage == "published")
+            }
+            // A process stop may leave all written bytes visible. From the
+            // WAL flush onward also drop unsynchronized filesystem state.
+            for pass in 0..2 {
+                if stage != "written" || pass != 0 { std.sim.Disk.crash(0) }
+                let journal = test_journal(.Recover)?
+                defer Journal.close(move journal)
+                if stage == "before" { assert journal.tail()? == [[1]] }
+                else { assert journal.tail()? == [[1], [2], [3], [4]] }
+            }
+        }
+    }
+}
+
+priv layer DamageGroup(short: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if short { return std.sys.Fs.write_at(fd, at, bytes[..bytes.len() - 1])? }
+        // Corrupt the middle frame before the writer samples the timestamp.
+        let damaged = bytes.to_vec()
+        damaged[ENTRY_OVERHEAD + 1 + wal.JOURNAL_PREFIX] ^= 1
+        std.sys.Fs.write_at(fd, at, damaged)?
+    }
+    ..
+}
+
+@tag("native")
+test "group commit leaves the old head on a short or corrupt WAL write" {
+    for short in [true, false] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let path = "data/log2-0/head.v2"
+            let wal_path = "data/log2-0/wal.v2"
+            let prior = {
+                let journal = test_journal(.Create)?
+                defer Journal.close(move journal)
+                journal.append([1])?
+                let head = std.sys.Fs.read(path)?
+                let entries: Vec<Vec<u8>> = [[2], [3], [4]]
+                provide { DamageGroup(short) } {
+                    assert (try { let _ = journal.append_batch(entries)?; false } catch { Error.Unknown => true, _ => ? })
+                }
+                assert (try journal.tail()) is .Err(Error.Unavailable)
+                head
+            }
+            assert std.sys.Fs.read(path)? == prior
+            if short {
+                let journal = test_journal(.Recover)?
+                defer Journal.close(move journal)
+                assert journal.tail()? == [[1], [2], [3]]
+                assert std.sys.Fs.stat(wal_path)?.len == 3 * (ENTRY_OVERHEAD + 1)
+            } else {
+                let bytes = std.sys.Fs.read(wal_path)?
+                assert (try { Journal.close(test_journal(.Recover)?); false } catch { Error.Corrupt => true, _ => ? })
+                assert std.sys.Fs.read(path)? == prior && std.sys.Fs.read(wal_path)? == bytes
+            }
+        }
+    }
+}
+
+@tag("native")
+test "group commit charges every frame header and both archive copies" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let journal = test_journal(.Create)?
+        defer Journal.close(move journal)
+        let entries: Vec<Vec<u8>> = [Vec.filled(2000, 1u8), Vec.filled(2000, 2u8)]
+        // Two frames cross a block boundary that one combined payload would miss.
+        provide { CheckpointSpace(2048 + 15, 65536) } {
+            assert journal.can_append(4000, 0)
+            assert !journal.can_append_batch(entries, 0)
+        }
+        provide { CheckpointSpace(2048 + 16, 65536) } {
+            assert journal.can_append_batch(entries, 0)
+            assert !journal.can_append_batch(entries, 1)
+        }
+    }
+}
+
+@tag("native")
+test "group commit validates intermediate leader phases before append" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = types.DatabaseId { bytes: [2; 16] }
+        let meta = Vec.with_capacity_u8(MEMBER_META)
+        meta.push_u64_le(0)
+        meta.push_str("ZRP4")
+        meta.push(1)
+        meta.push(0)
+        meta.push_u64_le(0)
+        meta.push_u64_le(0)
+        meta.push_bytes(db.bytes)
+        meta.push_bytes([0; 16])
+        {
+            let journal = Journal.open_member("data", .Create, db, 1, [meta.clone()])?
+            defer Journal.close(move journal)
+            meta[13] = 1
+            meta[14] = 1
+            journal.rotate([meta.clone()])?
+            meta[22] = 1
+            let peer = Adoption { format: 4, database: std.enc.hex_str(db.bytes), id: 2,
+                promised: .{ epoch: 1, leader: 1 }, accepted: 0, entries: [] }
+            journal.rotate([meta.clone()], .Some(peer))?
+            let invalid: Vec<Vec<u8>> = [[1], [], [2]]
+            assert (try { let _ = journal.append_batch(invalid)?; false } catch { Error.Invalid => true, _ => ? })
+            assert journal.tail()?.is_empty() && journal.usage()?.wal_bytes == 0
+            let entries: Vec<Vec<u8>> = [[1], [], [], [2], []]
+            let _ = journal.append_batch(entries)?
+            assert (try { journal.append([3])?; false } catch { Error.Invalid => true, _ => ? })
+            assert journal.tail()? == entries
+        }
+        let journal = Journal.open_member("data", .Recover, db, 1, [])?
+        defer Journal.close(move journal)
+        let state = journal.take_member()?
+        assert state.entries == [[1], [2]] && state.pending && state.published == .Some(1)
+    }
+}
+
+@tag("native")
+test "group commit refuses an externally replaced head at every validation boundary" {
+    for stage in ["before", "wal_synced", "published"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            let path = "data/log2-0/head.v2"
+            let prior = std.sys.Fs.read(path)?
+            journal.append([1])?
+            let entries: Vec<Vec<u8>> = [[2], [3]]
+            provide { ReplaceFile(stage, path, prior) } {
+                assert (try { let _ = journal.append_batch(entries)?; false } catch {
+                    Error.Corrupt => stage == "before", Error.Unknown => stage != "before", _ => ?
+                })
+            }
+            assert (try journal.tail()) is .Err(Error.Unavailable)
+            assert std.sys.Fs.read(path)? == prior
+            let count = if stage == "before" { 1u64 } else { 3u64 }
+            assert std.sys.Fs.stat("data/log2-0/wal.v2")?.len == count * (ENTRY_OVERHEAD + 1)
+        }
+    }
+}

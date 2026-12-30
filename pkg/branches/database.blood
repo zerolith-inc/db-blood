@@ -27,6 +27,8 @@ pub linear struct Database {
     priv deadlines: Deadlines,
     priv instance: u64,
     priv live_generation: u64 = 0,
+    priv block_cache: storage.BlockCache,
+    priv cold_headers: Map<(u64, u64), ColdRun> = Map.new(),
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
@@ -47,7 +49,7 @@ pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, co
 }
 
 priv fn restored(database: types.DatabaseId, move journal: Journal, move catalog: Catalog, observed: u64) -> Database {
-    Database { database, observed, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    Database { database, observed, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1, block_cache: storage.BlockCache.new() }
 }
 
 // A clock or execution time frame advances the WAL without advancing the database.
@@ -159,6 +161,102 @@ pub fn Database.write_charged(mut db: Database, now: u64, branch: u64, changes: 
     db.catalog.version
 }
 
+pub struct BatchWrite {
+    branch: u64,
+    changes: Vec<types.Change>,
+    charge: Option<WorkCharge> = .None,
+    actor: Option<Actor> = .None,
+}
+
+priv fn prepare_batch_write(w: BatchWrite) -> Edit fails { Error } {
+    let ordered = sorted(w.changes)
+    if ordered.is_empty() { fail Error.Invalid }
+    if w.charge is .Some(charge) {
+        return .ChargedWrite { branch: w.branch, changes: move ordered, charge: charge.clone(), actor: w.actor.clone() }
+    }
+    match w.actor {
+        .Some(a) => .Sql { branch: w.branch, changes: move ordered, actor: a.clone() },
+        .None => .Write { branch: w.branch, changes: move ordered },
+    }
+}
+
+priv fn validate_batch_charge(mut spent: Vec<WorkCharge>, charge: WorkCharge) fails { Error } {
+    if !valid_charge(charge) { fail Error.Invalid }
+    for i in 0..spent.len() {
+        if spent[i].principal != charge.principal { continue }
+        if charge.rows > std.u64.MAX - spent[i].rows ||
+            charge.write_bytes > std.u64.MAX - spent[i].write_bytes { fail Error.Invalid }
+        spent[i].rows += charge.rows
+        spent[i].write_bytes += charge.write_bytes
+        return
+    }
+    spent.push(charge.clone())
+}
+
+pub fn Database.observed_time(db: Database) -> u64 { db.observed }
+
+priv fn prepare_batch_frames(mut db: Database, now: u64, writes: [BatchWrite]) -> (Vec<Edit>, Vec<Vec<u8>>)
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if writes.len() > 1 && !(db.journal is .Local(_)) { fail Error.Invalid }
+    start_publication(mut db, now)?
+    let base = db.catalog.version
+    if base + 1 != db.catalog.times.len() || writes.len() > std.u64.MAX - base { fail Error.Invalid }
+    let edits: Vec<Edit> = Vec.with_capacity(writes.len())
+    let frames: Vec<Vec<u8>> = Vec.with_capacity(writes.len())
+    let spent = db.catalog.spent.clone()
+    for idx in 0..writes.len() {
+        let edit = prepare_batch_write(writes[idx])?
+        if sql_actor(edit) is .Some(actor) && !valid_actor(actor) { fail Error.Invalid }
+        let root_i = live_root(db.catalog, writes[idx].branch)?
+        if expired(db.catalog.live[root_i], now) { fail Error.Invalid }
+        if edit is .ChargedWrite { charge, .. } { validate_batch_charge(mut spent, charge)? }
+        let version = base + 1 + idx
+        let data = encode_edit(version, now, edit)?
+        if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
+        frames.push(move data)
+        edits.push(move edit)
+    }
+    (move edits, move frames)
+}
+
+priv fn admit_prepared_frames(journal: Journal, frames: [Vec<u8>], reserved: u64) -> bool
+    needs { std.sys.Fs, commit.Events } {
+    if frames.len() == 1 { admit_append(journal, frames[0].len(), reserved) }
+    else { admit_append_batch(journal, frames, reserved) }
+}
+
+pub fn Database.can_write_batch(mut db: Database, now: u64, writes: [BatchWrite]) -> bool
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if writes.is_empty() { return true }
+    let (_, frames) = prepare_batch_frames(mut db, now, writes)?
+    admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines))
+}
+
+// Validate and durably sync all frames before advancing the in-memory catalog.
+// Callers never observe an unsynced version, even if close or crash follows.
+pub fn Database.write_batch(mut db: Database, now: u64, writes: [BatchWrite]) -> Vec<u64>
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    if writes.is_empty() { return [] }
+    let (edits, frames) = prepare_batch_frames(mut db, now, writes)?
+    if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) { fail Error.Capacity }
+    db.ready = false
+    if frames.len() == 1 {
+        db.journal.append(frames[0])?
+    } else {
+        db.journal.append_batch(frames)?
+    }
+    let versions: Vec<u64> = Vec.with_capacity(edits.len())
+    for edit in edits {
+        let version = db.catalog.version + 1
+        publish_validated(mut db.catalog, version, now, edit)?
+        track_edit(mut db.deadlines, db.catalog, now, edit)
+        versions.push(version)
+    }
+    db.observed = now
+    db.ready = true
+    move versions
+}
+
 // The caller supplies authoritative UTC seconds. The exclusive mutable
 // borrow orders writes, branch events, reader registration and reclamation.
 pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Option<Actor> = .None) -> u64
@@ -184,6 +282,11 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
         if !admit_rotation(db.journal, blocks, deadline_wal(db.deadlines)) { fail Error.Capacity }
         db.ready = false
         db.journal.rotate(blocks)?
+        let live_runs = db.journal.live_runs()?
+        db.block_cache.retain_runs(live_runs)
+        db.cold_headers.retain { k, _ =>
+            for pair in live_runs { if pair == k { break true } } else { false }
+        }
         db.deadlines = deadlines(next, now)
         db.catalog = move next
         db.observed = now
@@ -209,7 +312,8 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
         .Some(.Created { expires_at: .Some(_), .. }) | .Some(.Changed(.Some(_))) => 1u64,
         _ => 0u64,
     }
-    if !admit_append(db.journal, data.len(), deadline_wal(db.deadlines, extra)) { fail Error.Capacity }
+    let reserved = deadline_wal(db.deadlines, extra)
+    if !admit_append(db.journal, data.len(), reserved) { fail Error.Capacity }
     db.ready = false
     db.journal.append(data)?
     publish_validated(mut db.catalog, version, now, edit)?
@@ -301,6 +405,152 @@ pub fn Database.get(db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>> 
     get(db.catalog, db.cut(reader)?, key)
 }
 
+pub fn Database.clear_block_cache(mut db: Database) {
+    db.block_cache.clear()
+    db.cold_headers.clear()
+}
+
+pub fn Database.cached_blocks(db: Database) -> u64 { db.block_cache.len() }
+
+priv fn fetch_local_run_range(db: Database, run_id: u64, offset: u64, length: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error } {
+    try { db.journal.read_run_range(run_id, offset, length)? } catch {
+        commit.Error.Corrupt => fail Error.Corrupt,
+        commit.Error.Invalid => fail Error.Invalid,
+        _ => fail Error.Unavailable,
+    }
+}
+
+priv fn ensure_local_cold_header(mut db: Database, node_slot: u64, frozen_slot: u64, branch: u64)
+    -> Option<(u64, u64)> needs { std.sys.Fs } fails { Error } {
+    let run_id = db.catalog.nodes[node_slot].id
+    let meta = try { db.journal.run_meta(run_id)? } catch {
+        commit.Error.Corrupt => fail Error.Corrupt,
+        commit.Error.Invalid => fail Error.Invalid,
+        _ => fail Error.Unavailable,
+    }
+    let .Some((origin, total_len)) = meta else { return .None }
+    let hdr_key = (origin, run_id)
+    if db.cold_headers.contains(hdr_key) { return .Some(hdr_key) }
+    let opened = open_cold_run(run_id, total_len) { off, len =>
+        fetch_local_run_range(db, run_id, off, len)?
+    }?
+    let .Some(line) = db.catalog.index.branches.get_view(branch) else { fail Error.Corrupt }
+    if !matches_authenticated_run(opened, db.catalog.nodes[node_slot], line.frozen[frozen_slot].index) {
+        fail Error.Corrupt
+    }
+    db.cold_headers.insert(hdr_key, move opened)
+    .Some(hdr_key)
+}
+
+// Resolve a point read at a pinned cut by reading and CRC32C-verifying at most
+// one 32 KiB block per candidate immutable run file via pread + BlockCache.
+pub fn Database.get_cold(mut db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { Error } {
+    let cut = db.cut(reader)?
+    let at = cut
+    while at != 0 {
+        let branch = db.catalog.nodes[node_index(db.catalog, at)].branch
+        let .Some(line) = db.catalog.index.branches.get_view(branch) else { return .None }
+        if line.slots.get_cloned(key) is .Some(slot) {
+            let history = line.histories[slot]
+            let end = revision_end(db.catalog, history, at)
+            if end > 0 {
+                let hit = history[end - 1]
+                return row_value(db.catalog.nodes[hit.node], hit.row)
+            }
+        }
+        let i = line.frozen.len()
+        while i > 0 {
+            i -= 1
+            let node_slot = line.frozen[i].node
+            let node_id = db.catalog.nodes[node_slot].id
+            if node_id > at { continue }
+            if ensure_local_cold_header(mut db, node_slot, i, branch)? is .Some(hdr_key) {
+                let .Some(cold) = db.cold_headers.remove(hdr_key) else { fail Error.Corrupt }
+                defer db.cold_headers.insert(hdr_key, move cold)
+                let db_id = db.database
+                let cache = std.mem.replace(mut db.block_cache, storage.BlockCache.new())
+                defer { db.block_cache = move cache }
+                let found = get_cold_run(db_id, hdr_key.0, cold, key, mut cache) { off, len =>
+                    fetch_local_run_range(db, node_id, off, len)?
+                }?
+                if move found is .Some((ver, val)) && ver <= at { return move val }
+            } else if line.frozen[i].index.find(db.catalog.nodes[node_slot].changes, key) is .Some(row) {
+                return row_value(db.catalog.nodes[node_slot], row)
+            }
+        }
+        at = parent_cut(db.catalog, branch)
+    }
+    .None
+}
+
+// Resolve a range scan at a pinned cut by fetching and verifying only the
+// overlapping 32 KiB blocks of immutable checkpoint run files on demand.
+pub fn Database.scan_cold(mut db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
+    -> Vec<types.Change> needs { std.sys.Fs } fails { Error } {
+    let cut = db.cut(reader)?
+    let latest: std.BTreeMap<Vec<u8>, Option<Vec<u8>>> = std.BTreeMap.new()
+    let lo = std.Bound.Included(lower.clone())
+    let hi: std.Bound<Vec<u8>> = match upper {
+        .Some(key) => .Excluded(key.clone()),
+        .None => .Unbounded,
+    }
+    let at = cut
+    while at != 0 {
+        let branch = db.catalog.nodes[node_index(db.catalog, at)].branch
+        let .Some(line) = db.catalog.index.branches.get_view(branch) else { break }
+        line.slots.for_each_range(lo, hi) { key, slot =>
+            let history = line.histories[slot]
+            let end = revision_end(db.catalog, history, at)
+            if end > 0 && !latest.contains(key) {
+                let hit = history[end - 1]
+                latest.insert(key.clone(), row_value(db.catalog.nodes[hit.node], hit.row))
+            }
+        }
+        let i = line.frozen.len()
+        while i > 0 {
+            i -= 1
+            let node_slot = line.frozen[i].node
+            let node_id = db.catalog.nodes[node_slot].id
+            if node_id > at { continue }
+            if ensure_local_cold_header(mut db, node_slot, i, branch)? is .Some(hdr_key) {
+                let .Some(cold) = db.cold_headers.remove(hdr_key) else { fail Error.Corrupt }
+                defer db.cold_headers.insert(hdr_key, move cold)
+                let db_id = db.database
+                let cache = std.mem.replace(mut db.block_cache, storage.BlockCache.new())
+                defer { db.block_cache = move cache }
+                let entries = scan_cold_run(db_id, hdr_key.0, cold, lower, upper, mut cache) { off, len =>
+                    fetch_local_run_range(db, node_id, off, len)?
+                }?
+                for (ver, change) in move entries {
+                    if ver <= at && !latest.contains(change.key) {
+                        latest.insert(change.key, move change.value)
+                    }
+                }
+            } else {
+                let rows = db.catalog.nodes[node_slot].changes
+                if !(upper is .Some(end) && std.bytes.cmp(rows[0].key, end) != .Less) {
+                    let start = line.frozen[i].index.lower_bound(rows, lower)
+                    for j in start..rows.len() {
+                        let key = rows[j].key
+                        if upper is .Some(end) && std.bytes.cmp(key, end) != .Less { break }
+                        if !latest.contains(key) {
+                            latest.insert(key.clone(), row_value(db.catalog.nodes[node_slot], j))
+                        }
+                    }
+                }
+            }
+        }
+        at = parent_cut(db.catalog, branch)
+    }
+    let out: Vec<types.Change> = []
+    latest.for_each { key, val =>
+        if val.is_some() { out.push(.{ key: key.clone(), value: val.clone() }) }
+    }
+    move out
+}
+
 pub fn Database.scan(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
     -> Vec<types.Change> fails { Error } {
     scan(db.catalog, db.cut(reader)?, lower, upper)
@@ -343,16 +593,9 @@ priv fn changed_since(db: Database, head: u64, reader: u64, lower: Vec<u8>, uppe
     excluded: std.BTreeSet<u64>) -> bool fails { Error } {
     let base = db.cut(reader)?
     let c = db.catalog
-    let result = visit_range(c, head, base, lower, upper) { _, history, end =>
-        let i = end
-        while i > 0 {
-            i -= 1
-            let hit = history[i]
-            let version = row_version(c.nodes[hit.node], hit.row)
-            if version <= base { break }
-            if !excluded.contains(version) { return true }
-        }
-        false
+    let result = visit_delta(c, head, base, lower, upper) { _, hit =>
+        let version = row_version(c.nodes[hit.node], hit.row)
+        version > base && !excluded.contains(version)
     }
     match result { .Complete => false, .Unrelated => fail .Invalid, .Stopped => true }
 }

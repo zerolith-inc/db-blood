@@ -1,0 +1,208 @@
+namespace parser
+
+// Read only the private, process-local format emitted by parser.c. A failed
+// conversion (e.g. an out-of-range numeric spelling) defers to the JSON
+// projection, which also retains partial Locations for unsupported commands.
+priv fn tape_string(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le()?.to_u64()
+    if n == 0 { return .Some("") }
+    try std.text.from_utf8_slice(r.take(n)?)
+}
+
+priv fn tape_operand(mut r: std.bytes.Reader) -> Option<(Literal, i32)> {
+    let pos = r.u32_le()?.to_i32()
+    let value: Literal = match r.u8()? {
+        'd' => .Default, 'n' => .Null, 't' => .Boolean(true), 'f' => .Boolean(false),
+        '$' => .Parameter(r.u32_le()?.to_u64()),
+        's' => .String(tape_string(mut r)?),
+        'r' => numeric_literal(tape_string(mut r)?) ?? return .None,
+        'i' => {
+            let n = r.u32_le()?.to_i64()
+            .Integer(if n > 2147483647 { n - 4294967296 } else { n })
+        },
+        _ => return .None,
+    }
+    .Some((move value, pos))
+}
+
+priv fn tape_targets(mut r: std.bytes.Reader) -> Option<Vec<ResultTarget>> {
+    let count = r.u32_le()?.to_u64()
+    let targets: Vec<ResultTarget> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let position = r.u32_le()?.to_i32()
+        let name = tape_string(mut r)?
+        let alias = tape_string(mut r)?
+        if name.is_empty() { targets.push(.Star) }
+        else { targets.push(.Column(.{ name, position, alias })) }
+    }
+    .Some(move targets)
+}
+
+priv fn tape_predicate(mut r: std.bytes.Reader, mut at: Locations) -> Option<Option<Comparison>> {
+    let kind = r.u8()?
+    if kind == 0 { return .Some(.None) }
+    at.filter = r.u32_le()?.to_i32()
+    let column = tape_string(mut r)?
+    at.comparison = r.u32_le()?.to_i32()
+    if kind == 'n' || kind == '!' {
+        let op = if kind == 'n' { Operator.IsNull } else { Operator.IsNotNull }
+        return .Some(.Some(.{ column, value: .Null, op }))
+    }
+    let n = r.u32_le()?.to_u64()
+    let (value, pos) = tape_operand(mut r)?
+    at.operand = pos
+    let alternatives: Vec<(Literal, i32)> = []
+    for _ in 1..n { alternatives.push(tape_operand(mut r)?) }
+    let op = if n > 1 { Operator.In } else if kind == '>' { Operator.AtLeast } else { Operator.Equal }
+    .Some(.Some(.{ column, value, alternatives, op }))
+}
+
+priv fn tape_insert(mut r: std.bytes.Reader, mut at: Locations, move schema: str, move table: str) -> Option<Statement> {
+    at.overriding = "OVERRIDING_NOT_SET"
+    let targets: Vec<(str, i32)> = []
+    let columns = r.u32_le()?.to_u64()
+    for _ in 0..columns {
+        let pos = r.u32_le()?.to_i32()
+        targets.push((tape_string(mut r)?, pos))
+    }
+    let returning = tape_targets(mut r)?
+    let count = r.u32_le()?.to_u64()
+    let rows: Vec<Vec<Literal>> = Vec.with_capacity(count)
+    at.values.reserve(count)
+    for _ in 0..count {
+        let width = r.u32_le()?.to_u64()
+        let row: Vec<Literal> = Vec.with_capacity(width)
+        let offsets: Vec<i32> = Vec.with_capacity(width)
+        for _ in 0..width {
+            let (value, pos) = tape_operand(mut r)?
+            row.push(move value)
+            offsets.push(pos)
+        }
+        rows.push(move row)
+        at.values.push(move offsets)
+    }
+    .Some(.Insert { table, schema, targets, rows, returning })
+}
+
+priv fn tape_update(mut r: std.bytes.Reader, mut at: Locations, move schema: str, move table: str) -> Option<Statement> {
+    let count = r.u32_le()?.to_u64()
+    at.target = r.u32_le()?.to_i32()
+    let column = tape_string(mut r)?
+    let (value, assignment) = tape_operand(mut r)?
+    at.assignment = assignment
+    let extra: Vec<(str, Literal, i32, i32)> = []
+    for _ in 1..count {
+        let target = r.u32_le()?.to_i32()
+        let name = tape_string(mut r)?
+        let (item, offset) = tape_operand(mut r)?
+        extra.push((name, item, target, offset))
+    }
+    let predicate = tape_predicate(mut r, mut at)?
+    let returning = tape_targets(mut r)?
+    .Some(.Update { table, schema, column, value, extra, predicate, returning })
+}
+
+priv fn tape_select(mut r: std.bytes.Reader, move at: Locations, move schema: str, move table: str) -> Option<Located> {
+    let count = r.u8()? != 0
+    let targets: Vec<ResultTarget> = []
+    if count { at.count_name = tape_string(mut r)? }
+    else { targets = tape_targets(mut r)? }
+    let predicate = tape_predicate(mut r, mut at)?
+    let direction = r.u8()?
+    let order: Option<str> = .None
+    if direction != 0 {
+        at.ordering = r.u32_le()?.to_i32()
+        order = .Some(tape_string(mut r)?)
+    }
+    let page = Page {}
+    if r.u8()? != 0 {
+        let (value, pos) = tape_operand(mut r)?
+        at.limit = pos
+        page.limit = .Some(value)
+    }
+    if r.u8()? != 0 {
+        let (value, pos) = tape_operand(mut r)?
+        at.offset = pos
+        page.offset = .Some(value)
+    }
+    let statement = Statement.Select { table, schema, targets, count, predicate, order, descending: direction == 2, page }
+    let strength = r.u8()?
+    if strength == 0 { return .Some(.{ statement, at }) }
+    at.lock_strength = match strength {
+        1 => "LCS_FORKEYSHARE", 2 => "LCS_FORSHARE",
+        3 => "LCS_FORNOKEYUPDATE", 4 => "LCS_FORUPDATE",
+        _ => return .None,
+    }
+    at.update_lock = match r.u8()? {
+        0 => .Some("LockWaitBlock"), 1 => .Some("LockWaitSkip"), 2 => .Some("LockWaitError"),
+        _ => return .None,
+    }
+    let target_count = r.u32_le()?.to_u64()
+    for _ in 0..target_count {
+        at.lock_targets.push(tape_string(mut r)?)
+    }
+    let error = r.u8()?
+    if error != 0 {
+        let code = if error == 1 { "42601" } else { "42P01" }
+        at.lock_error = .Some((code, r.u32_le()?.to_i32()))
+    }
+    .Some(.{ statement: .Unsupported, locking: .Some(statement), at })
+}
+
+priv fn tape_statement(mut r: std.bytes.Reader) -> Option<Located> {
+    let kind = r.u8()?
+    let at = Locations { values: [] }
+    if kind == 'B' {
+        let tx = r.u8()?
+        let options = Characteristics {}
+        let count = r.u32_le()?.to_u64()
+        for _ in 0..count {
+            let name = tape_string(mut r)?
+            let (value, _) = tape_operand(mut r)?
+            if (try apply_characteristic(mut options, name, value)) is .Err(_) { return .None }
+        }
+        at.start_transaction = tx == 1
+        let statement = if tx < 2 { Statement.BeginWith(options) } else { Statement.SetTransaction(options, tx == 3) }
+        return .Some(.{ statement, at })
+    }
+    if kind == 'T' {
+        let tx = r.u8()?
+        let chain = r.u8()? != 0
+        let name = tape_string(mut r)?
+        at.start_transaction = tx == 1
+        let savepoint: Option<Savepoint> = .None
+        let statement: Statement = match tx {
+            0 | 1 => .Begin,
+            2 | 3 if chain => .Chain(tx == 2),
+            2 => .Commit, 3 => .Rollback,
+            4 => { savepoint = .Some(.Create(name)); .Unsupported },
+            5 => { savepoint = .Some(.Release(name)); .Unsupported },
+            6 => { savepoint = .Some(.RollbackTo(name)); .Unsupported },
+            _ => return .None,
+        }
+        return .Some(.{ statement, at, savepoint })
+    }
+    at.relation = r.u32_le()?.to_i32()
+    let schema = tape_string(mut r)?
+    let table = tape_string(mut r)?
+    let statement: Statement = match kind {
+        'I' => tape_insert(mut r, mut at, move schema, move table)?,
+        'U' => tape_update(mut r, mut at, move schema, move table)?,
+        'D' => {
+            let predicate = tape_predicate(mut r, mut at)?
+            .Delete { table, schema, predicate, returning: tape_targets(mut r)? }
+        },
+        'S' => return tape_select(mut r, move at, move schema, move table),
+        _ => return .None,
+    }
+    .Some(.{ statement, at })
+}
+
+priv fn decode_tape(bytes: [u8]) -> Option<Vec<Located>> {
+    let r = std.bytes.Reader.new(bytes)
+    let count = r.u32_le()?.to_u64()
+    let commands: Vec<Located> = Vec.with_capacity(count)
+    for _ in 0..count { commands.push(tape_statement(mut r)?) }
+    if r.remaining() != 0 { return .None }
+    .Some(move commands)
+}

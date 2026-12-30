@@ -25,88 +25,103 @@ priv fn get(c: Catalog, cut: u64, key: Vec<u8>) -> Option<Vec<u8>> {
 priv fn visible_value(c: Catalog, cut: u64, key: Vec<u8>) -> Option<(u64, Vec<u8>)> {
     let hit = revision(c, cut, key)?
     let node = c.nodes[hit.node]
-    let .Some(value) = node.changes[hit.row].value else { return .None }
-    .Some((node.branch, value.clone()))
+    .Some((node.branch, row_value(node, hit.row)?))
 }
 
-// Visit each branch at its captured cut. On the base branch only revisions
-// strictly above the common cut belong to the delta.
+// Only divergent nodes can contribute to a change or a conflict. An
+// excluded write can hide an earlier non-excluded one, so visit both.
 @derive(Copy)
 priv enum RangeResult { Complete, Unrelated, Stopped }
 
-priv fn visit_range(c: Catalog, cut: u64, base: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
-    visit: |Vec<u8>, Vec<Revision>, u64| -> bool) -> RangeResult {
-    let lo = std.Bound.Included(lower.clone())
-    let hi: std.Bound<Vec<u8>> = match upper {
-        .Some(key) => .Excluded(key.clone()),
-        .None => .Unbounded,
-    }
+priv fn visit_delta(c: Catalog, cut: u64, base: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    visit: |Vec<u8>, Revision| -> bool) -> RangeResult {
     let at = cut
     while at > base {
-        let branch = c.nodes[node_index(c, at)].branch
-        let .Some(line) = c.index.branches.get_view(branch) else { return .Unrelated }
-        let stopped = false
-        line.slots.for_each_range(lo, hi) { key, slot =>
-            if stopped { return }
-            let history = line.histories[slot]
-            let end = revision_end(c, history, at)
-            if end > 0 && c.nodes[history[end - 1].node].id > base && visit(key, history, end) { stopped = true }
+        let i = node_index(c, at)
+        let node = c.nodes[i]
+        let rows = node.changes
+        let start = if lower.is_empty() { 0u64 } else {
+            rows.view_of().partition_point { row => std.bytes.cmp(row.key, lower) == .Less }
         }
-        if stopped { return .Stopped }
-        if branch <= base {
-            if c.nodes[node_index(c, base)].branch == branch { return .Complete }
-            return .Unrelated
+        for j in start..rows.len() {
+            let key = rows[j].key
+            if upper is .Some(hi) && std.bytes.cmp(key, hi) != .Less { break }
+            if visit(key, .{ node: i, row: j }) { return .Stopped }
         }
-        at = parent_cut(c, branch)
+        at = node.prior
     }
     if at == base { .Complete } else { .Unrelated }
-}
-
-// A tombstone shadows older values just like a put.
-priv fn overlay(c: Catalog, cut: u64, base: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
-    -> std.BTreeMap<Vec<u8>, Option<Vec<u8>>> {
-    if c.index.nodes.is_empty() { return overlay(indexed(c.clone()), cut, base, lower, upper) }
-    let latest: std.BTreeMap<Vec<u8>, Option<Vec<u8>>> = std.BTreeMap.new()
-    let _ = visit_range(c, cut, base, lower, upper) { key, history, end =>
-        if !latest.contains(key) {
-            let hit = history[end - 1]
-            latest.insert(key.clone(), c.nodes[hit.node].changes[hit.row].value.clone())
-        }
-        false
-    }
-    latest
 }
 
 priv fn scan(c: Catalog, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>) -> Vec<types.Change> {
     merged(c, cut, lower, upper, [])
 }
 
+// Select addresses newest first. Neither an overwritten value nor a value
+// shadowed by a private edit is materialized into the merge tree.
 priv fn merged(c: Catalog, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>, edits: [types.Change])
     -> Vec<types.Change> {
-    let latest = overlay(c, cut, 0, lower, upper)
-    for edit in edits {
-        if edit.key.cmp(lower) is .Less { continue }
-        if upper is .Some(hi) {
-            if !(edit.key.cmp(hi) is .Less) { continue }
+    if c.index.nodes.is_empty() { return merged(indexed(c.clone()), cut, lower, upper, edits) }
+    let latest: std.BTreeMap<Vec<u8>, Revision> = std.BTreeMap.new()
+    let lo = std.Bound.Included(lower.clone())
+    let hi: std.Bound<Vec<u8>> = match upper {
+        .Some(key) => .Excluded(key.clone()),
+        .None => .Unbounded,
+    }
+    for j in 0..edits.len() {
+        let key = edits[j].key
+        if std.bytes.cmp(key, lower) == .Less { continue }
+        if upper is .Some(end) && std.bytes.cmp(key, end) != .Less { continue }
+        latest.insert(key.clone(), .{ node: c.nodes.len(), row: j })
+    }
+    let at = cut
+    while at != 0 {
+        let branch = c.nodes[node_index(c, at)].branch
+        let .Some(line) = c.index.branches.get_view(branch) else { break }
+        line.slots.for_each_range(lo, hi) { key, slot =>
+            let history = line.histories[slot]
+            let end = revision_end(c, history, at)
+            if end > 0 && !latest.contains(key) { latest.insert(key.clone(), history[end - 1]) }
         }
-        latest.insert(edit.key.clone(), edit.value.clone())
+        let i = line.frozen.len()
+        while i > 0 {
+            i -= 1
+            let run = line.frozen[i]
+            let node = c.nodes[run.node]
+            if node.id > at { continue }
+            let rows = node.changes
+            if upper is .Some(end) && std.bytes.cmp(rows[0].key, end) != .Less { continue }
+            let start = run.index.lower_bound(rows, lower)
+            for j in start..rows.len() {
+                let key = rows[j].key
+                if upper is .Some(end) && std.bytes.cmp(key, end) != .Less { break }
+                if !latest.contains(key) { latest.insert(key.clone(), .{ node: run.node, row: j }) }
+            }
+        }
+        at = parent_cut(c, branch)
     }
     let rows: Vec<types.Change> = []
-    latest.for_each { key, value =>
-        if value.is_some() { rows.push(.{ key: key.clone(), value: value.clone() }) }
+    latest.for_each { key, hit =>
+        let value = if hit.node == c.nodes.len() { edits[hit.row].value.clone() }
+            else { row_value(c.nodes[hit.node], hit.row) }
+        if value.is_some() { rows.push(.{ key: key.clone(), value: move value }) }
     }
-    rows
+    move rows
 }
 
-priv fn net(c: Catalog, cut: u64, base: u64) -> Vec<Delta> {
-    let edits: Vec<Delta> = []
-    overlay(c, cut, base, [], .None).for_each { key, after =>
-        let before = get(c, base, key)
-        if before != after {
-            edits.push(.{ key: key.clone(), before, after: after.clone() })
-        }
+priv fn net(c: Catalog, cut: u64, base: u64, lower: Vec<u8>, upper: Option<Vec<u8>>) -> Vec<Delta> {
+    let latest: std.BTreeMap<Vec<u8>, Revision> = std.BTreeMap.new()
+    let _ = visit_delta(c, cut, base, lower, upper) { key, hit =>
+        if !latest.contains(key) { latest.insert(key.clone(), hit) }
+        false
     }
-    edits
+    let edits: Vec<Delta> = []
+    latest.for_each { key, hit =>
+        let before = get(c, base, key)
+        let after = row_value(c.nodes[hit.node], hit.row)
+        if before != after { edits.push(.{ key: key.clone(), before: move before, after: move after }) }
+    }
+    move edits
 }
 
 priv fn common_base(c: Catalog, left: u64, right: u64) -> u64 {
@@ -124,6 +139,11 @@ priv fn common_base(c: Catalog, left: u64, right: u64) -> u64 {
 }
 
 priv fn diff(c: Catalog, left: u64, right: u64) -> Diff {
+    if c.index.nodes.is_empty() { return diff(indexed(c.clone()), left, right) }
     let base = common_base(c, left, right)
-    Diff { base, left, right, lhs: net(c, left, base), rhs: net(c, right, base) }
+    bounded_diff(c, base, left, right, [], .None)
+}
+
+priv fn bounded_diff(c: Catalog, base: u64, left: u64, right: u64, lower: Vec<u8>, upper: Option<Vec<u8>>) -> Diff {
+    Diff { base, left, right, lhs: net(c, left, base, lower, upper), rhs: net(c, right, base, lower, upper) }
 }

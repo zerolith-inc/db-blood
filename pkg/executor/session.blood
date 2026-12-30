@@ -86,6 +86,9 @@ priv fn allows_recovery(item: parser.Located) -> bool {
 priv enum Binding { Deferred, Reads(Vec<str>), Scan { table: str, path: Path }, NoRows, Insert(u64), Modify(u32) }
 
 priv struct Pending {
+    // SQL PREPARE stores a nested query with the enclosing batch's text.
+    // Only wire statements have an exact text key for syntax reuse.
+    nested: bool = false,
     deadlock_at: u64 = 0,
     statement_at: u64 = 0,
     lock_at: u64 = 0,
@@ -106,6 +109,18 @@ priv struct Pending {
     receiving: bool = false,
 }
 
+// Recycle one immutable parse tree after dispatch. It contains neither
+// values nor schema bindings. A live portal always owns its own tree.
+priv struct Syntax { sql: str, source: Option<str>, statements: Vec<parser.Located> }
+
+priv fn take_syntax(mut slot: Option<Syntax>, sql: str, source: Option<str>) -> Option<Vec<parser.Located>> {
+    if slot is .Some(cached) && cached.sql == sql && cached.source == source {
+        let .Some(hit) = std.mem.replace(mut slot, .None) else { return .None }
+        return .Some(move hit.statements)
+    }
+    .None
+}
+
 priv struct Prepared {
     prepared_us: Option<i64> = .None, generic_plans: u64 = 0, custom_plans: u64 = 0,
     path: Vec<str> = [], dependencies: Vec<(str,Vec<u8>)> = [], batch: Pending, description: Output,
@@ -122,6 +137,25 @@ priv struct Portal {
     returning: Option<str> = .None,
 }
 
+priv struct DeferredCommit {
+    tx: u64,
+    now: u64,
+    cost: transactions.LogicalCost,
+    settings: Map<str, Option<str>>,
+    updates: Vec<types.Change>,
+    results: Vec<Output> = [],
+    pending_warning: Option<Output> = .None,
+    pending_output: Option<Output> = .None,
+    prefix: Option<RowPrefix> = .None,
+    is_sync: bool = false,
+    extended: bool = false,
+}
+
+pub enum DeferredReply {
+    Query(Reply),
+    Sync(Reply),
+}
+
 @derive(Copy)
 priv enum Target { Live(u64), Historical(branches.Access, u64), Closed }
 
@@ -133,6 +167,8 @@ pub struct Session {
     priv entropy: str = "",
     priv runtime: SqlRuntime = .{},
     priv actor: Option<branches.Actor> = .None,
+    priv defer_commit: bool = false,
+    priv deferred: Option<DeferredCommit> = .None,
     priv credential: Option<u64> = .None,
     priv rights: u64 = 0,
     priv work: Option<transactions.WorkId> = .None,
@@ -151,6 +187,7 @@ pub struct Session {
     priv pending: Option<Pending>,
     priv current_values: Map<u32,i64> = Map.new(),
     priv decoded: SchemaCache = .{},
+    priv syntax: Option<Syntax> = .None,
     priv prepared: Map<str, Prepared> = Map.new(),
     priv cursors: Map<str, SqlCursor> = Map.new(),
     priv portals: Map<str, Portal> = Map.new(),
@@ -351,7 +388,72 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     }
 }
 
+pub fn Session.in_transaction(s: Session) -> bool { !(s.state is .Idle) || s.tx != 0 }
+
+pub fn Session.can_defer_explicit_commit(s: Session, e: transactions.Engine) -> bool {
+    if !(s.state is .InTrans) || s.tx == 0 || !s.settings.refs.pending.is_empty() { return false }
+    (try e.can_batch_commit(s.tx)) == .Ok(true)
+}
+
+pub fn Session.allows_deferred_dml(s: Session) -> bool {
+    if !(s.state is .Idle) || s.tx != 0 || (s.target is .Historical(_, _)) { return false }
+    if s.read_only || s.settings.refs.mode == .Some(true) { return false }
+    default_level(s) != "serializable" && setting(s, "default_transaction_read_only") != .Some("on")
+}
+
+// Classify a queued Simple Query through the real SQL parser and cache its AST
+// so eligible single-statement commits and DML avoid both parallel recognition
+// rules and a second parse on dispatch.
+pub fn Session.can_join_commit_batch(mut s: Session, e: transactions.Engine, sql: str) -> bool
+    needs { parser.PgQuery } {
+    if s.discard || s.pending.is_some() || s.implicit_executed() { return false }
+    let in_tx = s.in_transaction()
+    if in_tx {
+        if !s.can_defer_explicit_commit(e) { return false }
+    } else if !s.allows_deferred_dml() {
+        return false
+    }
+    let statements = match take_syntax(mut s.syntax, sql, .None) {
+        .Some(cached) => cached,
+        .None => match try parser.located(sql) {
+            .Ok(parsed) => parsed,
+            .Err(_) => return false,
+        },
+    }
+    let eligible = if statements.len() != 1 {
+        false
+    } else {
+        let located = statements[0]
+        if located.tracking || located.locking.is_some() || located.savepoint.is_some() {
+            false
+        } else if in_tx {
+            located.statement is .Commit
+        } else {
+            located.statement is .Insert { .. } || located.statement is .Update { .. } ||
+                located.statement is .Delete { .. } || located.statement is .Merge(_, _, _)
+        }
+    }
+    if (eligible && sql.len() <= 65536) || sql.len() <= 4096 {
+        s.syntax = .Some(.{ source: .None, sql: sql.clone(), statements })
+    }
+    eligible
+}
+
+pub fn Session.set_defer_commit(mut s: Session, enabled: bool) { s.defer_commit = enabled }
+
+pub fn Session.has_deferred_commit(s: Session) -> bool { s.deferred.is_some() }
+
+pub fn Session.deferred_commit_item(s: Session) -> Option<(u64, u64)> {
+    let .Some(d) = s.deferred else { return .None }
+    .Some((d.now, d.tx))
+}
+
 priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
+    if std.mem.replace(mut s.deferred, .None) is .Some(d) {
+        if !e.cancel_queued_commit(d.tx) {
+            e.abort(d.tx)?
+        }
+    }
     if s.tx != 0 {
         e.swap_temporary(s.tx, mut s.temporary)?
         e.abort(s.tx)?
@@ -459,8 +561,11 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, input_co
         response.parameter_types = .Some(move types)
         return response
     }
-    let batch = plan.batch.clone()
-    batch.phase = .Describe
+    let cached: Option<Vec<parser.Located>> = if plan.batch.nested { .None }
+        else { take_syntax(mut s.syntax, plan.batch.sql, .Some(statement.clone())) }
+    let batch = Pending { sql: plan.batch.sql.clone(), statement: statement.clone(), nested: plan.batch.nested,
+        statements: cached ?? plan.batch.statements.clone(), params: plan.batch.params.clone(),
+        temporary: plan.batch.temporary, path: plan.batch.path.clone(), at: 0, phase: .Describe }
     if input_codes is .Some(codes) {
         batch.phase = .Bind(inputs.formats.len())
         // Bind can fail before run_statements checks the target. Admit the
@@ -683,6 +788,10 @@ priv fn finish_sync(mut s: Session, mut e: transactions.Engine, fixed: Option<u6
             s.completed = move results
             return s.state
         }
+        if s.defer_commit && e.can_batch_commit(s.tx)? {
+            begin_deferred_finish(mut s, mut e, now, true, false, .None, .None)?
+            return s.state
+        }
         try { let _ = finish(mut s, mut e, now, false)? } catch {
             transactions.Error.Serialization => s.completed.push(.Failure(
                 serialization_diagnostic("Reason code: Canceled on identification as a pivot, during commit attempt."))),
@@ -716,7 +825,8 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
         return s.protocol_error(mut e, "0A000", .Query)?
     }
     let statement_at = timeout_at(s, "statement_timeout")
-    let statements = match try parser.located(sql) {
+    let cached: Option<Vec<parser.Located>> = if phase == .Simple { take_syntax(mut s.syntax, sql, .None) } else { .None }
+    let statements = cached ?? match try parser.located(sql) {
         .Ok(batch) => batch,
         .Err(error) => {
             reject(mut s, mut e, phase == .Parse)?
@@ -821,25 +931,47 @@ priv fn validate_commit(mut s: Session, mut e: transactions.Engine, now: u64, ba
     false
 }
 
-priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read: bool) -> transactions.Resolution
+priv struct DetachedFinish {
+    tx: u64,
+    cost: transactions.LogicalCost,
+    settings: Map<str, Option<str>>,
+    updates: Vec<types.Change>,
+}
+
+priv fn detach_finishing_tx(mut s: Session, mut e: transactions.Engine, now: u64) -> Option<DetachedFinish>
     needs { std.sys.Fs, commit.Events }
-    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    fails { transactions.Error, branches.Error } {
     s.portals.clear()
     if s.tx != 0 && e.temporary_changed(s.tx)? { temporary_commit(mut e, s.tx, now)? }
     let tx = std.mem.replace(mut s.tx, 0)
     s.executed = false
     s.state = .Idle
-    if tx == 0 { return .ReadOnly }
+    if tx == 0 { return .None }
     s.saved_settings = []
     let settings = std.mem.replace(mut s.settings, .{}).session
     let cost = e.logical_cost(tx)?
     e.swap_temporary(tx, mut s.temporary)?
     let updates = e.temporary_updates(tx)?
-    // A read without private writes can finish on its pinned view.
-    let outcome = if pinned_read {
-        e.abort(tx)?
-        transactions.Resolution.ReadOnly
-    } else { e.commit_tx(tx, now, s.actor)? }
+    .Some(.{ tx, cost, settings, updates })
+}
+
+priv fn begin_deferred_finish(mut s: Session, mut e: transactions.Engine, now: u64, is_sync: bool, extended: bool,
+    move pending_warning: Option<Output>, move pending_output: Option<Output>)
+    needs { std.sys.Fs, commit.Events }
+    fails { transactions.Error, branches.Error } {
+    let .Some(detached) = detach_finishing_tx(mut s, mut e, now)? else { return }
+    e.enqueue_commit(detached.tx, now, s.actor, s.credential)?
+    s.deferred = .Some(.{
+        tx: detached.tx, now, cost: detached.cost,
+        settings: move detached.settings, updates: move detached.updates,
+        pending_warning: move pending_warning,
+        pending_output: move pending_output,
+        is_sync, extended,
+    })
+}
+
+priv fn finalize_commit_state(mut s: Session, outcome: transactions.Resolution, cost: transactions.LogicalCost,
+    move settings: Map<str, Option<str>>, move updates: Vec<types.Change>) {
     end_cursors(mut s, !(outcome is .RolledBack))
     if outcome is .Published(_) || (outcome is .ReadOnly && !updates.is_empty()) {
         // Telemetry must never wrap or fail a published commit.
@@ -854,6 +986,63 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
             } else { let _ = s.committed_settings.remove(key) }
         }
     }
+}
+
+pub fn Session.complete_deferred_commit(mut s: Session, outcome: transactions.Resolution) -> DeferredReply
+    fails { transactions.Error } {
+    let .Some(d) = std.mem.replace(mut s.deferred, .None) else { fail transactions.Error.Invalid }
+    if outcome is .RolledBack && !(d.pending_output == .Some(.Command("COMMIT"))) {
+        fail transactions.Error.Invalid
+    }
+    finalize_commit_state(mut s, outcome, d.cost, move d.settings, move d.updates)
+    if d.is_sync {
+        let results = s.take_completed()
+        return .Sync(reply(s, move results))
+    }
+    let results = move d.results
+    if move d.pending_warning is .Some(w) { results.push(move w) }
+    if move d.pending_output is .Some(out) {
+        results.push(if outcome is .RolledBack { .Command("ROLLBACK") } else { move out })
+    }
+    let response = reply(s, move results)
+    response.prefix = move d.prefix
+    .Query(move response)
+}
+
+pub fn Session.fail_deferred_capacity(mut s: Session, mut e: transactions.Engine) -> DeferredReply
+    fails { transactions.Error, branches.Error } {
+    let .Some(d) = std.mem.replace(mut s.deferred, .None) else { fail transactions.Error.Invalid }
+    if d.is_sync {
+        return .Sync(s.protocol_error(mut e, "53100", .Sync)?)
+    }
+    let results = move d.results
+    results.push(.Failure(.{ code: "53100" }))
+    reject(mut s, mut e, d.extended)?
+    let response = reply(s, move results)
+    response.prefix = move d.prefix
+    .Query(move response)
+}
+
+pub fn Session.abandon_deferred_commit(mut s: Session) {
+    if std.mem.replace(mut s.deferred, .None) is .Some(d) {
+        if !d.extended && !d.is_sync {
+            s.completed = move d.results
+        }
+        s.discard = d.extended
+    }
+    end_cursors(mut s, false)
+}
+
+priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read: bool) -> transactions.Resolution
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let .Some(detached) = detach_finishing_tx(mut s, mut e, now)? else { return .ReadOnly }
+    // A read without private writes can finish on its pinned view.
+    let outcome = if pinned_read {
+        e.abort(detached.tx)?
+        transactions.Resolution.ReadOnly
+    } else { e.commit_tx(detached.tx, now, s.actor)? }
+    finalize_commit_state(mut s, outcome, detached.cost, move detached.settings, move detached.updates)
     outcome
 }
 
@@ -864,7 +1053,15 @@ priv fn output_fields(output: Output) -> Option<[Field]> {
     }
 }
 
-// Source relation identities are metadata, not part of the fixed row type.
+// Limit retained syntax per idle connection, especially after a large
+// literal or IN list. All catalog lookups and permissions run again.
+priv fn cache_statement_syntax(mut s: Session, mut batch: Pending, waiting: bool) {
+    if !batch.nested && !waiting && (batch.phase == .Simple || batch.phase == .Execute) && batch.sql.len() <= 4096 &&
+        batch.statements.len() == 1 && (batch.statements[0].statement is .Select { .. } || batch.statements[0].statement is .Catalog(_)) {
+        let source: Option<str> = if batch.phase == .Execute { .Some(batch.statement.clone()) } else { .None }
+        s.syntax = .Some(.{ source, sql: std.mem.replace(mut batch.sql, ""), statements: std.mem.replace(mut batch.statements, []) })
+    }
+}
 priv fn same_result(previous: Output, current: Output) -> bool {
     if previous is .WideReturning(_) { return previous == current }
     let .Some(old) = output_fields(previous) else { return current is .Empty }
@@ -907,17 +1104,30 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             // No statement will finish the implicit analysis transaction.
             if batch.phase == .Simple && s.state == .Idle { abort_unit(mut s, mut e)? }
             results.push(.Empty)
-        } else { run_statements(mut s, mut e, fixed, mut batch, mut results)? }
+        } else {
+            // Borrow the tree across dispatch without aliasing mutable
+            // execution state. A wait transfers ownership to the retry.
+            let tree = std.mem.replace(mut batch.statements, [])
+            let stage_dml = s.defer_commit && batch.phase == .Simple && (s.state is .Idle) &&
+                tree.len() == 1 && batch.at == 0 && !(s.target is .Historical(_, _))
+            e.with_deferred_commit_staging(stage_dml) { mut e =>
+                run_statements(mut s, mut e, fixed, tree, mut batch, mut results)?
+            }?
+            if std.mem.replace(mut s.pending, .None) is .Some(wait) {
+                wait.statements = move tree
+                s.pending = .Some(move wait)
+            } else { batch.statements = move tree }
+        }
         if analyzing(batch.phase) && s.pending.is_none() && !(results[0] is .Failure(_)) {
             if batch.phase == .Parse {
                 if !batch.statements.is_empty() && (batch.params.types.contains(0) || !batch.params.sparse.is_empty()) {
                     return s.protocol_error(mut e, "42P18")?
                 }
                 if s.prepared.contains(batch.statement) { return s.protocol_error(mut e, "42P05")? }
-                let saved = batch.clone()
-                saved.statement_at = 0
-                saved.lock_at = 0
-                s.prepared.insert(batch.statement.clone(), .{ batch: move saved, description: results[0].clone() })
+                batch.statement_at = 0
+                batch.lock_at = 0
+                let saved = std.mem.replace(mut batch, .{ sql: "", statements: [], path: .None, at: 0, phase: .Parse })
+                s.prepared.insert(saved.statement.clone(), .{ batch: move saved, description: results[0].clone() })
             } else {
                 let .Some(plan) = s.prepared.get_view(batch.statement) else { fail transactions.Error.Invalid }
                 let dynamic_execute = !batch.statements.is_empty() && batch.statements[0].statement is .Execute(_, _)
@@ -952,7 +1162,13 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             }
         }
     } catch {
-        branches.Error.Capacity => results.push(.Failure(.{ code: "53100" })),
+        branches.Error.Capacity => {
+            if !results.is_empty() && results[results.len() - 1] is .Failure(_) {
+                results[results.len() - 1] = .Failure(.{ code: "53100" })
+            } else {
+                results.push(.Failure(.{ code: "53100" }))
+            }
+        },
         transactions.Error.Serialization => {
             results.push(.Failure(serialization_diagnostic("Reason code: Canceled on identification as a pivot, during commit attempt.")))
         },
@@ -961,6 +1177,17 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             reject(mut s, mut e, batch.phase != .Simple)?
             fail err
         },
+    }
+    if s.deferred is .Some(_) {
+        let holder = reply(s, [])
+        attach_prefix(mut holder, mut batch.fetch, batch.phase != .Simple)
+        cache_statement_syntax(mut s, mut batch, false)
+        if std.mem.replace(mut s.deferred, .None) is .Some(d) {
+            d.results = move results
+            d.prefix = std.mem.replace(mut holder.prefix, .None)
+            s.deferred = .Some(move d)
+        }
+        return holder
     }
     if s.pending is .Some(waiting) && waiting.lock_at == 0 && e.lock_blocked(s.tx) {
         let deadline = timeout_at(s, "lock_timeout")
@@ -991,6 +1218,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             s.portals.insert(portal_name, move portal)
         }
     }
+    cache_statement_syntax(mut s, mut batch, response.waiting)
     response
 }
 
@@ -1057,11 +1285,11 @@ priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: 
     }
 }
 
-priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut batch: Pending,
+priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, statements: [parser.Located], mut batch: Pending,
     mut results: Vec<Output>)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    for i in batch.at..batch.statements.len() {
+    for i in batch.at..statements.len() {
         // Reuse the admission sample. Taking an extra wall-clock reading
         // would advance deterministic schedules and change expiry decisions.
         s.runtime.wall_ns = if fixed.is_some() { 0i64 } else { std.sys.Clock.wall().ns }
@@ -1073,6 +1301,10 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         if timeout_error(batch) is .Some(error) { results.push(.Failure(error)); return }
         if batch.completing is .Some(output) {
             if !validate_commit(mut s, mut e, now, batch, mut results)? { return }
+            if s.defer_commit && s.tx != 0 && e.can_batch_commit(s.tx)? {
+                begin_deferred_finish(mut s, mut e, now, false, batch.phase != .Simple, .None, .Some(output.clone()))?
+                return
+            }
             let _ = finish(mut s, mut e, now, false)?
             results.push(output.clone())
             return
@@ -1088,7 +1320,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         batch.fetch.time_zone = session_zone(s)
         batch.params.time_zone = session_zone(s)
         e.limit_time(batch.fetch.until)
-        let located = batch.statements[i].clone()
+        let located = statements[i]
         if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         let historical = s.target is .Historical(_, _)
         let locking = located.locking.is_some() && (historical || located.at.update_lock.is_some())
@@ -1154,6 +1386,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if s.tx == 0 { check_target(s, mut e, now)? }
                 batch.at = i
                 if !validate_commit(mut s, mut e, now, batch, mut results)? { return }
+                if s.defer_commit && i + 1 == statements.len() && !(stmt is .Chain(_)) &&
+                    s.tx != 0 && e.can_batch_commit(s.tx)? {
+                    let warn: Option<Output> = if outside && message_level(s) != "error" { .Some(.Warning(.NoTransaction)) } else { .None }
+                    begin_deferred_finish(mut s, mut e, now, false, batch.phase != .Simple, move warn, .Some(.Command("COMMIT")))?
+                    return
+                }
                 let outcome = finish(mut s, mut e, now, false)?
                 if outcome is .RolledBack { "ROLLBACK" } else { "COMMIT" }
             }
@@ -1215,7 +1453,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                     .Some(.Rows { fields, tag: "SELECT 1", rows: [[.Some("$n")]], path: .Heap })
                 }
             } else if stmt is .Maintenance(cmd) {
-                .Some(maintain(mut e, s, now, cmd, batch.statements.len() != 1 || s.executed)?)
+                .Some(maintain(mut e, s, now, cmd, statements.len() != 1 || s.executed)?)
             } else if stmt is .SequenceDdl(tag,schema,name,node) {
                 .Some(sequence_ddl(mut e,s,now,tag,schema,name,node)?)
             } else if stmt is .SetTransaction(options, defaults) {
@@ -1229,7 +1467,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 reset_all(mut s)
                 .Some(.Command("RESET"))
             } else if stmt is .DiscardAll {
-                if s.state != .Idle || batch.statements.len() != 1 || s.executed { fail Diagnostic { code: "25001" } }
+                if s.state != .Idle || statements.len() != 1 || s.executed { fail Diagnostic { code: "25001" } }
                 reset_all(mut s, true)
                 e.swap_temporary(s.tx, mut s.temporary)?
                 s.temporary = transactions.Temporary.new()
@@ -1262,7 +1500,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Some(.Rows { tag: if analyzing(batch.phase) { "" } else { "SHOW" },
                     fields: [.{ name: label, oid: 25 }], rows, path: .Heap })
             } else if stmt is .Set { name, value, local, reset } {
-                if local && s.state is .Idle && batch.statements.len() == 1 && message_level(s) != "error" {
+                if local && s.state is .Idle && statements.len() == 1 && message_level(s) != "error" {
                     results.push(.Warning(.LocalOutside))
                 }
                 if name == "role" || name == "session_authorization" {
@@ -1270,7 +1508,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 } else { .Some(assign_setting(mut s, name, value, local, reset)?) }
             } else if stmt is .DeclareCursor(name, options, query) {
                 let hold = (options & 32) != 0
-                if !hold && s.state == .Idle && batch.statements.len() == 1 { fail Diagnostic { code: "25P01" } }
+                if !hold && s.state == .Idle && statements.len() == 1 { fail Diagnostic { code: "25P01" } }
                 if s.cursors.contains(name) || s.portals.contains(name) { fail Diagnostic { code: "42P03" } }
                 let .Some(sources) = read_sources(mut e, s, query, .Simple, mut batch.binding)? else { fail transactions.Error.Waiting }
                 e.start_at(s.tx, now)?
@@ -1458,7 +1696,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         if batch.phase == .Execute {
             s.executed = true
-        } else if batch.phase == .Simple && s.state is .Idle && i + 1 == batch.statements.len() {
+        } else if batch.phase == .Simple && s.state is .Idle && i + 1 == statements.len() {
             // The last statement is only complete after implicit commit.
             let end = seconds(fixed)
             if !s.settings.refs.pending.is_empty() {
@@ -1471,6 +1709,10 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 output_fields(output).is_some() && !e.has_writes(s.tx)?
             // A read can finish its admitted fetch through a deadline.
             if pinned_read { e.observe(end)? } else { observe_dispatch(mut s, mut e, end)? }
+            if s.defer_commit && !pinned_read && s.tx != 0 && e.can_batch_commit(s.tx)? {
+                begin_deferred_finish(mut s, mut e, end, false, false, .None, .Some(output))?
+                return
+            }
             let _ = finish(mut s, mut e, end, pinned_read)?
         }
         results.push(output)
