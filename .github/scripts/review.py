@@ -200,6 +200,8 @@ def run_codex_thread(model, effort, developer_instructions, message_name, payloa
     from openai_codex.client import CodexClient
     from openai_codex.generated.v2_all import ContextCompactionThreadItem, ReasoningEffort
 
+    resolved_effort = ReasoningEffort(effort) if isinstance(effort, str) else effort
+
     with tempfile.TemporaryDirectory() as home:
         # Use the models' 872k context window so 1 MB payloads plus 24 lookups
         # never trigger App Server auto-compaction (~245k under the 272k default).
@@ -232,7 +234,7 @@ multi_agent = false
                                   "inputSchema": tool_schema}
                                  for name, (desc, tool_schema) in tools.items()]})
             result = Thread(client, started.thread.id).run(
-                ExternalMessage(message_name, payload), effort=ReasoningEffort(effort), output_schema=schema)
+                ExternalMessage(message_name, payload), effort=resolved_effort, output_schema=schema)
             if any(isinstance(item.root, ContextCompactionThreadItem) for item in result.items):
                 raise ValueError("Review context compacted; split the change into smaller PRs.")
             if result.status.value != "completed" or not result.final_response:
