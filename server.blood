@@ -461,15 +461,9 @@ priv fn needs_admission(c: Client) -> bool {
 // While waiting on a row or table the current Query already belongs to
 // the executor. Leave pipelined messages and any FIN in the socket until
 // the executor drains this Query. A completed prefix can still be sent.
-priv fn update_watch(mut c: Client, mut poll: std.sys.Poller, flush_reply: bool = false)
-    needs { std.sys.Poll, std.sys.Net, tls.OpenSsl } fails { std.sys.IoError } {
+priv fn update_watch(mut c: Client, mut poll: std.sys.Poller)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
     let inflight = c.query is .Reading(_) || c.query is .Committing(_)
-    // A pipelined reply belongs to the next intake. Sending it early can
-    // let a newly arriving branch preempt the already buffered successor.
-    // A single reply can bypass the write watch if one send drains it.
-    if !inflight && flush_reply && c.input.is_empty() && c.sending() && !(c.watch is .Write) && !c.session.has_deferred_commit() {
-        if !transfer(mut c, true) { c.abandon() }
-    }
     let paused = inflight || c.queued != 0 || needs_admission(c)
     let next: Watch = if c.sending() { .Write } else if paused { .Paused } else { .Read }
     if c.watch == next { return }
@@ -484,11 +478,23 @@ priv fn update_watch(mut c: Client, mut poll: std.sys.Poller, flush_reply: bool 
     c.watch = next
 }
 
+// A pipelined reply belongs to the next intake. Sending it early can let a
+// newly arriving branch preempt the already buffered successor. A single
+// reply can bypass the write watch if one send drains it.
+priv fn flush_and_update_watch(mut c: Client, mut poll: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Net, tls.OpenSsl } fails { std.sys.IoError } {
+    let inflight = c.query is .Reading(_) || c.query is .Committing(_)
+    if !inflight && c.input.is_empty() && c.sending() && !(c.watch is .Write) && !c.session.has_deferred_commit() {
+        if !transfer(mut c, true) { c.abandon() }
+    }
+    update_watch(mut c, mut poll)?
+}
+
 // The cancellation connection receives EOF only. A completed Query leaves
 // no cancellation flag for a later Query on the same connection.
 priv fn cancel_query(mut clients: Vec<Client>, slots: Map<u64, u64>, mut e: transactions.Engine,
     mut poll: std.sys.Poller, request: pgwire.Cancellation, mut read_lane: ReadLane)
-    needs { std.sys.Poll, std.sys.Net, tls.OpenSsl } fails { std.sys.IoError, transactions.Error, branches.Error, pgwire.Error } {
+    needs { std.sys.Poll } fails { std.sys.IoError, transactions.Error, branches.Error, pgwire.Error } {
     let .Some(i) = slots.lookup(request.backend()) else { return }
     if clients[i].closing || !clients[i].login.matches(request) { return }
     if clients[i].query is .Committing(_) { return }
@@ -1248,7 +1254,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 // A newly queued frame may finish on this turn. Keep
                 // Read until dispatch unless this is already a live wait.
                 if clients[i].queued == 0 || needs_admission(clients[i]) || !(clients[i].watch is .Read) {
-                    update_watch(mut clients[i], mut poll, true)?
+                    flush_and_update_watch(mut clients[i], mut poll)?
                 }
                 let c = clients[i]
                 if c.login.ready() && !c.closing && !c.notified && c.query is .Idle &&
@@ -1417,7 +1423,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 current = .Some((k, next_branch))
             }
             submit_or_flush_commits(mut wal_lane, wal_work, mut clients, pending_commits, batch_now, mut engine, mut poll)?
-            for idx in batched { update_watch(mut clients[idx], mut poll, true)? }
+            for idx in batched { flush_and_update_watch(mut clients[idx], mut poll)? }
         }
         if engine.has_listeners() {
             let notify_now = wall_seconds()
