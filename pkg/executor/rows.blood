@@ -23,6 +23,7 @@ priv fn coerce(kind: keys.Kind, value: parser.Literal) -> keys.Value fails { Dia
     if (kind is .Bytea || kind is .Boolean) && (value is .Integer(_) || value is .WideInteger(_)) { fail Diagnostic { code: "42804" } }
     if numeric_overflow(kind, value) { fail Diagnostic { code: "22003" } }
     match value {
+        .BitString(_) => fail Diagnostic { code: "42804" },
         .Expression(_) | .CurrentUser => fail Diagnostic { code: "0A000" },
         .Parameter(_) => fail Diagnostic { code: "42P02" },
         .Default | .Null => .Null,
@@ -454,18 +455,28 @@ priv fn select_columns(table: catalog.Table, sources: [u64], scan: RowFilter, so
 
 priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path,
     access: RowAccess, command: str, move candidates: Option<Candidates> = .None,
-    limit: u64 = std.u64.MAX, reverse: bool = false, forced_heap: bool = false, projection: Option<[bool]> = .None)
+    limit: u64 = std.u64.MAX, reverse: bool = false, forced_heap: bool = false,
+    projection: Option<[bool]> = .None, bitmap_only: bool = false)
     -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if filter is .Never { return [] }
     if !table.view.is_empty() {
         if command != "select" { fail Diagnostic { code: "0A000" } }
         return view_rows(mut e, tx, table, filter, access, limit, false)?.0
     }
+    // Deferred primary keys can point to several tuples until their
+    // constraint fires. No immediate key-to-locator mapping exists.
+    let deferred = table.primary_deferrable && candidates.is_some() && path is .Heap
+    if deferred { candidates = .None }
     let input = if candidates is .Some(rows) { move rows }
         else { row_candidates(mut e, tx, table, filter, path, forced_heap)? }
-    if reverse { input.entries.reverse() }
+    let was_heap = input.kind is .Heap
+    if bitmap_only && !was_heap {
+        input = bitmap_heap_candidates(table.name, move input)?
+    }
+    if reverse && !deferred && (!bitmap_only || was_heap) { input.entries.reverse() }
     let out: Vec<Record> = []
-    let _ = decode_candidates(mut e, tx, table, filter, access, command, move input, limit, false, projection, mut out)?
+    let effective_limit = if deferred { std.u64.MAX } else { limit }
+    let _ = decode_candidates(mut e, tx, table, filter, access, command, move input, effective_limit, false, projection, mut out)?
     move out
 }
 
@@ -504,7 +515,7 @@ priv fn bound_operator(op: parser.Operator) -> Option<str> {
 priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter,
     path: Path, forced_heap: bool = false) -> Candidates fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if path is .Heap {
-        if !forced_heap {
+        if !forced_heap && !table.primary_deferrable {
             let cache = SchemaCache {}
             if filter is .Column(pos, _, value, op) && table.columns[pos].primary {
                 if value is .Null { return .{} }
@@ -597,6 +608,8 @@ priv struct Fetch {
     formats: Vec<u16> = [],
     // Preserve the Bind projection across write waits until the output is ready.
     bound_returning: Option<Projection> = .None,
+    bound_scan: bool = false,
+    bitmap_only: bool = false,
     lock_initialized: bool = false,
     lock_pre_filtered: bool = false,
     lock_has_more: bool = false,
@@ -689,7 +702,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
     let terms = if scan is .Never { [] } else { move filter.plan_terms }
     let forced_heap = plan.forced && plan.path is .Heap
     let selected = if !plan.forced && binding is .Deferred && !(scan is .Never) {
-        select_path(mut e, tx, table, terms, if slice.limit == std.u64.MAX { .Constant } else { sort }, mut params.decoded)?
+        select_path(mut e, tx, table, terms, if slice.limit == std.u64.MAX { .Constant } else { sort }, mut params.decoded, true, !fetch.bitmap_only)?
     } else { plan.path.clone() }
     if at.update_lock is .Some(policy) {
         return lock_select_rows(mut e, tx, table, access, scan, terms, sort, descending, selected, forced_heap,
@@ -698,7 +711,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
     let needed = select_columns(table, sources, scan, sort, access, count)
     let mask: Option<[bool]> = if sort is .WholeRow { .None } else { .Some(needed) }
     let stop = if !count && slice.limit != std.u64.MAX { slice.offset + slice.limit } else { std.u64.MAX }
-    let (data, total, ordered) = read_select(mut e, tx, table, scan, terms, selected, sort, access, stop, count, descending, forced_heap, mask)?
+    let (data, total, ordered) = read_select(mut e, tx, table, scan, terms, selected, sort, access, stop, count, descending, forced_heap, mask, fetch.bitmap_only)?
     if count { return count_rows(mut fetch, total, selected, at.count_name)? }
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64

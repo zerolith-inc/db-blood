@@ -120,7 +120,10 @@ impl.Bind(ref.invariant("atomic_batch")) {
         impl.file("formal/AllocationOrder.tla", purpose = "Interleave two private locator or shared OID reservations with fixed row snapshots, statement retry, abort and reverse publication."),
         impl.file("formal/AllocationOrder.cfg", purpose = "Check disjoint tickets, transactional locator publication, durable OIDs, stable retries and serializable locator dependencies."),
         impl.file("formal/Transaction.tla", purpose = "Check AtomicBatch across interleaved statement reads and writer steps."),
-        impl.file("formal/Transaction.cfg", purpose = "Enable AtomicBatch during model checking.")
+        impl.file("formal/Transaction.cfg", purpose = "Enable AtomicBatch during model checking."),
+        impl.file("formal/AsyncNotify.tla", purpose = "Model transactional LISTEN, UNLISTEN and NOTIFY across savepoint rollback, deduplication and idle delivery boundaries."),
+        impl.file("formal/AsyncNotify.cfg", purpose = "Check notification subscription visibility, savepoint rollback exclusion, idle-only delivery, deduplication and schedule witnesses."),
+        impl.file("pkg/transactions/wave5_notify_tests.blood", purpose = "Check committed notification subscription cuts, savepoint rollback, intra-transaction deduplication, database/branch isolation and nested advisory lock rollback.")
     ]
     unverified = [impl.Gap { reason = "Local direct SQL covers recovery of multi-key batches with indexes and DDL. Replay the full batch and crash matrix through live connections and remote profiles." }]
 }

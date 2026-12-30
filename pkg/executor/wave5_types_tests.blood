@@ -1,0 +1,167 @@
+namespace executor
+
+@tag("native")
+test "geometry uses tolerant point equality, exact box containment and path closure" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("geom")?
+        let e = open_engine("geom", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert only_row(mut e,mut s,"SELECT point '0,0' ~= point '0.0000009,0', point '0,0' << point '0.0000009,0', point '0,0' <@ box '0.0000009,0,0.0000009,0'")? ==
+            [.Some("t"),.Some("f"),.Some("f")]
+        assert only_row(mut e,mut s,"SELECT point '3,4' <@ path '((0,0),(8,0),(0,8))', point '3,4' <@ path '[(0,0),(8,0),(0,8)]', point '4,4' <@ path '[(0,0),(8,0),(0,8)]'")? ==
+            [.Some("t"),.Some("f"),.Some("t")]
+        assert only_row(mut e,mut s,"SELECT '{(1,2),(2,4);(3,4),(4,6)}'::box[]::text, pg_input_is_valid('{(3,4),(2,1);NULL}', 'box[]')")? ==
+            [.Some("{(2,4),(1,2);(4,6),(3,4)}"),.Some("t")]
+        assert only_row(mut e,mut s,"SELECT line '1,2,3,4' = line '{2,-2,2}', line '{NaN,1,NaN}' = line '{NaN,2,NaN}', circle '0,0,2' = circle '3,4,2'")? ==
+            [.Some("t"),.Some("f"),.Some("t")]
+        let inserted = s.query(mut e,1,"CREATE TEMP TABLE dots(p point); INSERT INTO dots SELECT '1,3' FROM generate_series(1,2); INSERT INTO dots SELECT p FROM dots")?
+        assert inserted.results == [.Command("CREATE TABLE"),.Command("INSERT 0 2"),.Command("INSERT 0 2")]
+        assert only_row(mut e,mut s,"SELECT count(*) FROM dots WHERE p[0] = 1 AND p[1] = 3 AND p[2] IS NULL")? == [.Some("4")]
+    }
+}
+
+@tag("native")
+test "float and scan settings follow session reset and preserve stored precision" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("digits")?
+        let e = open_engine("digits", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert only_row(mut e,mut s,"SHOW extra_float_digits")? == [.Some("1")]
+        for name in ["enable_seqscan","enable_indexscan","enable_bitmapscan"] {
+            assert s.query(mut e,1,"SET $name TO false")?.results == [.Command("SET")]
+            assert only_row(mut e,mut s,"SELECT current_setting('$name')")? == [.Some("off")]
+            assert s.query(mut e,1,"RESET $name")?.results == [.Command("RESET")]
+            assert only_row(mut e,mut s,"SHOW $name")? == [.Some("on")]
+        }
+        let setup = s.query(mut e,1,"SET extra_float_digits = -13; CREATE TABLE positions(p point); INSERT INTO positions VALUES ('1.234,20')")?
+        assert setup.results == [.Command("SET"),.Command("CREATE TABLE"),.Command("INSERT 0 1")]
+        assert only_row(mut e,mut s,"SELECT p, p[0] = 1.234, 1.25::float8, 1.75::float8::text, 9.99::float8 FROM positions")? ==
+            [.Some("(1.2,20)"),.Some("t"),.Some("1.2"),.Some("1.8"),.Some("10")]
+        assert only_row(mut e,mut s,"SELECT ARRAY[point '1.234,20']::text")? == [.Some("{\"(1.2,20)\"}")]
+        assert s.query(mut e,1,"RESET extra_float_digits")?.results == [.Command("RESET")]
+        assert only_row(mut e,mut s,"SELECT p FROM positions")? == [.Some("(1.234,20)")]
+        assert s.query(mut e,1,"SET extra_float_digits = -16")?.results[0] is .Failure(err) && err.code == "22023"
+        // Verify physical GiST index scan selection, planner scan settings, and REINDEX rebuild.
+        assert s.query(mut e,2,"INSERT INTO positions VALUES ('9,9'); CREATE INDEX positions_gist ON positions USING gist (p)")?.results ==
+            [.Command("INSERT 0 1"),.Command("CREATE INDEX")]
+        let raw_tx = e.begin(0,.ReadCommitted,false)?
+        e.start_at(raw_tx,3)?
+        let gist_group = catalog.postings("positions", "positions_gist", .TextC)?
+        let erased = 0u64
+        for entry in e.scan(raw_tx, gist_group.lower, gist_group.upper)? {
+            let (indexed, _) = catalog.posting_value(entry.key)?
+            if indexed == .Text("(1.234,20)") {
+                let _ = e.lock(raw_tx, entry.key, .Wait)?
+                e.stage(raw_tx, .{ key: entry.key.clone(), value: .None })?
+                erased += 1
+            }
+        }
+        assert erased == 1
+        e.end_statement(raw_tx)?
+        let _ = e.commit_tx(raw_tx,3)?
+        assert s.query(mut e,4,"SET enable_seqscan = off; SELECT p FROM positions WHERE p <@ box '(0,0),(5,25)'")?.results[1] is .Rows { rows: gist_miss, .. } && gist_miss.is_empty()
+        assert s.query(mut e,5,"SET enable_indexscan = off; SET enable_bitmapscan = off; SELECT p FROM positions WHERE p <@ box '(0,0),(5,25)'")?.results[2] is .Rows { rows: heap_found, .. } && heap_found == [[.Some("(1.234,20)")]]
+        assert s.query(mut e,6,"RESET enable_seqscan; RESET enable_indexscan; RESET enable_bitmapscan")?.results.len() == 3
+        assert s.query(mut e,7,"REINDEX TABLE CONCURRENTLY positions")?.results == [.Command("REINDEX")]
+        assert s.query(mut e,8,"SET enable_seqscan = off")?.results == [.Command("SET")]
+        assert only_row(mut e,mut s,"SELECT p FROM positions WHERE p <@ box '(0,0),(5,25)'")? == [.Some("(1.234,20)")]
+        assert s.query(mut e,9,"RESET enable_seqscan; SET enable_indexscan = off; SET enable_bitmapscan = off")?.results.len() == 3
+        assert only_row(mut e,mut s,"SELECT p FROM positions WHERE p <@ box '(0,0),(5,25)'")? == [.Some("(1.234,20)")]
+        // Verify independent enable_indexscan (index order) vs enable_bitmapscan (heap bitmap order) vs Seq Scan.
+        assert s.query(mut e,10,"RESET enable_indexscan; RESET enable_bitmapscan; SET enable_seqscan = off; CREATE TABLE scan_modes(k int, v int); INSERT INTO scan_modes VALUES (1, 20), (2, 10); CREATE INDEX scan_modes_v ON scan_modes(v)")?.results.len() == 6
+        assert s.query(mut e,11,"SET enable_indexscan = on; SET enable_bitmapscan = off; SELECT k FROM scan_modes WHERE v >= 10")?.results[2] is .Rows { rows: idx_ord, .. } &&
+            idx_ord == [[.Some("2")], [.Some("1")]]
+        let bmp_res = s.query(mut e,12,"SET enable_indexscan = off; SET enable_bitmapscan = on; SELECT k FROM scan_modes WHERE v >= 10; SELECT k FROM scan_modes WHERE v >= 10 FOR UPDATE")?.results
+        assert bmp_res[2] is .Rows { rows: bmp_ord, .. } && bmp_ord == [[.Some("1")], [.Some("2")]] &&
+            bmp_res[3] is .Rows { rows: bmp_lock_ord, .. } && bmp_lock_ord == [[.Some("1")], [.Some("2")]]
+        // Erase the posting for v=10 to prove bitmap scan reads the secondary index rather than falling back to Seq Scan.
+        let bmp_tx = e.begin(0,.ReadCommitted,false)?
+        e.start_at(bmp_tx,13)?
+        let bmp_group = catalog.postings("scan_modes", "scan_modes_v", .Int4)?
+        let bmp_erased = 0u64
+        for entry in e.scan(bmp_tx, bmp_group.lower, bmp_group.upper)? {
+            let (indexed, _) = catalog.posting_value(entry.key)?
+            if indexed == .Int4(10) {
+                let _ = e.lock(bmp_tx, entry.key, .Wait)?
+                e.stage(bmp_tx, .{ key: entry.key.clone(), value: .None })?
+                bmp_erased += 1
+            }
+        }
+        assert bmp_erased == 1
+        e.end_statement(bmp_tx)?
+        let _ = e.commit_tx(bmp_tx,13)?
+        assert s.query(mut e,14,"SET enable_seqscan = off; SET enable_indexscan = off; SET enable_bitmapscan = on; SELECT k FROM scan_modes WHERE v >= 10")?.results[3] is .Rows { rows: bmp_idx_only, .. } &&
+            bmp_idx_only == [[.Some("1")]]
+        assert s.query(mut e,15,"SET enable_bitmapscan = off; SELECT k FROM scan_modes WHERE v >= 10")?.results[1] is .Rows { rows: seq_fallback, .. } &&
+            seq_fallback == [[.Some("1")], [.Some("2")]]
+    }
+}
+
+@tag("native")
+test "money input and floating arithmetic use different tie rules and integer division preserves cents" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("cash")?
+        let e = open_engine("cash", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert only_row(mut e,mut s,"SELECT '1.005'::money, '-0.05'::money / 2::float8, '0.07'::money / 2::float4, '90000000000000099.00'::money / 10")? ==
+            [.Some("$$1.01"),.Some("-$$0.02"),.Some("$$0.04"),.Some("$$9,000,000,000,000,009.90")]
+        assert only_row(mut e,mut s,"SELECT '$$123,456.78'::money, '($$123.45)'::money, '$$(123.45)'::money, '-$$123.45'::money")? ==
+            [.Some("$$123,456.78"),.Some("-$$123.45"),.Some("-$$123.45"),.Some("-$$123.45")]
+        assert only_row(mut e,mut s,"SELECT '-92233720368547758.08'::money::numeric, '92233720368547758.07'::money::numeric, cash_words('112.01'::money)")? ==
+            [.Some("-92233720368547758.08"),.Some("92233720368547758.07"),.Some("One hundred and twelve dollars and one cent")]
+        for sql in ["SELECT '-92233720368547758.085'::money", "SELECT '92233720368547758.075'::money", "SELECT '-92233720368547758.08'::money / -1"] {
+            assert s.query(mut e,1,sql)?.results[0] is .Failure(err) && err.code == "22003"
+        }
+        assert s.query(mut e,1,"SELECT '1'::money / '0'::money")?.results[0] is .Failure(err) && err.code == "22012"
+    }
+}
+
+@tag("native")
+test "bit casts resize on the right and assignment rejects length mismatches" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("bits")?
+        let e = open_engine("bits", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert only_row(mut e,mut s,"SELECT '10'::bit(5), X'F'::varbit(3), B'01' < B'010', B'0011' >> -1, octet_length(B'100000001')")? ==
+            [.Some("10000"),.Some("111"),.Some("t"),.Some("0110"),.Some("2")]
+        assert only_row(mut e,mut s,"SELECT 10::bit(8), (-3)::bit(5), '0101'::bit, '100'::varbit(2)")? ==
+            [.Some("00001010"),.Some("11101"),.Some("0"),.Some("10")]
+        assert s.query(mut e,1,"CREATE TABLE flags(f bit(3))")?.results == [.Command("CREATE TABLE")]
+        for (sql,code) in [("INSERT INTO flags VALUES (B'10')","22026"),("SELECT get_bit(B'11', -1)","2202E"),
+            ("SELECT set_bit(B'11', 2, 0)","2202E"),("SELECT set_bit(B'11', 0, 2)","22023"),("SELECT B'1' | X'1'","22026")] {
+            assert s.query(mut e,1,sql)?.results[0] is .Failure(err) && err.code == code
+        }
+        assert only_row(mut e,mut s,"SELECT '0800.2b01.0203'::macaddr8, macaddr8_set7bit('00:11:22:33:44:55')::macaddr")? ==
+            [.Some("08:00:2b:ff:fe:01:02:03"),.Some("02:11:22:33:44:55")]
+        assert s.query(mut e,1,"SELECT '08:00:2b:01:02:03:04:05'::macaddr8::macaddr")?.results[0] is .Failure(err) && err.code == "22003"
+        let rec_unhashable = s.query(mut e,1,"WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit) SELECT n FROM t")?
+        assert rec_unhashable.results[0] is .Failure(err) && err.code == "0A000" &&
+            err.message == "could not implement recursive UNION" &&
+            err.detail == "All column datatypes must be hashable."
+        let rec_noeq = s.query(mut e,1,"WITH RECURSIVE t(n) AS (SELECT NULL::point UNION SELECT n FROM t WHERE false) SELECT n FROM t")?
+        assert rec_noeq.results[0] is .Failure(err) && err.code == "42883" &&
+            err.message == "could not identify an equality operator for type point"
+        let rec_cap = s.query(mut e,1,"WITH RECURSIVE t(s) AS (VALUES ('0123456789abcdef'::text) UNION ALL SELECT s || s FROM t) SELECT length(s) FROM t")?
+        assert rec_cap.results[0] is .Failure(err) && err.code == "54000"
+        // Binary wire send/receive round-trips for money, macaddr8, bit, geometry, oidvector and json[].
+        for (oid, canonical) in [
+            (790u64, "$$123,456.78"), (774, "08:00:2b:01:02:03:04:05"), (829, "08:00:2b:01:02:03"),
+            (1560, "10110"), (1562, "101101110"), (600, "(1.25,2.5)"), (601, "[(1,2),(3,4)]"),
+            (603, "(3,4),(1,2)"), (628, "{1,-1,0}"), (718, "<(1,2),3>"), (602, "[(1,2),(3,4)]"),
+            (602, "((1,2),(3,4))"), (30, "23 25"), (114, "{\"a\": 1}")
+        ] {
+            let wire = output_binary(oid, canonical)?
+            assert binary_input(oid, wire, "UTC")? == canonical
+        }
+        let packed_json_arr = array_text(114, std.bytes.of_str("{\"{\\\"a\\\":1}\"}"), "UTC")?
+        let arr_wire = output_binary(199, packed_json_arr)?
+        assert array_output(array_binary(114, arr_wire, "UTC")?)? == "{\"{\\\"a\\\":1}\"}"
+        // PostgreSQL bit_recv/varbit_recv clear unused low padding bits rather than failing with 22P03.
+        assert binary_input(1560, [0u8, 0, 0, 3, 0xbf], "UTC")? == "101" &&
+            binary_input(1562, [0u8, 0, 0, 3, 0xbf], "UTC")? == "101"
+    }
+}
