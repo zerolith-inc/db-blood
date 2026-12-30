@@ -270,7 +270,7 @@ priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
         // currval only repeats a value this session already generated.
         .SequenceCall(op, _, _, _, _) => if op == "currval" { branches.READ } else { branches.WRITE },
         .Select { .. } | .JoinRows(_) | .Catalog(_) => if locking { branches.READ | branches.WRITE } else { branches.READ },
-        .ObjectIds(_) | .DeclareCursor(_, _, _) | .FetchCursor(_, _, _, _) | .Prepare(_, _, _) | .Execute(_, _) => branches.READ,
+        .ObjectIds(_) | .DeclareCursor(_, _, _) | .FetchCursor(_, _, _, _) | .Prepare(_, _) | .Execute(_, _) => branches.READ,
         // A temporary table belongs to the session but still allocates OIDs.
         .Create { temporary: true, .. } => branches.WRITE,
         .Create { .. } | .Add { .. } | .Index { .. } | .Drop(_) | .AlterColumn { .. } |
@@ -574,6 +574,8 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
             // The initial run admits the statement before reading the Bind cut.
             batch.phase = .Execute
             batch.fetch.limit = limit
+            batch.statement_at = timeout_at(s, "statement_timeout")
+            batch.lock_at = 0
             return run(mut s, mut e, .None, mut batch)?
         },
         .Suspended(fetch) => .Some(move fetch),
@@ -656,14 +658,28 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
+    let batch = Pending { statement_at: timeout_at(s, "statement_timeout"), sql: "", statements: [], path: .None, at: 0, syncing: true }
+    finish_sync(mut s, mut e, .None, mut batch)?
+}
+
+priv fn finish_sync(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut batch: Pending) -> State
+    needs { std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     s.discard = false
     if s.state == .Idle { s.portals.clear() }
-    let now = seconds(.None)
+    let now = seconds(fixed)
     observe_dispatch(mut s, mut e, now)?
     if s.state == .Idle && s.tx != 0 {
-        let batch = Pending { sql: "", statements: [], path: .None, at: 0, syncing: true }
+        e.limit_time(earlier_deadline(s.until, batch.statement_at))
         let results: Vec<Output> = []
         if !validate_commit(mut s, mut e, now, batch, mut results)? {
+            if s.pending is .Some(waiting) && waiting.lock_at == 0 && e.lock_blocked(s.tx) {
+                let deadline = timeout_at(s, "lock_timeout")
+                if deadline != 0 && std.mem.replace(mut s.pending, .None) is .Some(pending) {
+                    pending.lock_at = deadline
+                    s.pending = .Some(move pending)
+                }
+            }
             s.completed = move results
             return s.state
         }
@@ -760,19 +776,23 @@ priv fn resume_at(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
     if timeout_error(batch) is .Some(error) {
         if batch.phase == .Execute { fail_portal(mut s, batch.portal) }
-        reject(mut s, mut e, batch.phase != .Simple)?
+        reject(mut s, mut e, batch.phase != .Simple && !batch.syncing)?
         batch.deferred_tags.push(.Failure(error))
         return reply(s, move batch.deferred_tags)
     }
     // A retry forced by deadlock_timeout can still be on the same lock.
     if !e.lock_blocked(s.tx) { batch.lock_at = 0 }
-    if batch.syncing { return s.sync_reply(mut e)? }
+    if batch.syncing {
+        let _ = finish_sync(mut s, mut e, fixed, mut batch)?
+        let results = s.take_completed()
+        return reply(s, move results)
+    }
     observe_dispatch(mut s, mut e, seconds(fixed), batch.phase != .Simple)?
     run(mut s, mut e, fixed, mut batch)?
 }
 
 priv fn validate_commit(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending, mut results: Vec<Output>)
-    -> bool needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    -> bool needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
     if s.settings.refs.pending.is_empty() { return true }
     let error: Diagnostic = try {
         check_references(mut e, s.tx, now, mut s.settings.refs)?
@@ -781,6 +801,11 @@ priv fn validate_commit(mut s: Session, mut e: transactions.Engine, now: u64, ba
         transactions.Error.Waiting => {
             s.pending = .Some(batch.clone())
             return false
+        },
+        transactions.Error.BudgetExceeded => {
+            if batch.statement_at != 0 && (s.until == 0 || batch.statement_at <= s.until) &&
+                timeout_error(batch) is .Some(timed_out) { timed_out }
+            else { .{ code: "53400" } }
         },
         transactions.Error.Deadlock => .{
             code: "40P01", detail: e.deadlock_detail(), hint: "See server log for query details.",
@@ -1263,7 +1288,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                     if s.cursors.remove(id).is_none() { fail Diagnostic { code: "34000" } }
                 } else { s.cursors.clear() }
                 .Some(.Command("CLOSE CURSOR"))
-            } else if stmt is .Prepare(id, _, query) {
+            } else if stmt is .Prepare(id, query) {
                 let plan = prepare_sql(mut e,s,now,id,query,located.at,batch.sql,mut results)?
                 s.prepared.insert(id.clone(),move plan)
                 .Some(.Command("PREPARE"))

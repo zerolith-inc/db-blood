@@ -222,6 +222,27 @@ test "recheck re-evaluates changed advisory arguments and extended Parse and Bin
         assert b.resume_live(mut e)?.results == [.Failure(.{ code: "57014", message: "canceling statement due to statement timeout" })]
         let _ = b.sync_reply(mut e)?
         assert a.query_live(mut e, "ROLLBACK")?.state is .Idle
+
+        let _ = a.query_live(mut e, "CREATE TABLE dfk_p(id int PRIMARY KEY); INSERT INTO dfk_p VALUES (1); CREATE TABLE dfk_c(id int REFERENCES dfk_p(id) DEFERRABLE INITIALLY DEFERRED)")?
+        assert b.parse_live(mut e, "INSERT INTO dfk_c VALUES (1)", [], "ins_dfk")?.results == [.Empty]
+        assert b.query_live(mut e, "SET statement_timeout = '10s'; SET lock_timeout = '1s'")?.results == [.Command("SET"), .Command("SET")]
+        assert a.query_live(mut e, "BEGIN; DELETE FROM dfk_p WHERE id = 1")?.state is .InTrans
+        assert b.resolve_live(mut e, .Some(0), .{}, "ins_dfk", "p_dfk")?.results == [.Empty]
+        assert b.execute_live(mut e, 0, "p_dfk")?.results == [.Command("INSERT 0 1")]
+        let sync1 = b.sync_reply(mut e)?
+        assert sync1.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let res1 = b.resume_live(mut e)?
+        assert res1.state is .Idle && res1.results == [.Failure(.{ code: "55P03", message: "canceling statement due to lock timeout" })]
+        assert b.query_live(mut e, "SET lock_timeout = 0; SET statement_timeout = '2s'")?.results == [.Command("SET"), .Command("SET")]
+        assert b.resolve_live(mut e, .Some(0), .{}, "ins_dfk", "p_dfk2")?.results == [.Empty]
+        assert b.execute_live(mut e, 0, "p_dfk2")?.results == [.Command("INSERT 0 1")]
+        assert b.sync_reply(mut e)?.waiting
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        let res2 = b.resume_live(mut e)?
+        assert res2.state is .Idle && res2.results == [.Failure(.{ code: "57014", message: "canceling statement due to statement timeout" })]
+        assert a.query_live(mut e, "ROLLBACK")?.state is .Idle
+        assert a.query_live(mut e, "SELECT count(*) FROM dfk_c")?.results[0] is .Rows { rows, .. } && rows == [[.Some("0")]]
     }
 }
 
@@ -246,5 +267,34 @@ test "DROP INDEX enforces standalone unique FK dependencies and PRIMARY KEY and 
         assert s.query(mut e, 6, "DELETE FROM p WHERE id = 1")?.results[0] is .Failure(fk_err) && fk_err.code == "23503"
         assert s.query(mut e, 7, "DROP INDEX p_u CASCADE; DELETE FROM p WHERE id = 1")?.results ==
             [.Command("DROP INDEX"), .Command("DELETE 1")]
+
+        assert s.query(mut e, 8, "CREATE TABLE mp(id int PRIMARY KEY, uq int CONSTRAINT mp_uq UNIQUE, st int); CREATE UNIQUE INDEX mp_st ON mp(st); CREATE TABLE mc_pk(id int REFERENCES mp(id)); CREATE TABLE mc_uq(id int REFERENCES mp(uq)); CREATE TABLE mc_st(id int REFERENCES mp(st) ON UPDATE CASCADE)")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("CREATE TABLE"), .Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        assert s.query(mut e, 9, "INSERT INTO mp VALUES (1, 10, 100), (2, 20, 200); INSERT INTO mc_uq VALUES (10); INSERT INTO mc_st VALUES (100), (200)")?.results ==
+            [.Command("INSERT 0 2"), .Command("INSERT 0 1"), .Command("INSERT 0 2")]
+        assert s.query(mut e, 10, "MERGE INTO mp USING (VALUES (2, 999)) s(id, st) ON mp.id = s.id WHEN MATCHED THEN DELETE")?.results[0] is .Failure(m_del) && m_del.code == "23503"
+        assert s.query(mut e, 11, "MERGE INTO mp USING (VALUES (1, 150)) s(id, st) ON mp.id = s.id WHEN MATCHED THEN UPDATE SET st = s.st")?.results ==
+            [.Command("MERGE 1")]
+        assert s.query(mut e, 12, "SELECT id FROM mc_st ORDER BY id")?.results[0] is .Rows { rows: st_rows, .. } &&
+            st_rows == [[.Some("150")], [.Some("200")]]
+        assert s.query(mut e, 13, "ALTER TABLE mp DROP CONSTRAINT mp_uq")?.results[0] is .Failure(c_err) && c_err.code == "2BP01"
+        assert s.query(mut e, 14, "ALTER TABLE mp DROP CONSTRAINT mp_pkey CASCADE")?.results == [.Command("ALTER TABLE")]
+        let remaining_fks = s.query(mut e, 15, "SELECT conrelid::regclass::text FROM pg_constraint WHERE contype = 'f' AND confrelid = 'mp'::regclass ORDER BY 1")?
+        assert remaining_fks.results[0] is .Rows { rows: fk_rows, .. } && fk_rows == [[.Some("mc_st")], [.Some("mc_uq")]]
+        assert s.query(mut e, 16, "ALTER TABLE mp DROP CONSTRAINT mp_uq CASCADE")?.results == [.Command("ALTER TABLE")]
+        let remaining_fks2 = s.query(mut e, 17, "SELECT conrelid::regclass::text FROM pg_constraint WHERE contype = 'f' AND confrelid = 'mp'::regclass ORDER BY 1")?
+        assert remaining_fks2.results[0] is .Rows { rows: fk_rows2, .. } && fk_rows2 == [[.Some("mc_st")]]
+
+        assert s.query(mut e, 18, "CREATE TABLE rp(id int PRIMARY KEY, code int); CREATE UNIQUE INDEX rp_code ON rp(code); CREATE TABLE rc_pk(id int PRIMARY KEY, pid int REFERENCES rp(id) ON DELETE CASCADE); CREATE TABLE rc_code(id int PRIMARY KEY, code int REFERENCES rp(code) ON UPDATE CASCADE ON DELETE CASCADE); INSERT INTO rp VALUES (1, 10), (2, 20)")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("CREATE TABLE"), .Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        let child = e.manage(19, .Fork { branch: 0, at: .Head, name: [1] })?
+        let cs = Session.new(child)
+        assert s.query(mut e, 20, "INSERT INTO rc_pk VALUES (1, 1), (2, 2); INSERT INTO rc_code VALUES (1, 10), (2, 20)")?.results ==
+            [.Command("INSERT 0 2"), .Command("INSERT 0 2")]
+        assert cs.query(mut e, 21, "UPDATE rp SET code = 11 WHERE id = 1; DELETE FROM rp WHERE id = 2")?.results ==
+            [.Command("UPDATE 1"), .Command("DELETE 1")]
+        let proposal = e.with_comparison(22, .Branch { id: child, at: .Head }, .Branch { id: 0, at: .Head }) { db, readers => stage_review(db, readers, [])? }?
+        proposal.validate()
+        assert proposal.status == "ready" && proposal.actions.len() == 3
     }
 }

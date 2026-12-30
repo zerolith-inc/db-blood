@@ -180,7 +180,7 @@ for witness in 'safe cut retained' 'unsafe cut reacquired' 'cancelled wait clear
     }
 done
 
-for witness in 'keyshare retains pre-commit snapshot' 'conflicting key update aborts rr/s with 40001' 'conflicting update triggers rc epq' 'traversed keyshare blocks follow-up delete'; do
+for witness in 'keyshare retains pre-commit snapshot' 'conflicting key update aborts rr/s with 40001' 'conflicting key update skips row under rc' 'conflicting update triggers rc epq' 'traversed keyshare blocks follow-up delete'; do
     grep -Fxq "\"$witness\"" "$work/TupleLockChain.log" || {
         echo "Missing TupleLockChain witness: $witness" >&2
         exit 1

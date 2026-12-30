@@ -82,19 +82,106 @@ priv fn view_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, fil
     (move rows, count)
 }
 
-priv fn check_views(mut e: transactions.Engine, tx: u64, table: catalog.Table, slot: Option<u64>, cascade: bool, rewrite: bool)
-    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let range = catalog.tables()
-    for entry in e.scan(tx,range.lower,range.upper)? {
-        let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
-        if data.is_empty() { continue }
-        let view = catalog.decode(data)?
-        if !view_depends_on(view, table.name) || (!view.view.starts_with(QUERY_VIEW) && slot is .Some(n) && !view.slots.contains(n)) { continue }
-        if rewrite { fail Diagnostic { code: "0A000" } }
-        if !cascade { fail Diagnostic { code: "2BP01" } }
-        e.reference_lock(tx,entry.key,.TableAccessExclusive)?
-        let _ = drop_table(mut e,tx,view)?
+priv fn json_has_key(node: std.json.Value, target: str) -> bool {
+    match node {
+        .List { items } => {
+            for i in 0..items.len() { if json_has_key(items.get(i), target) { return true } }
+            false
+        },
+        .Object { .. } => {
+            if (try node.get(target)) is .Ok(_) { return true }
+            for key in json_keys(node) {
+                if (try node.get(key)) is .Ok(child) && json_has_key(child, target) { return true }
+            }
+            false
+        },
+        _ => false,
     }
+}
+
+priv fn query_view_uses_column(mut e: transactions.Engine, tx: u64, view: catalog.Table, table: catalog.Table,
+    temporary: bool, slot: u64, rename: str = "")
+    -> bool needs { std.sys.Clock } fails { catalog.Error, transactions.Error } {
+    let pos = for i in 0..table.columns.len() { if attribute_number(table, i) == slot { break i } } else { return true }
+    let col_name = table.columns[pos].name.clone()
+    let (query, sources) = view_query(view)?
+    if (rename.is_empty() && json_has_key(query, "colnames")) || json_has_key(query, "isNatural") { return true }
+    e.use_temporary(tx, false)?
+    let owner = Session.new(0)
+    owner.tx = tx
+    let params = Parameters {}
+    let opened: Option<CatalogData> = try query_data(mut e, owner, query, sources, true, mut params)
+    let .Some(data) = move opened else { return true }
+    let emptied = false
+    for source in sources {
+        if source.temporary != temporary || source.name != table.name { continue }
+        let .Some(descriptor) = data.heaps.remove(source.position) else { return true }
+        let kept: Vec<CatalogColumn> = []
+        for i in 0..descriptor.columns.len() {
+            if i != pos { kept.push(descriptor.columns[i].clone()) }
+        }
+        if !kept.is_empty() {
+            kept[0].missing = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid", col_name.clone()]
+            if !rename.is_empty() { kept[0].missing.push(rename.clone()) }
+        } else { emptied = true }
+        descriptor.columns = move kept
+        data.heaps.insert(source.position, move descriptor)
+    }
+    let output: Option<CatalogRows> = try catalog_select(data, query, [], [], true)
+    let .Some(output) = move output else { return true }
+    if output.columns.len() != view.columns.len() { return true }
+    for i in 0..view.columns.len() {
+        if field_oid(view.columns[i]) != output.columns[i].field.oid { return true }
+    }
+    if emptied {
+        let params2 = Parameters {}
+        let opened2: Option<CatalogData> = try query_data(mut e, owner, query, sources, true, mut params2)
+        let .Some(data2) = move opened2 else { return true }
+        for source in sources {
+            if source.temporary != temporary || source.name != table.name { continue }
+            let .Some(descriptor) = data2.heaps.remove(source.position) else { return true }
+            let missing: Vec<str> = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid", col_name.clone()]
+            if !rename.is_empty() { missing.push(rename.clone()) }
+            descriptor.columns = [.{ field: .{ name: "", oid: 0 }, missing }]
+            data2.heaps.insert(source.position, move descriptor)
+        }
+        let check2: Option<CatalogRows> = try catalog_select(data2, query, [], [], true)
+        if check2.is_none() { return true }
+    }
+    false
+}
+
+priv fn check_views(mut e: transactions.Engine, s: Session, table: catalog.Table, temporary: bool,
+    slot: Option<u64>, cascade: bool, rewrite: bool, rename: str = "")
+    needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let range = catalog.tables()
+    let spaces: Vec<bool> = if temporary { [true] } else { [false, true] }
+    for view_temp in spaces {
+        e.use_temporary(tx, view_temp)?
+        for entry in e.scan(tx, range.lower, range.upper)? {
+            let .Some(data) = entry.value else { e.use_temporary(tx, temporary)?; fail catalog.Error.Corrupt }
+            if data.is_empty() { continue }
+            let view = catalog.decode(data)?
+            if !view_depends_on(view, table.name, temporary) { continue }
+            if !view.view.starts_with(QUERY_VIEW) {
+                if !rename.is_empty() || (slot is .Some(n) && !view.slots.contains(n)) { continue }
+            } else if slot is .Some(n) {
+                let used = query_view_uses_column(mut e, tx, view, table, temporary, n, rename)?
+                e.use_temporary(tx, view_temp)?
+                if !used { continue }
+            }
+            if rewrite { e.use_temporary(tx, temporary)?; fail Diagnostic { code: "0A000" } }
+            if !cascade { e.use_temporary(tx, temporary)?; fail Diagnostic { code: "2BP01" } }
+            if in_use(s, view.name, view_temp) { e.use_temporary(tx, temporary)?; fail Diagnostic { code: "55006" } }
+            check_views(mut e, s, view, view_temp, .None, cascade, false, "")?
+            e.use_temporary(tx, view_temp)?
+            if !view_temp { e.reference_lock(tx, entry.key, .TableAccessExclusive)? }
+            else { put(mut e, tx, catalog.temporary_action(view.name)?, .None)? }
+            let _ = drop_table(mut e, tx, view)?
+        }
+    }
+    e.use_temporary(tx, temporary)?
 }
 
 // Storage relation names have at most one unescaped dot. Store a parsed
@@ -176,16 +263,16 @@ priv fn rename_view_sources(view: str, renamed: Map<str, str>) -> str fails { ca
     "$QUERY_VIEW${std.json.encode(array(move updated))}"
 }
 
-priv fn view_depends_on(table: catalog.Table, name: str) -> bool {
-    if !table.view.starts_with(QUERY_VIEW) { return table.view == name }
+priv fn view_depends_on(table: catalog.Table, name: str, temporary: bool = false) -> bool {
+    if !table.view.starts_with(QUERY_VIEW) { return !temporary && table.view == name }
     let .Ok((_, sources)) = try view_query(table) else { return false }
-    for source in sources { if source.name == name { return true } }
+    for source in sources { if source.temporary == temporary && source.name == name { return true } }
     false
 }
 
-priv fn view_depends_any(table: catalog.Table, names: [str]) -> bool {
+priv fn view_depends_any(table: catalog.Table, names: [str], temporary: bool = false) -> bool {
     if table.view.is_empty() { return false }
-    for name in names { if view_depends_on(table, name) { return true } }
+    for name in names { if view_depends_on(table, name, temporary) { return true } }
     false
 }
 

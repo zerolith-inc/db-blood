@@ -82,6 +82,60 @@ priv fn is_referenced(mut e: transactions.Engine, tx: u64, name: str) -> bool fa
     !referencing_tables(mut e, tx, name)?.is_empty()
 }
 
+priv fn column_is_referenced(mut e: transactions.Engine, tx: u64, table: catalog.Table, col_name: str)
+    -> bool fails { catalog.Error, transactions.Error, branches.Error } {
+    if e.get(tx, catalog.referenced(table.name)?)?.is_none() { return false }
+    for child in referencing_tables(mut e, tx, table.name)? {
+        if child.reference is .Some(fk) && (fk.target == col_name || fk.targets.contains(col_name)) { return true }
+    }
+    false
+}
+
+// Release or reject foreign keys backed by a specific primary or unique index.
+// Sibling foreign keys backed by other unique indexes on the same parent survive.
+priv fn release_index_dependents(mut e: transactions.Engine, s: Session, table: catalog.Table,
+    primary: bool, index_name: str, constraint_name: str, cascade: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let children = referencing_tables(mut e, tx, table.name)?
+    let remaining_refs = false
+    for child in children {
+        let .Some(fk) = child.reference else { continue }
+        let first = column(table, fk.target, 0)?
+        let tail = key_tail(table, first, fk.targets)?
+        let chosen = reference_index(mut e, tx, table, first, tail)?
+        if chosen.primary != primary || (!primary && chosen.index.name != index_name) {
+            remaining_refs = true
+            continue
+        }
+        if !cascade {
+            let label = if constraint_name.is_empty() {
+                "index ${local_name(index_name)}"
+            } else {
+                "constraint $constraint_name on table ${local_name(table.name)}"
+            }
+            fail Diagnostic {
+                code: "2BP01",
+                message: "cannot drop $label because other objects depend on it",
+                detail: "constraint ${fk.name} on table ${local_name(child.name)} depends on index ${local_name(index_name)}",
+                hint: "Use DROP ... CASCADE to drop the dependent objects too.",
+            }
+        }
+        if in_use(s, child.name, false) { fail Diagnostic { code: "55006" } }
+        check_pending_references(s, child.name)?
+        let child_key = catalog.table_key(child.name)?
+        e.reference_lock(tx, child_key, .TableAccessExclusive)?
+        let .Some(current) = e.reference_value(tx, child_key)? else { continue }
+        if current.is_empty() { continue }
+        let latest = catalog.decode(current)?
+        latest.reference = .None
+        put(mut e, tx, child_key, .Some(catalog.encode(latest)?))?
+    }
+    if !remaining_refs && e.get(tx, catalog.referenced(table.name)?)?.is_some() {
+        put(mut e, tx, catalog.referenced(table.name)?, .None)?
+    }
+}
+
 // Every other table whose foreign key names this one.
 priv fn referencing_tables(mut e: transactions.Engine, tx: u64, name: str) -> Vec<catalog.Table>
     fails { catalog.Error, transactions.Error, branches.Error } {

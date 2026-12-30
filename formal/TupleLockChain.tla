@@ -175,10 +175,10 @@ ConflictingUpdateResolution ==
     /\ (lSnapBeforeCommit /\ wState = "committed" /\ ChainConflicts(mode, <<1, 1>>, head) /\ level \in {"RR", "S"})
        => lState \notin {"locked", "committed", "done_empty"}
     /\ (lSnapBeforeCommit /\ wState = "committed" /\ mode = "Update" /\ head = <<1, 2>> /\ level = "RC" /\
-        lState \in {"locked", "committed"})
-       => lObserved = <<1, 2>>
+        lState \in {"locked", "committed", "done_empty", "aborted_40001"})
+       => (lState \in {"locked", "committed"} /\ lObserved = <<1, 2>>)
     /\ (lSnapBeforeCommit /\ wState = "committed" /\ (head = <<>> \/ head[1] # 1) /\ level = "RC" /\
-        lState \in {"locked", "committed", "done_empty"})
+        lState \in {"locked", "committed", "done_empty", "aborted_40001"})
        => (lState = "done_empty" /\ lObserved = <<>>)
 
 AbortedWriterRestoresOriginal ==
@@ -196,6 +196,9 @@ Cases ==
     /\ (Done /\ lSnapBeforeCommit /\ mode = "KeyShare" /\ wState = "committed" /\
         head = <<2, 1>> /\ level = "S" /\ lState = "aborted_40001")
        => PrintT("conflicting key update aborts rr/s with 40001")
+    /\ (Done /\ lSnapBeforeCommit /\ mode = "KeyShare" /\ wState = "committed" /\
+        head = <<2, 1>> /\ level = "RC" /\ lState = "done_empty" /\ lObserved = <<>>)
+       => PrintT("conflicting key update skips row under rc")
     /\ (Done /\ lSnapBeforeCommit /\ mode = "Update" /\ wState = "committed" /\
         head = <<1, 2>> /\ level = "RC" /\ lState = "committed" /\ lObserved = <<1, 2>>)
        => PrintT("conflicting update triggers rc epq")
