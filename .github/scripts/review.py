@@ -65,20 +65,32 @@ TOOLING_RULES = {
 }
 
 
+PROTECTED_REVIEW_SUFFIXES = frozenset({
+    ".blood", ".c", ".h", ".k", ".nix", ".rs",
+    ".tla", ".cfg", ".lean", ".als", ".smt2",
+})
+TOOLING_FORMAL_PATHS = frozenset({
+    "formal/perf_scaling.py",
+    "formal/test_perf_scaling.py",
+    "formal/perf_fuzz.py",
+    "formal/test_perf_fuzz.py",
+})
+
+
 def is_tooling_only_path(path):
     if not path or path != path.strip():
         return False
     p = Path(path)
     parts = p.parts
-    if not parts:
+    if not parts or p.suffix in PROTECTED_REVIEW_SUFFIXES:
         return False
-    if path in (".ael/ael.pins", ".gitattributes", ".gitignore"):
+    if path in (".ael/ael.pins", ".gitattributes", ".gitignore") or path in TOOLING_FORMAL_PATHS:
         return True
     if parts[0] in (".github", ".agents", ".githooks", "tools"):
         return True
     if p.suffix == ".md" and (len(parts) == 1 or parts[0] == "docs"):
         return True
-    if parts[0] == "formal" and p.suffix == ".py":
+    if parts[:2] == ("formal", "postgres") and p.suffix == ".py":
         return True
     return False
 

@@ -221,6 +221,7 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual(payload, expected)
                 self.assertIn("combined milestone", instructions)
                 self.assertEqual("incremental patch" in instructions, expected is incremental)
+                self.assertEqual("Only raise a new block" in instructions, expected is incremental)
                 self.assertIn("unresolved blockers", instructions)
 
     def test_oversized_required_evidence_still_stops_review(self):
@@ -275,6 +276,7 @@ class ReviewTest(unittest.TestCase):
         is_tooling_only = review["is_tooling_only"]
         self.assertTrue(is_tooling_only([".github/scripts/review.py", ".ael/ael.pins"]))
         self.assertTrue(is_tooling_only(["tools/evidence", "formal/postgres/harness/sql.py", "docs/preflight.md"]))
+        self.assertTrue(is_tooling_only(["formal/perf_fuzz.py", "formal/test_perf_scaling.py"]))
         self.assertTrue(is_tooling_only([".agents/skills/db-design/SKILL.md", "README.md"]))
         for engine_files in (
             [],
@@ -283,6 +285,10 @@ class ReviewTest(unittest.TestCase):
             ["pkg/executor/sql.blood", ".github/scripts/review.py"],
             ["main.blood"],
             [".ael/phase1.k"],
+            ["tools/build.nix"],
+            ["tools/probe.c"],
+            [".github/scripts/helper.c"],
+            ["formal/wake.py"],
             ["formal/Replay.tla"],
             ["formal/BranchScope.lean"],
             ["formal/admission_send.c"],
