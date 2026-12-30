@@ -1,0 +1,285 @@
+namespace executor
+
+// SQL PREPARE shares the same OID vector as protocol Parse. An explicit
+// unknown leaves the slot open until the expression supplies a type.
+priv fn sql_parameters(types: [(str,i32)]) -> Parameters fails { Diagnostic } {
+    let params = Parameters { sql_plan: true, enabled: true }
+    if types.is_empty() { return params }
+    let builtin = catalog_types()
+    for (name,position) in types {
+        let .Ok(.Some(id)) = try type_identity(builtin,name) else {
+            fail Diagnostic { code: "42704", message: "type \"$name\" does not exist", position }
+        }
+        let oid = std.num.parse_u64(id) ?? fail Diagnostic { code: "XX000" }
+        params.types.push(if oid == 705 { 0 } else { oid.to_u32() })
+    }
+    params
+}
+
+priv fn regtypes(types: [CatalogType], oids: [u32]) -> str {
+    let labels: Vec<str> = []
+    for oid in oids { labels.push(quoted_element(type_display(types, "$oid") ?? "$oid")) }
+    "{${std.text.join(labels,",")}}"
+}
+
+priv fn prepared_row(name: str, plan: Prepared, types: [CatalogType], zone: str) -> Vec<Option<str>> fails { Diagnostic } {
+    let results: Option<str> = .None
+    if output_fields(plan.description) is .Some(fields) {
+        let oids: Vec<u32> = []
+        for field in fields { oids.push(field.oid.to_u32()) }
+        results = .Some(regtypes(types,oids))
+    }
+    let time = plan.prepared_us ?? (plan.batch.params.runtime.wall_ns / 1000)
+    let custom = plan.custom_plans + plan.batch.params.history.samples
+    [.Some(name.clone()), .Some(plan.batch.sql.clone()), .Some(stamp_text(time,1184,zone)?),
+        .Some(regtypes(types,plan.batch.params.types)), results, .Some(pg_bool(plan.prepared_us.is_some())),
+        .Some("${plan.generic_plans}"), .Some("$custom")]
+}
+
+// A parameterless statement always uses its generic plan. Constant
+// projections have no value-dependent scan costs, so the generic plan
+// wins once PostgreSQL has sampled five custom executions.
+priv fn count_sql_plan(mut plan: Prepared) {
+    let constant = plan.batch.statements[0].statement is .Catalog(q) && (try q.get("fromClause")) is .Err(_) &&
+        (try q.get("whereClause")) is .Err(_) && (try q.get("larg")) is .Err(_)
+    if plan.batch.params.types.is_empty() || (constant && plan.custom_plans >= 5) { plan.generic_plans += 1 }
+    else { plan.custom_plans += 1 }
+}
+
+// Resolve comparison operands against the same bound descriptors used by
+// catalog_expr. In particular, name and stored scalar types have their own
+// OIDs even when their underlying key representation is text.
+priv fn comparison_parameters(node: std.json.Value, columns: [CatalogColumn], mut params: Parameters)
+    fails { NotFound, Diagnostic } {
+    if (try node.get("BoolExpr")) is .Ok(group) {
+        let args = group.get("args")?
+        for i in 0..args.len() { comparison_parameters(args.at(i)?, columns, mut params)? }
+    } else if (try node.get("TypeCast")) is .Ok(cast) && (try cast.get("arg")?.get("ParamRef")) is .Ok(param) {
+        let ty = cast.get("typeName")?
+        if (try ty.get("arrayBounds")) is .Ok(_) { return }
+        let name = catalog_name(ty.get("names")?)?
+        if (try type_oid_named(name)) is .Ok(oid) {
+            let n = param.get("number")?.as_u64() ?? fail NotFound {}
+            let _ = infer_parameter(mut params,n,oid.to_u32(),parser.value_location(param))?
+        }
+    } else if (try node.get("A_Expr")) is .Ok(op) && attribute(op,"kind")? == "AEXPR_OP" {
+        let operator = catalog_name(op.get("name")?)?
+        match operator { "=" | "<>" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" => {}, _ => return }
+        for (left,right) in [("lexpr","rexpr"), ("rexpr","lexpr")] {
+            let .Ok(arg) = try op.get(right) else { continue }
+            if (try arg.get("ParamRef")) is .Ok(param) {
+                let n = param.get("number")?.as_u64() ?? fail NotFound {}
+                if n > 0 && n <= params.types.len() && params.types[n-1] != 0 { continue }
+                let oid = if !columns.is_empty() && (try op.get(left)?.get("ColumnRef")) is .Ok(col) {
+                    catalog_column(columns,col)?.field.oid
+                } else if (try op.get(left)?.get("A_Const")) is .Ok(value) {
+                    catalog_literal(value)?.field.oid
+                } else { continue }
+                if oid != 705 { let _ = infer_parameter(mut params,n,oid.to_u32(),parser.value_location(param))? }
+            } else { comparison_parameters(arg,columns,mut params)? }
+        }
+    }
+}
+
+priv fn infer_query_parameters(query: std.json.Value, data: CatalogData, mut params: Parameters)
+    fails { NotFound, Diagnostic } {
+    let columns: Vec<CatalogColumn> = []
+    if (try query.get("fromClause")) is .Ok(from) && from.len() == 1 &&
+        (try from.at(0)?.get("RangeVar")) is .Ok(var) &&
+        data.heaps.get_view(parser.value_location(var)) is .Some(heap) {
+        let aliases: Set<str> = Set.new()
+        let range = named_source(.{ columns: heap.columns.clone() },var,mut aliases)?
+        columns = move range.columns
+    }
+    if (try query.get("whereClause")) is .Ok(clause) { comparison_parameters(clause,columns,mut params)? }
+    // A bare unknown output is resolved as text only after WHERE has
+    // supplied types for references to the same parameters.
+    if (try query.get("targetList")) is .Ok(targets) {
+        for i in 0..targets.len() {
+            let value = targets.at(i)?.get("ResTarget")?.get("val")?
+            comparison_parameters(value,columns,mut params)?
+            if (try value.get("ParamRef")) is .Ok(param) {
+                let n = param.get("number")?.as_u64() ?? fail NotFound {}
+                let _ = infer_parameter(mut params,n,25,parser.value_location(param))?
+            }
+        }
+    }
+}
+
+priv fn sql_arguments(s: Session, id: str, prepared: Prepared, args: [parser.Literal], at: parser.Locations) -> Parameters fails { Diagnostic } {
+    let plan = prepared.batch.params
+    let catalog_plan = !prepared.batch.statements.is_empty() && prepared.batch.statements[0].statement is .Catalog(_)
+    if plan.types.len() != args.len {
+        fail Diagnostic { code: "42601", message: "wrong number of parameters for prepared statement \"$id\"",
+            detail: "Expected ${plan.types.len()} parameters but got ${args.len}." }
+    }
+    let params = Parameters { sql_plan: true, enabled: true, types: plan.types.clone(), casts: plan.casts.clone(),
+        role: current_user(s), runtime: s.runtime.clone(), time_zone: session_zone(s), date_style: date_style(s), interval_style: s.interval_style() }
+    for i in 0..args.len {
+        let position = if !at.values.is_empty() && i < at.values[0].len() { at.values[0][i] } else { 0 }
+        if args[i] is .Parameter(n) { fail Diagnostic { code: "42P02", message: "there is no parameter $$$n", position } }
+        let expected = plan.types[i].to_u64()
+        let (actual,text) = typed_operand(args[i],mut params,expected,position,0)?
+        if !assignable(actual,expected) && !(expected == 26 && catalog_integer(actual)) {
+            let types = catalog_types()
+            let source = type_display(types,"$actual") ?? "$actual"
+            let target = type_display(types,"$expected") ?? "$expected"
+            fail Diagnostic { code: "42804", position, hint: "You will need to rewrite or cast the expression.",
+                message: "parameter $$${i+1} of type $source cannot be coerced to the expected type $target" }
+        }
+        if text is .Some(raw) {
+            let converted = typed_text(actual,raw,expected,params.time_zone,position,params.date_style,params.interval_style)?
+            let value: keys.Value = match expected {
+                20 | 21 | 23 => coerce(if expected == 20 { .Bigint } else { .Int4 },.String(converted))?,
+                17 => if catalog_plan { .Text(converted) } else { bytea_input(converted,position)? },
+                26 => .Bigint(std.num.parse_i64(converted) ?? fail Diagnostic { code: "22003" }),
+                _ => .Text(converted),
+            }
+            params.values.push(move value)
+        } else { params.values.push(.Null) }
+    }
+    params
+}
+
+// The write executor resolves ordinary key kinds first. Recover the SQL
+// type for inferred assignments whose column uses a shared key kind.
+priv fn assignment_type(mut types: Vec<u32>, declared: [u32], value: parser.Literal, field: catalog.Field) {
+    if value is .Parameter(n) && n > 0 && n <= types.len() && (n > declared.len || declared[n-1] == 0) &&
+        types[n-1] == type_oid(field.kind) { types[n-1] = field_oid(field).to_u32() }
+}
+
+priv fn dml_types(mut params: Parameters, declared: [u32], statement: parser.Statement) fails { Diagnostic } {
+    let target = match statement {
+        .Insert { table, .. } | .Update { table, .. } | .Delete { table, .. } | .Select { table, .. } => table.clone(),
+        _ => return,
+    }
+    for (_,table) in params.decoded.tables.values_view() {
+        if local_name(table.name) != target { continue }
+        if statement is .Update { predicate: .Some(pred), .. } | .Delete { predicate: .Some(pred), .. } | .Select { predicate: .Some(pred), .. } {
+            if (try column(table,pred.column,0)) is .Ok(pos) { assignment_type(mut params.types,declared,pred.value,table.columns[pos]) }
+        }
+        match statement {
+            .Update { column: name, value, extra, .. } => {
+                assignment_type(mut params.types,declared,value,table.columns[column(table,name,0)?])
+                for (field,arg,_,_) in extra { assignment_type(mut params.types,declared,arg,table.columns[column(table,field,0)?]) }
+            },
+            .Insert { targets, rows, .. } => {
+                for row in rows {
+                    for i in 0..row.len() {
+                        let pos = if targets.is_empty() { i } else { column(table,targets[i].0,0)? }
+                        assignment_type(mut params.types,declared,row[i],table.columns[pos])
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn prepare_sql(mut e: transactions.Engine, s: Session, now: u64, id: str, query: std.json.Value,
+    at: parser.Locations, sql: str, mut results: Vec<Output>) -> Prepared
+    needs { Pglz, std.sys.Fs, std.sys.Clock, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    if s.prepared.contains(id) { fail Diagnostic { code: "42P05", message: "prepared statement \"$id\" already exists" } }
+    let params = sql_parameters(at.prepare_types)?
+    let plan = if (try query.get("lockingClause")) is .Ok(_) {
+        parser.prepared_lock(query) ?? fail Diagnostic { code: "0A000" }
+    } else if (try query.get("InsertStmt")) is .Ok(_) || (try query.get("UpdateStmt")) is .Ok(_) || (try query.get("DeleteStmt")) is .Ok(_) {
+        parser.modifying_statement(query) ?? fail Diagnostic { code: "0A000" }
+    } else { parser.Located { statement: .Catalog(query.clone()), at: at.clone() } }
+    let binding = Binding.Deferred
+    let fetch = Fetch {}
+    let dependencies: Vec<(str,Vec<u8>)> = []
+    let description = if plan.statement is .Catalog(_) {
+        let .Some(sources) = read_sources(mut e,s,query,.Parse,mut binding)? else { fail transactions.Error.Waiting }
+        e.start_at(s.tx,now)?
+        let output = catalog_query(mut e,s,query,sources,true,mut params,mut fetch)?
+        for source in sources {
+            if source.temporary { continue }
+            let definition = e.get(s.tx,catalog.table_key(source.name)?)? ?? fail Diagnostic { code: "42P01" }
+            dependencies.push((source.name.clone(),definition))
+        }
+        e.end_statement(s.tx)?
+        output
+    } else {
+        let temporary = false
+        let started = false
+        let refs = References {}
+        let declared = params.types.clone()
+        params.casts = plan.at.casts.clone()
+        let .Some(output) = execute_one(mut e,s,now,plan.statement,plan.at,.None,.Parse,"",
+            mut binding,mut temporary,mut params,mut fetch,mut started,mut refs,mut results)? else { fail transactions.Error.Waiting }
+        dml_types(mut params,declared,plan.statement)?
+        output
+    }
+    if params.types.contains(0) || !params.sparse.is_empty() { fail Diagnostic { code: "42P18" } }
+    params.decoded = .{}
+    let batch = Pending { statement: id.clone(), params, statements: [plan], sql: sql.clone(), at: 0, path: .None, phase: .Parse }
+    .{ batch, description, dependencies, path: search_path(s), prepared_us: .Some(s.runtime.wall_ns / 1000) }
+}
+
+priv fn execute_sql(mut e: transactions.Engine, s: Session, now: u64, prepared: Prepared, into: Option<std.json.Value>,
+    mut params: Parameters, mut batch: Pending, mut started: bool, mut refs: References, mut results: Vec<Output>)
+    -> Option<Output> needs { Pglz, std.sys.Fs, std.sys.Clock, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    if prepared.batch.statements.len() != 1 { fail Diagnostic { code: "0A000" } }
+    let plan = prepared.batch.statements[0]
+    let describing = analyzing(batch.phase)
+    let locking = plan.at.update_lock.is_some()
+    let rights = statement_rights(plan.statement,locking)
+    if s.credential.is_some() && (s.rights & rights) != rights { fail Diagnostic { code: "42501" } }
+    if into is .Some(target) {
+        let .Catalog(query) = plan.statement else { fail Diagnostic { code: "42809", message: "prepared statement is not a SELECT" } }
+        if s.credential.is_some() {
+            let (_,_,temporary,_,_) = into_target(target) ?? fail Diagnostic { code: "0A000" }
+            let required = branches.WRITE | if temporary { 0 } else { branches.SCHEMA }
+            if (s.rights & required) != required { fail Diagnostic { code: "42501" } }
+        }
+        return select_into(mut e,s,now,query,target,batch.phase,batch.portal,mut batch.binding,mut params,mut batch.fetch)?
+    }
+    let result = if plan.statement is .Catalog(query) {
+        let binding = Binding.Deferred
+        let .Some(sources) = read_sources(mut e,s,query,.Simple,mut binding,prepared.dependencies)? else { return .None }
+        e.start_at(s.tx, now)?
+        if prepared.path == search_path(s) && sources.len() == prepared.dependencies.len() {
+            let valid = for (name,bytes) in prepared.dependencies {
+                if e.get(s.tx,catalog.table_key(name)?)? != .Some(bytes.clone()) { break false }
+            } else { true }
+            if valid { for j in 0..sources.len() { sources[j].name = prepared.dependencies[j].0.clone() } }
+        }
+        let output = catalog_query(mut e,s,query,sources,describing,mut params,mut batch.fetch,Map.new(),batch.path is .Some(.Heap))?
+        e.end_statement(s.tx)?
+        output
+    } else if describing {
+        let binding = Binding.Deferred
+        let temp = false
+        let fetch = Fetch {}
+        let .Some(output) = execute_one(mut e,s,now,plan.statement,plan.at,.None,.Parse,"",
+            mut binding,mut temp,mut params,mut fetch,mut started,mut refs,mut results)? else { return .None }
+        output
+    } else {
+        if (s.read_only || s.target is .Historical(_, _)) && (rights & branches.WRITE) != 0 &&
+            !private_dml(e,s,plan.statement,.Simple,false)? {
+            if locking { fail read_only_lock(plan.at) }
+            fail Diagnostic { code: "25006" }
+        }
+        let phase = if batch.phase == .Execute && batch.fetch.lock_initialized { Phase.Execute } else { Phase.Simple }
+        let portal = if batch.phase == .Execute { batch.portal.clone() } else { "" }
+        let .Some(output) = execute_one(mut e,s,now,plan.statement,plan.at,.None,phase,portal,
+            mut batch.binding,mut batch.temporary,mut params,mut batch.fetch,mut started,mut refs,mut results)? else { return .None }
+        output
+    }
+    if !(prepared.description is .Empty && result is .Command(_)) && !same_result(prepared.description,result) {
+        fail Diagnostic { code: "0A000", message: "cached plan must not change result type" }
+    }
+    if batch.phase == .Execute && s.portals.get_view(batch.portal) is .Some(portal) {
+        if output_fields(portal.description) is .Some(expected) {
+            if !compatible_portal_fields(expected, result) { fail Diagnostic { code: "42804" } }
+        } else if result is .Rows { tag, .. } | .TypedRows { tag, .. } {
+            if batch.fetch.lock_has_more { e.close_portal(s.tx,batch.portal)? }
+            batch.fetch = .{}
+            result = .Command(tag.clone())
+        }
+    }
+    .Some(result)
+}

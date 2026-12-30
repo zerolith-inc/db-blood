@@ -61,10 +61,38 @@ pub fn Engine.rollback_locks(mut e: Engine, id: u64, mark: u64) fails { Error } 
     if !e.active[i].temp.selected { e.manager.rollback(id, mark) }
 }
 
+pub fn Engine.changed_since_snapshot(e: Engine, id: u64, key: Vec<u8>) -> bool fails { Error, branches.Error } {
+    let tx = e.active[require_state(e, id, true)?]
+    !tx.temp.selected && last_edit(tx.edits, key, tx.edits.entries.len()).is_none() &&
+        e.db.changed_admitted(tx.access, tx.reader, key, successor(key), std.BTreeSet.new())?
+}
+
+// A speculative index probe is released immediately, including the
+// provisional grant that resume_write obtains before replaying the scan.
+pub fn Engine.probe_unique(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error, branches.Error } {
+    let mark = e.lock_mark(id)?
+    let .Locked(found) = e.lock(id, key, .Wait, .KeyShare, true)? else {
+        e.active[index(e, id)?].probe_wait = true
+        fail Error.Waiting
+    }
+    e.rollback_locks(id, mark)?
+    found
+}
+
+pub fn Engine.conflict_read(mut e: Engine, id: u64, key: Vec<u8>, heap: Vec<u8>) fails { Error, branches.Error } {
+    let i = require_state(e, id, true)?
+    if !fixed(e.active[i].level) || e.active[i].temp.selected { return }
+    if e.changed_since_snapshot(id, key)? || e.changed_since_snapshot(id, heap)? {
+        e.reject(id)?
+        fail .Serialization
+    }
+    if e.active[i].level is .Serializable { serial_point_read(mut e, i, heap.clone())? }
+}
+
 // A waiter resumes with the same key. The executor evaluates the
 // predicate and update expression on the returned row, never on the
 // candidate read before a wait. Ordinary scans keep their original cut.
-pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy, mode: locks.Mode = .Update)
+pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy, mode: locks.Mode = .Update, live: bool = false)
     -> Row fails { Error, branches.Error } {
     let i = index(e, id)?
     if e.active[i].failed { fail .Failed }
@@ -81,12 +109,13 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy, m
         return .Locked(temporary_value(view, key, view.edits.entries.len()))
     }
     match acquire_row(mut e, i, key, mode, policy)? {
-        .Waiting => return .Waiting,
+        .Waiting => { e.active[i].live_wait = live; return .Waiting },
         .Skipped => return .Skipped,
         _ => {},
     }
     let access = e.active[i].access
-    if fixed(e.active[i].level) && e.db.changed_admitted(access, e.active[i].reader, key, successor(key), std.BTreeSet.new())? {
+    if live && mode is .Update && e.active[i].level is .Serializable { check_serial_write(mut e, i, key)? }
+    if !live && fixed(e.active[i].level) && e.db.changed_admitted(access, e.active[i].reader, key, successor(key), std.BTreeSet.new())? {
         e.reject(id)?
         fail .Serialization
     }
@@ -95,7 +124,7 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy, m
         return .Locked(e.active[i].edits.entries[pos].value.clone())
     }
     // The observation outlives a lock released by ROLLBACK TO.
-    if e.active[i].level is .Serializable {
+    if !live && e.active[i].level is .Serializable {
         serial_point_read(mut e, i, key.clone())?
     }
     .Locked(e.db.read_admitted(access, key)?)
@@ -219,15 +248,20 @@ priv fn resume_access(mut e: Engine, i: u64) needs { std.sys.Fs, commit.Events }
 pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
     observe_counters(mut e)?
     let i = index(e, id)?
-    if e.active[i].executing && e.active[i].blocked_by != 0 {
+    if e.active[i].executing && e.active[i].advisory_wait.is_some() {
         resume_access(mut e, i)?
-        return true
+        e.active[i].advisory_wait = .None
+    } else {
+        let .Some((key, mode)) = e.active[i].waiting.clone() else { return false }
+        resume_access(mut e, i)?
+        let mark = e.manager.mark(id)
+        if !(mode is .Update) || e.active[i].live_wait {
+            if acquire_row(mut e, i, key, mode, .Wait)? is .Waiting { fail Error.Waiting }
+        } else if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
+        if e.active[i].probe_wait { e.manager.rollback(id, mark) }
+        e.active[i].probe_wait = false
+        e.active[i].live_wait = false
     }
-    let .Some((key, mode)) = e.active[i].waiting.clone() else { return false }
-    resume_access(mut e, i)?
-    if !(mode is .Update) {
-        if acquire_row(mut e, i, key, mode, .Wait)? is .Waiting { fail Error.Waiting }
-    } else if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
     let prior = e.active[i].prior_edits
     truncate_edits(mut e.active[i].edits, prior)
     let keep = e.active[i].created_serials.len()

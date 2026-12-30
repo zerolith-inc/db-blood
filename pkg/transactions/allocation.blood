@@ -5,12 +5,12 @@ namespace transactions
 // allocations are already durable when the owning statement finishes.
 @derive(Copy, Eq)
 priv enum Allocation { Locator, Private(u64), Shared }
-priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64 = 0 }
+priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64 = 0, recheck: bool = false }
 
 priv fn index_range(mut tx: Transaction, pos: u64) {
     let r = tx.ranges[pos]
     tx.counters.insert(r.key.clone(), pos)
-    tx.reservations.insert((r.key.clone(), r.slot), pos)
+    tx.reservations.insert((r.key.clone(), r.slot, r.recheck), pos)
 }
 
 priv fn high_water(db: branches.Database, access: branches.Access, key: Vec<u8>) -> u64 fails { branches.Error } {
@@ -21,14 +21,14 @@ priv fn high_water(db: branches.Database, access: branches.Access, key: Vec<u8>)
     value
 }
 
-pub fn Engine.reserve_range(mut e: Engine, id: u64, key: Vec<u8>, count: u64)
+pub fn Engine.reserve_range(mut e: Engine, id: u64, key: Vec<u8>, count: u64, sql_heap: bool = false)
     -> Option<u64> fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
     if e.active[i].temp.selected { return reserve_private(mut e.active[i].temp, key, count)? }
-    reserve_bounded(mut e, i, key, count, std.u64.MAX, .Locator)?
+    reserve_bounded(mut e, i, key, count, std.u64.MAX, .Locator, 0, sql_heap)?
 }
 
-priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: u64, kind: Allocation, slot: u64 = 0)
+priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: u64, kind: Allocation, slot: u64, sql_heap: bool = false, recheck: bool = false)
     -> Option<u64> fails { Error, branches.Error } {
     let id = e.active[i].id
     if count == 0 { fail Error.Invalid }
@@ -42,15 +42,16 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
     if last_edit(e.active[i].edits, key, e.active[i].edits.entries.len()).is_some() { fail Error.Invalid }
     // A shared allocation follows the live counter even after a wait.
     // Share excludes direct writers without adding a snapshot dependency.
-    if kind is .Locator && e.active[i].level is .Serializable {
-        // Private rows must still serialize with the locator observation.
+    // Raw KV clients can observe the locator itself. SQL inserts only use
+    // it to address a fresh row and serialize on logical keys instead.
+    if kind is .Locator && !sql_heap && e.active[i].level is .Serializable {
         if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
         e.active[i].locked = .None
     } else if acquire_row(mut e, i, key, .Share, .Wait)? is .Waiting { fail Error.Waiting }
     let tx = e.active[i]
     if tx.counters.lookup(key) is .Some(j) && j >= tx.prior_ranges {
         if tx.ranges[j].kind != kind { fail Error.Invalid }
-        if tx.reservations.lookup((key.clone(), slot)) is .Some(pos) && pos >= tx.prior_ranges {
+        if tx.reservations.lookup((key.clone(), slot, recheck)) is .Some(pos) && pos >= tx.prior_ranges {
             let r = tx.ranges[pos]
             if r.end - r.start != count || r.end > limit { fail Error.Invalid }
             return .Some(r.start)
@@ -71,7 +72,7 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
     if start > limit || count > limit - start { return .None }
     if !(kind is .Shared) && e.active[i].level is .Serializable { check_serial_write(mut e, i, key)? }
     let pos = e.active[i].ranges.len()
-    e.active[i].ranges.push(.{ key: key.clone(), start, end: start + count, kind, slot })
+    e.active[i].ranges.push(.{ key: key.clone(), start, end: start + count, kind, slot, recheck })
     index_range(mut e.active[i], pos)
     .Some(start)
 }
@@ -115,7 +116,7 @@ pub fn Engine.create_serial(mut e: Engine, id: u64, key: Vec<u8>) fails { Error 
 
 // The immutable relation identity is written only by CREATE. A private
 // ALTER of an existing table must still advance its public sequence.
-pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key: Vec<u8>, slot: u64, limit: u64 = 2147483647u64)
+pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key: Vec<u8>, slot: u64, limit: u64 = 2147483647u64, recheck: bool = false)
     -> Option<i64> needs { std.sys.Fs, commit.Events }
     fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     let i = require_state(e, id, true)?
@@ -147,8 +148,8 @@ pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key:
         } else { Option.None }
     }
     let start: Option<u64> = if created is .Some(creation) {
-        reserve_bounded(mut e, i, key, 1, limit, .Private(creation), slot)?
-    } else { e.reserve_shared(id, now, key, 1, limit, slot)? }
+        reserve_bounded(mut e, i, key, 1, limit, .Private(creation), slot, false, recheck)?
+    } else { e.reserve_shared(id, now, key, 1, limit, slot, recheck)? }
     let .Some(n) = start else { return .None }
     .Some((n + 1).to_i64())
 }
@@ -216,7 +217,7 @@ priv fn observe_counters(mut e: Engine) needs { std.sys.Fs, commit.Events } fail
     }
 }
 
-pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, count: u64, limit: u64, slot: u64 = 0)
+pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, count: u64, limit: u64, slot: u64 = 0, recheck: bool = false)
     -> Option<u64> needs { std.sys.Fs, commit.Events }
     fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     if e.pending.owner != 0 && (e.pending.owner != id || e.pending.now != now) { flush_counters(mut e)? }
@@ -227,7 +228,7 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
         fail err
     }
     let replayed = if e.active[i].counters.lookup(key) is .Some(j) && j >= e.active[i].prior_ranges {
-        e.active[i].reservations.lookup((key.clone(), slot)) is .Some(pos) && pos >= e.active[i].prior_ranges
+        e.active[i].reservations.lookup((key.clone(), slot, recheck)) is .Some(pos) && pos >= e.active[i].prior_ranges
     } else { false }
     let key_exempt = if replayed || (e.pending.owner == id && e.pending.ends.contains(key)) { e.pending.exempt }
         else {
@@ -242,7 +243,7 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
         i = require_state(e, id, true)?
     }
     let before = e.active[i].ranges.len()
-    let .Some(start) = reserve_bounded(mut e, i, key, count, limit, .Shared, slot)? else { return .None }
+    let .Some(start) = reserve_bounded(mut e, i, key, count, limit, .Shared, slot, false, recheck)? else { return .None }
     // Replaying an existing slot after a wait must neither charge nor
     // publish it again, even if another owner has advanced the sequence.
     if e.active[i].ranges.len() == before { return .Some(start) }

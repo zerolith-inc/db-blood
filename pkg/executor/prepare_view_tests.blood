@@ -1,0 +1,85 @@
+namespace executor
+
+@tag("native")
+test "prepared DML resolves the SQL types of assignment targets and returns rows only for RETURNING" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("dml")?
+        let e = open_engine("dml", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e,7,"CREATE TABLE t(id int, label name)")?.results == [.Command("CREATE TABLE")]
+        let sql = r"PREPARE put AS INSERT INTO t VALUES ($1,$2) RETURNING *;"
+        assert s.query(mut e,7,sql)?.results == [.Command("PREPARE")]
+        assert only_row(mut e,mut s,"EXECUTE put(1, 'a')")? == [.Some("1"),.Some("a")]
+        let .Rows { fields, rows, .. } = s.query(mut e,7,"SELECT * FROM pg_prepared_statements")?.results[0] else { fail NotFound {} }
+        let oids: Vec<u64> = []
+        for field in fields { oids.push(field.oid) }
+        assert oids == [25,25,1184,2211,2211,16,20,20]
+        assert rows.len() == 1 && rows[0][2].is_some()
+        assert rows[0] == [.Some("put"),.Some(sql),rows[0][2].clone(),.Some("{integer,name}"),.Some("{integer,name}"),.Some("t"),.Some("0"),.Some("1")]
+        assert s.query(mut e,7,r"PREPARE edit AS UPDATE t SET label=$2 WHERE id=$1")?.results == [.Command("PREPARE")]
+        assert only_row(mut e,mut s,"SELECT parameter_types,result_types FROM pg_prepared_statements WHERE name='edit'")? == [.Some("{integer,name}"),.None]
+        assert s.query(mut e,7,"EXECUTE edit(1, 'b')")?.results == [.Command("UPDATE 1")]
+        assert s.query(mut e,7,r"PREPARE remove AS DELETE FROM t WHERE id=$1 RETURNING label")?.results == [.Command("PREPARE")]
+        assert only_row(mut e,mut s,"EXECUTE remove(1)")? == [.Some("b")]
+        assert only_row(mut e,mut s,"SELECT count(*) FROM t")? == [.Some("0")]
+    }
+}
+
+@tag("native")
+test "EXECUTE checks arity before evaluating arguments and CTAS can skip rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("plans")?
+        let e = open_engine("plans", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e,7,r"PREPARE p(integer,float) AS SELECT $1 AS id, $2 AS v")?.results == [.Command("PREPARE")]
+        assert s.query(mut e,7,"EXECUTE p(1/0)")?.results == [.Failure(.{ code: "42601",
+            message: "wrong number of parameters for prepared statement \"p\"", detail: "Expected 2 parameters but got 1." })]
+        assert s.query(mut e,7,"EXECUTE p(1,false)")?.results == [.Failure(.{ code: "42804", position: 13,
+            message: r"parameter $2 of type boolean cannot be coerced to the expected type double precision",
+            hint: "You will need to rewrite or cast the expression." })]
+        assert s.query(mut e,7,"CREATE TEMP TABLE dst AS EXECUTE p(5::smallint,10.5::float)")?.results == [.Command("SELECT 1")]
+        assert only_row(mut e,mut s,"SELECT * FROM dst")? == [.Some("5"),.Some("10.5")]
+        assert s.query(mut e,7,"CREATE TABLE empty AS EXECUTE p(1,2) WITH NO DATA")?.results == [.Command("SELECT 0")]
+        assert only_row(mut e,mut s,"SELECT count(*) FROM empty")? == [.Some("0")]
+    }
+}
+
+@tag("native")
+test "query views retain their alias and expand for simple reads and CSV COPY" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("views")?
+        let e = open_engine("views", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e,7,"CREATE TABLE t(id int, label text)")?.results == [.Command("CREATE TABLE")]
+        assert s.query(mut e,7,"CREATE VIEW v(k,v) AS SELECT id+1, 'x'||label FROM t")?.results == [.Command("CREATE VIEW")]
+        assert s.query(mut e,7,"INSERT INTO t VALUES(1,'a')")?.results == [.Command("INSERT 0 1")]
+        assert only_row(mut e,mut s,"SELECT * FROM v")? == [.Some("2"),.Some("xa")]
+        assert s.query(mut e,7,"INSERT INTO t VALUES(2,NULL)")?.results == [.Command("INSERT 0 1")]
+        let .CopyOut { data, .. } = s.query(mut e,7,"COPY (SELECT * FROM v ORDER BY k) TO STDOUT CSV HEADER FORCE QUOTE v")?.results[0] else { fail NotFound {} }
+        assert data == [std.bytes.of_str("k,v\n"),std.bytes.of_str("2,\"xa\"\n"),std.bytes.of_str("3,\n")]
+        let .CopyOut { data: quoted, .. } = s.query(mut e,7,"COPY t TO STDOUT CSV FORCE QUOTE *")?.results[0] else { fail NotFound {} }
+        assert quoted == [std.bytes.of_str("\"1\",\"a\"\n"),std.bytes.of_str("\"2\",\n")]
+        assert s.query(mut e,7,"COPY (SELECT id INTO tmp FROM t) TO STDOUT")?.results ==
+            [.Failure(.{ code: "0A000", message: "COPY (SELECT INTO) is not supported" })]
+    }
+}
+
+@tag("native")
+test "unknown prepared parameters and result descriptions preserve stored scalar OIDs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("types")?
+        let e = open_engine("types", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e,7,"CREATE TABLE tracks(label text, route path)")?.results == [.Command("CREATE TABLE")]
+        assert s.query(mut e,7,r"PREPARE add_route(unknown) AS INSERT INTO tracks(route) VALUES ($1) RETURNING *")?.results == [.Command("PREPARE")]
+        assert only_row(mut e,mut s,"SELECT parameter_types,result_types FROM pg_prepared_statements")? ==
+            [.Some("{path}"),.Some("{text,path}")]
+        assert s.query(mut e,7,r"PREPARE by_label AS SELECT * FROM tracks WHERE label=$1")?.results == [.Command("PREPARE")]
+        assert only_row(mut e,mut s,"SELECT parameter_types,result_types FROM pg_prepared_statements WHERE name='by_label'")? ==
+            [.Some("{text}"),.Some("{text,path}")]
+    }
+}

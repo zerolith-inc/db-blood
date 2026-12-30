@@ -37,7 +37,7 @@ priv fn add_dependents(tables: [catalog.Table], mut names: Vec<str>, recurse: bo
     let end = names.len()
     while i < end {
         for table in tables {
-            if table.view == names[i] || (table.reference is .Some(fk) && fk.parent == names[i]) { add_name(mut names, table.name) }
+            if view_depends_on(table, names[i]) || (table.reference is .Some(fk) && fk.parent == names[i]) { add_name(mut names, table.name) }
         }
         if recurse { end = names.len() }
         i += 1
@@ -54,6 +54,24 @@ priv fn resolve_name(mut e: transactions.Engine, s: Session, schema: str, table:
         fail Diagnostic { code: code.clone() }
     }
     name
+}
+
+priv fn check_truncate(mut e: transactions.Engine, s: Session, table: catalog.Table)
+    needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let user = current_user(s)
+    if user == "postgres" { return }
+    let state = catalog.authorization(e.lock_catalog(s.tx, catalog.authorization_key())?)?
+    if !state.roles.contains(user) && user == login_name(s) {
+        let _ = row_access(mut e, s, table, "owner", false, false, 0)?
+        return
+    }
+    let (schema, name) = relation_parts(table.name)
+    if !catalog.allowed(state, user, true, schema, "usage") {
+        fail Diagnostic { code: "42501", message: "permission denied for schema $schema" }
+    }
+    if !catalog.allowed(state, user, false, table.name, "truncate") {
+        fail Diagnostic { code: "42501", message: "permission denied for table $name" }
+    }
 }
 
 // Find what the command changes at the current statement's view.
@@ -85,7 +103,7 @@ priv fn relation_scope(mut e: transactions.Engine, s: Session, stmt: parser.Stat
                 let name = resolve_name(mut e, s, schema, table)?
                 let .Some(target) = named_table(scope.tables, name) else { fail Diagnostic { code: "42809" } }
                 if !target.view.is_empty() { fail Diagnostic { code: "42809" } }
-                let _ = row_access(mut e, s, target, "owner", false, false, 0)?
+                check_truncate(mut e, s, target)?
                 add_name(mut scope.locks, name)
             }
             let related = scope.locks.clone()
@@ -94,6 +112,7 @@ priv fn relation_scope(mut e: transactions.Engine, s: Session, stmt: parser.Stat
                 let .Some(table) = named_table(scope.tables, name) else { continue }
                 if scope.locks.contains(name) || !table.view.is_empty() { continue }
                 if !cascade { fail Diagnostic { code: "0A000" } }
+                check_truncate(mut e, s, table)?
                 scope.locks.push(name.clone())
             }
         },
@@ -163,7 +182,6 @@ priv fn change_relations(mut e: transactions.Engine, s: Session, now: u64, stmt:
         .Truncate { .. } => {
             for name in scope.locks {
                 let table = named_table(scope.tables, name) ?? fail catalog.Error.Corrupt
-                let _ = row_access(mut e, s, table, "owner", false, false, 0)?
                 truncate_table(mut e, tx, table)?
             }
         },
@@ -231,7 +249,7 @@ priv fn truncate_table(mut e: transactions.Engine, tx: u64, table: catalog.Table
 priv fn remove_tables(mut e: transactions.Engine, tx: u64, scope: RelationScope, targets: Vec<str>)
     fails { catalog.Error, transactions.Error, branches.Error } {
     for table in scope.tables {
-        if targets.contains(table.name) || (!table.view.is_empty() && targets.contains(table.view)) { remove_table(mut e, tx, table)? }
+        if targets.contains(table.name) || view_depends_any(table, targets) { remove_table(mut e, tx, table)? }
         else if table.reference is .Some(fk) && targets.contains(fk.parent) {
             let detached = table.clone()
             detached.reference = .None

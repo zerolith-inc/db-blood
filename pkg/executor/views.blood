@@ -14,11 +14,11 @@ priv fn view_source(mut e: transactions.Engine, s: Session, view: parser.View) -
     name
 }
 
-priv fn define_view(mut e: transactions.Engine, s: Session, mut table: catalog.Table, view: parser.View)
-    needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+priv fn define_view(mut e: transactions.Engine, s: Session, mut table: catalog.Table, view: parser.View, temporary: bool = false)
+    needs { commit.Events, std.sys.Fs, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if view.query is .Some(query) { return define_query_view(mut e,s,mut table,view.columns,query,temporary)? }
     let name = view_source(mut e,s,view)?
     let base = read_schema(mut e,s.tx,name,catalog.table_key(name)?,view.position)?
-    if !base.view.is_empty() { fail Diagnostic { code: "0A000" } }
     table.view = name.clone()
     for target in view.targets {
         let positions: Vec<u64> = []
@@ -44,8 +44,25 @@ priv fn define_view(mut e: transactions.Engine, s: Session, mut table: catalog.T
 priv fn view_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, access: RowAccess,
     limit: u64 = std.u64.MAX, counting: bool = false)
     -> (Vec<Record>, u64) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if table.view.starts_with(QUERY_VIEW) {
+        // Projection views are owned by postgres. The simple heap reader
+        // has already checked access to the view itself.
+        let owner = Session.new(0)
+        owner.tx = tx
+        let output = query_view_rows(mut e,owner,table)?
+        let records: Vec<Record> = []
+        let matched = 0u64
+        for row in output.rows {
+            let values: Vec<keys.Value> = []
+            for i in 0..row.len() { values.push(assign_cell(table.columns[i], output.columns[i].field.oid, row[i], "UTC", 0)?) }
+            if !accepts(filter,values)? || !permits_row(access,values,"select")? { continue }
+            matched += 1
+            if !counting { records.push(.{ id: matched, values: move values }) }
+            if matched >= limit { break }
+        }
+        return (move records, matched)
+    }
     let base = read_schema(mut e,tx,table.view,catalog.table_key(table.view)?,0)?
-    if !base.view.is_empty() { fail catalog.Error.Corrupt }
     let positions: Vec<u64> = []
     for slot in table.slots {
         let pos = for i in 0..base.columns.len() { if attribute_number(base,i) == slot { break i } } else { fail catalog.Error.Corrupt }
@@ -53,14 +70,10 @@ priv fn view_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, fil
     }
     let rows: Vec<Record> = []
     let count = 0u64
-    let group = catalog.heap_group(base.name)?
-    for entry in move e.scan(tx, group.lower, group.upper)? {
-        check_time(e.deadline())?
-        let id = catalog.locator(entry.key)?
-        let .Some(bytes) = std.mem.replace(mut entry.value, .None) else { fail catalog.Error.Corrupt }
-        let raw = catalog.decode_row(base, bytes)?
+    for record in move records(mut e,tx,base,.All,.Heap)? {
+        let id = record.id
         let values: Vec<keys.Value> = []
-        for pos in positions { values.push(raw[pos].clone()) }
+        for pos in positions { values.push(record.values[pos].clone()) }
         if !accepts(filter,values)? || !permits_row(access,values,"select")? { continue }
         count += 1
         if !counting { rows.push(.{ id, values: move values }) }
@@ -76,10 +89,91 @@ priv fn check_views(mut e: transactions.Engine, tx: u64, table: catalog.Table, s
         let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
         if data.is_empty() { continue }
         let view = catalog.decode(data)?
-        if view.view != table.name || (slot is .Some(n) && !view.slots.contains(n)) { continue }
+        if !view_depends_on(view, table.name) || (!view.view.starts_with(QUERY_VIEW) && slot is .Some(n) && !view.slots.contains(n)) { continue }
         if rewrite { fail Diagnostic { code: "0A000" } }
         if !cascade { fail Diagnostic { code: "2BP01" } }
         e.reference_lock(tx,entry.key,.TableAccessExclusive)?
         let _ = drop_table(mut e,tx,view)?
     }
+}
+
+// Storage relation names have at most one unescaped dot. Store a parsed
+// query and its resolved range variables together so search_path changes
+// and later temporary tables cannot redirect an existing view.
+priv const QUERY_VIEW: str = "query:.."
+
+priv fn define_query_view(mut e: transactions.Engine, s: Session, mut table: catalog.Table, aliases: [str],
+    query: std.json.Value, temporary: bool)
+    needs { commit.Events, std.sys.Fs, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if limited(e,s)? || current_user(s) != "postgres" { fail Diagnostic { code: "0A000" } }
+    let sources: Vec<HeapSource> = []
+    if (try query_sources(query, mut sources)) is .Err(_) { fail Diagnostic { code: "0A000" } }
+    let bound: Vec<std.json.Value> = []
+    e.use_temporary(s.tx, false)?
+    for source in mut sources {
+        if source.unqualified && setting(s, "search_path").is_some() {
+            source.name = path_relation(mut e, s, source.name, false, source.position)?
+        }
+        source.temporary = source.unqualified && e.temporary_visible(s.tx, catalog.table_key(source.name)?)?
+        if source.temporary && !temporary { fail Diagnostic { code: "0A000" } }
+        bound.push(.Str { value: source.name.clone() })
+        bound.push(.Bool(source.temporary))
+    }
+    let params = Parameters {}
+    let (_, output) = query_result(mut e, s, query, sources, true, mut params)?
+    e.use_temporary(s.tx, temporary)?
+    if aliases.len > output.columns.len() { fail Diagnostic { code: "42601", message: "CREATE VIEW specifies more column names than columns" } }
+    if output.columns.is_empty() { fail Diagnostic { code: "0A000" } }
+    let names: Set<str> = Set.new()
+    for i in 0..output.columns.len() {
+        let field = column_field(into_column(output.columns[i].field)?)
+        if i < aliases.len { field.name = aliases[i].clone() }
+        if !names.insert(field.name.clone()) { fail Diagnostic { code: "42701", message: "column \"${field.name}\" specified more than once" } }
+        table.columns.push(move field)
+        table.slots.push(i + 1)
+    }
+    bound.push(query.clone())
+    table.view = "$QUERY_VIEW${std.json.encode(array(move bound))}"
+}
+
+priv fn view_query(table: catalog.Table) -> (std.json.Value, Vec<HeapSource>) fails { catalog.Error } {
+    let .List { items } = std.json.Value.parse(table.view[QUERY_VIEW.len()..]) ?? fail catalog.Error.Corrupt else { fail catalog.Error.Corrupt }
+    if items.len() == 0 { fail catalog.Error.Corrupt }
+    let query = items.get(items.len()-1).clone()
+    let sources: Vec<HeapSource> = []
+    if (try query_sources(query, mut sources)) is .Err(_) || items.len() != 2 * sources.len() + 1 { fail catalog.Error.Corrupt }
+    for i in 0..sources.len() {
+        sources[i].name = items.get(2*i).as_str() ?? fail catalog.Error.Corrupt
+        sources[i].temporary = items.get(2*i+1).as_bool() ?? fail catalog.Error.Corrupt
+    }
+    (move query, move sources)
+}
+
+priv fn view_depends_on(table: catalog.Table, name: str) -> bool {
+    if !table.view.starts_with(QUERY_VIEW) { return table.view == name }
+    let .Ok((_, sources)) = try view_query(table) else { return false }
+    for source in sources { if source.name == name { return true } }
+    false
+}
+
+priv fn view_depends_any(table: catalog.Table, names: [str]) -> bool {
+    if table.view.is_empty() { return false }
+    for name in names { if view_depends_on(table, name) { return true } }
+    false
+}
+
+priv fn query_view_rows(mut e: transactions.Engine, s: Session, table: catalog.Table)
+    -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let (query, sources) = view_query(table)?
+    e.use_temporary(s.tx, false)?
+    for source in sources {
+        if !source.temporary { e.reference_lock(s.tx, catalog.table_key(source.name)?, .TableAccessShare)? }
+    }
+    let params = Parameters {}
+    let (_, output) = query_result(mut e, s, query, sources, false, mut params)?
+    if table.columns.len() != output.columns.len() { fail Diagnostic { code: "0A000" } }
+    for i in 0..table.columns.len() {
+        if field_oid(table.columns[i]) != output.columns[i].field.oid { fail Diagnostic { code: "0A000" } }
+    }
+    output
 }

@@ -96,18 +96,43 @@ priv fn referencing_tables(mut e: transactions.Engine, tx: u64, name: str) -> Ve
     result
 }
 
+// Foreign keys name parent columns in REFERENCES order. The supporting
+// unique index can store those columns in a different order.
+priv fn reference_index(mut e: transactions.Engine, tx: u64, parent: catalog.Table, first: u64, tail: Vec<u64>)
+    -> WriteIndex fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let deferred = false
+    let indexes = table_indexes(mut e, tx, parent)?
+    for primary in [true, false] {
+        for item in indexes {
+            let idx = item.index
+            if item.primary != primary || (!primary && !idx.unique) || idx.lower || !idx.predicate.is_empty() ||
+                idx.tail.len() != tail.len() || (idx.column != first && !tail.contains(idx.column)) { continue }
+            if for col in idx.tail { if col != first && !tail.contains(col) { break true } } else { false } { continue }
+            if idx.deferrable { deferred = true; continue }
+            return item.clone()
+        }
+    }
+    fail Diagnostic { code: if deferred { "55000" } else { "42830" } }
+}
+
 priv fn reference_key(mut e: transactions.Engine, tx: u64, fk: catalog.ForeignKey, value: [keys.Value])
     -> Vec<u8> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let parent = read_schema(mut e,tx,fk.parent,catalog.table_key(fk.parent)?,0)?
     let pos = column(parent,fk.target,0)?
-    let kinds = key_kinds(parent,pos,parent.primary_tail)
+    let tail = key_tail(parent,pos,fk.targets)?
+    let item = reference_index(mut e,tx,parent,pos,tail)?
+    let idx = item.index
+    let kinds = key_kinds(parent,idx.column,idx.tail)
     if value.len() != kinds.len() { fail catalog.Error.Corrupt }
     let cast: Vec<keys.Value> = []
     for i in 0..kinds.len() {
-        let field = parent.columns[if i == 0 { pos } else { parent.primary_tail[i-1] }]
-        cast.push(reference_cast(key_cell(field,value[i])?,kinds[i])?)
+        let col = if i == 0 { idx.column } else { idx.tail[i-1] }
+        let slot = if col == pos { 0u64 } else {
+            for j in 0..tail.len() { if tail[j] == col { break j+1 } } else { fail catalog.Error.Corrupt }
+        }
+        cast.push(reference_cast(key_cell(parent.columns[col],value[slot])?,kinds[i])?)
     }
-    catalog.composite(fk.parent,kinds,cast)?
+    catalog.composite(if item.primary { fk.parent } else { idx.name },kinds,cast)?
 }
 
 priv fn require_parent(mut e: transactions.Engine, tx: u64, child: str, fk: catalog.ForeignKey, value: Vec<keys.Value>)
@@ -141,25 +166,14 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
     let target = if rule.target.is_empty() {
         for i in 0..parent.columns.len() { if parent.columns[i].primary { break i } } else { fail Diagnostic { code: "42830" } }
     } else { column(parent, rule.target, 0)? }
-    if !parent.columns[target].primary {
-        let other = key_tail(parent,target,rule.targets)?
-        for item in table_indexes(mut e,tx,parent)? {
-            if item.index.deferrable && item.index.column == target && item.index.tail == other { fail Diagnostic { code: "55000" } }
-        }
-        fail Diagnostic { code: "42830" }
-    }
+    let parent_tail = if rule.target.is_empty() { parent.primary_tail.clone() } else { key_tail(parent,target,rule.targets)? }
+    let _ = reference_index(mut e, tx, parent, target, parent_tail)?
     let tail = key_tail(child, pos, rule.tail)?
-    if parent.primary_tail.len() != tail.len() || (!rule.target.is_empty() && rule.targets.len() != tail.len()) {
-        fail Diagnostic { code: "42830" }
-    }
+    if parent_tail.len() != tail.len() { fail Diagnostic { code: "42830" } }
     let targets: Vec<str> = []
-    for i in 0..tail.len() {
-        let name = parent.columns[parent.primary_tail[i]].name
-        if !rule.target.is_empty() && rule.targets[i] != name { fail Diagnostic { code: "42830" } }
-        targets.push(name.clone())
-    }
+    for col in parent_tail { targets.push(parent.columns[col].name.clone()) }
     for i in 0..tail.len()+1 {
-        let a = parent.columns[if i == 0 { target } else { parent.primary_tail[i-1] }]
+        let a = parent.columns[if i == 0 { target } else { parent_tail[i-1] }]
         let b = child.columns[if i == 0 { pos } else { tail[i-1] }]
         if !comparable_keys(a, b) { fail Diagnostic { code: "42804" } }
     }
@@ -300,6 +314,32 @@ priv fn child_change(table: catalog.Table, row: Record, mut refs: References) {
     }
 }
 
+// Delay parent actions until all row changes and unique checks finish.
+// Different children of the same parent can reference different keys.
+priv fn parent_actions(mut e: transactions.Engine, tx: u64, now: u64, parent: catalog.Table,
+    changes: [(Vec<keys.Value>, Option<Vec<keys.Value>>)], params: Parameters, mut refs: References)
+    needs { Pglz, commit.Events, std.sys.Fs, std.sys.Clock }
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error, commit.Error, std.sys.IoError } {
+    if changes.is_empty() { return }
+    let children = referencing_tables(mut e, tx, parent.name)?
+    for (old, updated) in changes {
+        for child in children {
+            let .Some(fk) = child.reference else { fail catalog.Error.Corrupt }
+            let first = column(parent, fk.target, 0)?
+            let tail = key_tail(parent, first, fk.targets)?
+            let before = key_values(old, first, tail)
+            if before.contains(.Null) { continue }
+            let next: Option<Vec<keys.Value>> = .None
+            if updated is .Some(values) {
+                let after = key_values(values, first, tail)
+                if before == after { continue }
+                next = .Some(move after)
+            }
+            parent_change(mut e, tx, now, parent, [child.clone()], before, next, params, mut refs)?
+        }
+    }
+}
+
 priv fn parent_change(mut e: transactions.Engine, tx: u64, now: u64, parent: catalog.Table, children: [catalog.Table], value: Vec<keys.Value>,
     next: Option<Vec<keys.Value>>, params: Parameters, mut refs: References)
     needs { Pglz, commit.Events, std.sys.Fs, std.sys.Clock }
@@ -338,8 +378,10 @@ priv fn parent_change(mut e: transactions.Engine, tx: u64, now: u64, parent: cat
                         let same = true
                         for i in 0..value.len() {
                             let pos = if i == 0 { fk.column } else { fk.tail[i-1] }
-                            let cell = if action == "c" && next is .Some(after) { reference_assign(parent, i, after[i], current.columns[pos])? }
-                                else if action == "d" { row_default(mut e, tx, now, current, object.oid, pos, id, params)? } else { keys.Value.Null }
+                            let cell = if action == "c" && next is .Some(after) {
+                                let source = column(parent, if i == 0 { fk.target } else { fk.targets[i-1] }, 0)?
+                                assign_cell(current.columns[pos], field_oid(parent.columns[source]), scalar_row([after[i].clone()])[0].clone(), "UTC", 0)?
+                            } else if action == "d" { row_default(mut e, tx, now, current, object.oid, pos, id, params)? } else { keys.Value.Null }
                             if value[i] != cell { same = false }
                             changes.push((pos, cell))
                         }
