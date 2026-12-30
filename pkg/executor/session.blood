@@ -428,6 +428,36 @@ pub fn Session.allows_deferred_dml(s: Session) -> bool {
     default_level(s) != "serializable" && setting(s, "default_transaction_read_only") != .Some("on")
 }
 
+priv fn batch_statement(statements: [parser.Located], explicit: bool) -> bool {
+    if statements.len() != 1 { return false }
+    let located = statements[0]
+    if located.tracking || located.locking.is_some() || located.savepoint.is_some() { return false }
+    if explicit { return located.statement is .Commit }
+    located.statement is .Insert { .. } || located.statement is .Update { .. } ||
+        located.statement is .Delete { .. } || located.statement is .Merge(_, _, _)
+}
+
+// Parse/Bind can already have opened the implicit unit. Inspect its actual
+// modes and the bound tree, without consuming the portal or re-parsing SQL.
+pub fn Session.can_join_execute_batch(s: Session, e: transactions.Engine, name: str, bound: bool) -> bool {
+    if s.discard || s.pending.is_some() || s.implicit_executed() { return false }
+    let explicit = s.state == .InTrans
+    if explicit {
+        if !s.can_defer_explicit_commit(e) { return false }
+    } else if s.tx == 0 {
+        if !s.allows_deferred_dml() { return false }
+    } else if s.state != .Idle || !(s.target is .Live(_)) || s.read_only ||
+        s.isolation == "serializable" || s.settings.refs.mode == .Some(true) {
+        return false
+    }
+    if !bound {
+        let .Some(plan) = s.prepared.get_view(name) else { return false }
+        return batch_statement(plan.batch.statements, explicit)
+    }
+    let .Some(portal) = s.portals.get_view(name) else { return false }
+    portal.execution is .Ready(batch) && batch_statement(batch.statements, explicit)
+}
+
 // Classify a queued Simple Query through the real SQL parser and cache its AST
 // so eligible single-statement commits and DML avoid both parallel recognition
 // rules and a second parse on dispatch.
@@ -447,19 +477,7 @@ pub fn Session.can_join_commit_batch(mut s: Session, e: transactions.Engine, sql
             .Err(_) => return false,
         },
     }
-    let eligible = if statements.len() != 1 {
-        false
-    } else {
-        let located = statements[0]
-        if located.tracking || located.locking.is_some() || located.savepoint.is_some() {
-            false
-        } else if in_tx {
-            located.statement is .Commit
-        } else {
-            located.statement is .Insert { .. } || located.statement is .Update { .. } ||
-                located.statement is .Delete { .. } || located.statement is .Merge(_, _, _)
-        }
-    }
+    let eligible = batch_statement(statements, in_tx)
     if (eligible && sql.len() <= 65536) || sql.len() <= 4096 {
         s.syntax = .Some(.{ source: .None, sql: sql.clone(), statements })
     }
@@ -874,7 +892,7 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
         return s.protocol_error(mut e, "0A000", .Query)?
     }
     let statement_at = timeout_at(s, "statement_timeout")
-    let cached: Option<Vec<parser.Located>> = if phase == .Simple { take_syntax(mut s.syntax, sql, .None) } else { .None }
+    let cached = take_syntax(mut s.syntax, sql, .None)
     let statements = cached ?? match try parser.located(sql) {
         .Ok(batch) => batch,
         .Err(error) => {
