@@ -27,7 +27,12 @@ B was refused until A finished. With overlap, B has a private row edit
 before A can append. The third session sees both old values. The test
 separately checks the two syncs, published versions and withheld replies.
 The live Wave 7 test stops the actual sync and checks grouped completion
-through sockets. The failure controls cover both loss and survival of A.
+through sockets. In a separate run with that worker paused, a point
+UPDATE on another row evaluated `v=1/0` and returned 22012 before release.
+Then a pending increment of ten was cancelled on the same connection
+(57014), which subsequently committed an increment of one. The two
+reopens contained only the latter increment. The failure controls cover
+both loss and survival of A.
 
 The following is a diagnostic for #203. All binaries used Blood 0.0.28
 release on one shared i5-12400 with local NVMe/ext4, TCP loopback and
