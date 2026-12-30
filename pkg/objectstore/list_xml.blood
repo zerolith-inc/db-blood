@@ -1,0 +1,281 @@
+namespace objectstore
+
+priv const LIST_BODY_LIMIT: u64 = 262144
+
+@derive(Copy, Eq, Show)
+priv enum ListField {
+    Name
+    Prefix
+    MaxKeys
+    KeyCount
+    IsTruncated
+    NextContinuationToken
+    ContinuationToken
+    Key
+}
+
+@derive(Copy, Eq, Show)
+priv enum ListXmlError { Invalid }
+
+priv fn is_xml_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_all_xml_space(bytes: [u8]) -> bool {
+    for b in bytes {
+        if !is_xml_space_byte(b) { return false }
+    }
+    true
+}
+
+priv fn is_xml_char_scalar(cp: u64) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0D
+        || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+// Validate that every '&' in raw XML text is a well-formed predefined entity
+// or valid XML 1.0 numeric character reference before calling xml.decode.
+priv fn validate_entities(raw: [u8]) -> bool {
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        if raw[i] != '&' {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < n && raw[end] != ';' {
+            if raw[end] == '&' { return false }
+            end += 1
+        }
+        if end >= n { return false }
+        let body = raw[i + 1..end]
+        if body.is_empty() { return false }
+        if body[0] == '#' {
+            if body.len() < 2 { return false }
+            let cp = 0u64
+            if body[1] == 'x' {
+                if body.len() < 3 { return false }
+                for b in body[2..body.len()] {
+                    let d = std.enc.HEX_VALUES[b.to_u64()]
+                    if d > 15u8 { return false }
+                    cp = cp * 16 + d.to_u64()
+                    if cp > 0x10FFFF { return false }
+                }
+            } else {
+                for b in body[1..body.len()] {
+                    if b < '0' || b > '9' { return false }
+                    cp = cp * 10 + (b - '0').to_u64()
+                    if cp > 0x10FFFF { return false }
+                }
+            }
+            if !is_xml_char_scalar(cp) { return false }
+        } else if !std.bytes.eq(body, "amp") && !std.bytes.eq(body, "lt")
+            && !std.bytes.eq(body, "gt") && !std.bytes.eq(body, "quot")
+            && !std.bytes.eq(body, "apos") {
+            return false
+        }
+        i = end + 1
+    }
+    true
+}
+
+priv fn decode_scalar_text(raw: [u8]) -> str fails { ListXmlError } {
+    if !validate_entities(raw) { fail .Invalid }
+    let text = xml.decode(raw)
+    if text.is_empty() { fail .Invalid }
+    text
+}
+
+priv fn compare_str_bytes(a: str, b: str) -> i64 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let limit = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..limit {
+        if ab[i] != bb[i] {
+            return if ab[i] < bb[i] { -1 } else { 1 }
+        }
+    }
+    if ab.len() < bb.len() { -1 } else if ab.len() > bb.len() { 1 } else { 0 }
+}
+
+priv fn parse_list_page(body: [u8], bucket: str, prefix: str, token: str, max_keys: u64)
+    -> (Vec<str>, str) fails { ListXmlError } {
+    if max_keys == 0 || max_keys > 64 || body.len() > LIST_BODY_LIMIT { fail .Invalid }
+    let scanner = xml.Scanner.with_options(.{
+        max_token_bytes: LIST_BODY_LIMIT,
+        max_attributes: 64,
+        max_buffer_bytes: LIST_BODY_LIMIT,
+        reject_duplicate_attrs: true,
+    })
+    scanner.try_push(body) ?? fail .Invalid
+    scanner.finish()
+
+    let stack: Vec<str> = []
+    let saw_root = false
+    let finished_root = false
+    let in_contents = false
+    let active_field: Option<ListField> = .None
+    let pending_text: Option<str> = .None
+
+    let name: Option<str> = .None
+    let base: Option<str> = .None
+    let limit: Option<str> = .None
+    let count: Option<str> = .None
+    let more: Option<str> = .None
+    let next: Option<str> = .None
+    let echo: Option<str> = .None
+    let current_key: Option<str> = .None
+    let last_key: Option<str> = .None
+    let keys: Vec<str> = []
+
+    loop {
+        let step = scanner.next() ?? fail .Invalid
+        let buf = scanner.buffer()
+        match step {
+            .NeedMore => fail .Invalid,
+            .Eof => break,
+            .Token { token: tok } => {
+                match tok.kind {
+                    .Declaration => fail .Invalid,
+                    .Pi | .Comment => {
+                        if active_field.is_some() { fail .Invalid }
+                    },
+                    .Cdata => {
+                        if !saw_root || finished_root || active_field.is_some() { fail .Invalid }
+                        // Ignore CDATA only inside skipped grandchildren of <Contents>.
+                        if !(in_contents && stack.len() >= 3) { fail .Invalid }
+                    },
+                    .Text => {
+                        let content = tok.content(buf)
+                        if active_field.is_some() {
+                            if pending_text.is_some() { fail .Invalid }
+                            pending_text = .Some(decode_scalar_text(content)?)
+                        } else if !saw_root || finished_root {
+                            if !is_all_xml_space(content) { fail .Invalid }
+                        } else if !(in_contents && stack.len() >= 3) {
+                            if !is_all_xml_space(content) { fail .Invalid }
+                        }
+                    },
+                    .EmptyTag => {
+                        if finished_root || active_field.is_some() { fail .Invalid }
+                        if !saw_root {
+                            if !tok.named(buf, "ListBucketResult") { fail .Invalid }
+                            saw_root = true
+                            finished_root = true
+                        } else if stack.len() == 1 {
+                            // Empty child elements at <ListBucketResult> level either lack
+                            // required scalar text or are unsupported elements.
+                            fail .Invalid
+                        } else if in_contents && stack.len() == 2 {
+                            if tok.named(buf, "Key") { fail .Invalid }
+                        }
+                    },
+                    .StartTag => {
+                        if finished_root || active_field.is_some() || stack.len() >= 64 { fail .Invalid }
+                        let qname = std.text.from_utf8_slice(tok.qualified(buf)) ?? fail .Invalid
+                        if !saw_root {
+                            if !tok.named(buf, "ListBucketResult") { fail .Invalid }
+                            saw_root = true
+                            stack.push(qname)
+                        } else if stack.len() == 1 {
+                            if tok.named(buf, "Contents") {
+                                in_contents = true
+                                current_key = .None
+                            } else if tok.named(buf, "Name") {
+                                if name.is_some() { fail .Invalid }
+                                active_field = .Some(.Name)
+                            } else if tok.named(buf, "Prefix") {
+                                if base.is_some() { fail .Invalid }
+                                active_field = .Some(.Prefix)
+                            } else if tok.named(buf, "MaxKeys") {
+                                if limit.is_some() { fail .Invalid }
+                                active_field = .Some(.MaxKeys)
+                            } else if tok.named(buf, "KeyCount") {
+                                if count.is_some() { fail .Invalid }
+                                active_field = .Some(.KeyCount)
+                            } else if tok.named(buf, "IsTruncated") {
+                                if more.is_some() { fail .Invalid }
+                                active_field = .Some(.IsTruncated)
+                            } else if tok.named(buf, "NextContinuationToken") {
+                                if next.is_some() { fail .Invalid }
+                                active_field = .Some(.NextContinuationToken)
+                            } else if tok.named(buf, "ContinuationToken") {
+                                if echo.is_some() { fail .Invalid }
+                                active_field = .Some(.ContinuationToken)
+                            } else {
+                                // No delimiter, common prefixes or encoded names requested.
+                                fail .Invalid
+                            }
+                            stack.push(qname)
+                        } else if in_contents && stack.len() == 2 {
+                            if tok.named(buf, "Key") {
+                                if current_key.is_some() { fail .Invalid }
+                                active_field = .Some(.Key)
+                            }
+                            stack.push(qname)
+                        } else {
+                            stack.push(qname)
+                        }
+                    },
+                    .EndTag => {
+                        let qname = std.text.from_utf8_slice(tok.qualified(buf)) ?? fail .Invalid
+                        let expected = stack.pop() ?? fail .Invalid
+                        if expected != qname { fail .Invalid }
+                        if active_field is .Some(kind) {
+                            let .Some(value) = std.mem.replace(mut pending_text, .None) else { fail .Invalid }
+                            active_field = .None
+                            match kind {
+                                .Name => name = .Some(value),
+                                .Prefix => base = .Some(value),
+                                .MaxKeys => limit = .Some(value),
+                                .KeyCount => count = .Some(value),
+                                .IsTruncated => more = .Some(value),
+                                .NextContinuationToken => next = .Some(value),
+                                .ContinuationToken => echo = .Some(value),
+                                .Key => current_key = .Some(value),
+                            }
+                        } else if in_contents && stack.len() == 1 {
+                            in_contents = false
+                            let .Some(key) = std.mem.replace(mut current_key, .None) else { fail .Invalid }
+                            if keys.len() >= max_keys || key.len() > 1024 || !key.starts_with(prefix) {
+                                fail .Invalid
+                            }
+                            if last_key is .Some(prev) && compare_str_bytes(key, prev) <= 0 {
+                                fail .Invalid
+                            }
+                            last_key = .Some(key.clone())
+                            keys.push(key)
+                        } else if stack.is_empty() {
+                            finished_root = true
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    if !finished_root || !stack.is_empty() { fail .Invalid }
+    if name != .Some(bucket.clone()) || base != .Some(prefix.clone()) || limit != .Some("$max_keys") {
+        fail .Invalid
+    }
+    if echo is .Some(e) && e != token { fail .Invalid }
+    let expected_count = "${keys.len()}"
+    // rclone omits KeyCount for an empty prefix.
+    if count is .Some(c) {
+        if c != expected_count { fail .Invalid }
+    } else if !keys.is_empty() {
+        fail .Invalid
+    }
+    let expected_more = if next.is_some() { "true" } else { "false" }
+    if more != .Some(expected_more) { fail .Invalid }
+    let cursor = if next is .Some(nt) {
+        if keys.is_empty() || nt == token || nt.len() > 4096 { fail .Invalid }
+        nt
+    } else {
+        ""
+    }
+    (keys, cursor)
+}

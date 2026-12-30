@@ -109,16 +109,48 @@
           bloodCC = if pkgs.stdenv.hostPlatform.isDarwin
             then pkgs.clang
             else pkgs.clang.override { bintools = pkgs.llvmPackages.bintools; };
+          # Pre-fetched official Blood packages verified against package.lock so
+          # Nix sandbox builds and dev/CI shells work completely offline.
+          bloodPkgCache = pkgs.stdenv.mkDerivation {
+            pname = "zerolith-blood-pkgs";
+            version = blood.version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.fileFilter (
+                file: file.name == "workspace.blood" || file.name == "package.blood" || file.name == "package.lock"
+              ) ./.;
+            };
+            nativeBuildInputs = [ blood pkgs.git pkgs.cacert ];
+            outputHashAlgo = "sha256";
+            outputHashMode = "recursive";
+            outputHash = "sha256-ULwLJiCgbbCdS+zD1sfpLGiVA77e2G9sGkQiS0XgPKk=";
+            buildPhase = ''
+              export HOME=$TMPDIR
+              export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+              export BLOOD_PKG_CACHE=$out
+              mkdir -p "$out"
+              blood pkg fetch
+              rm -rf "$out/git"
+            '';
+            dontInstall = true;
+          };
+          bloodPkgShare = pkgs.runCommand "zerolith-blood-pkg-share" { } ''
+            mkdir -p "$out/share"
+            ln -s "${bloodPkgCache}" "$out/share/blood-pkgs"
+          '';
           zerolith = pkgs.stdenv.mkDerivation {
             pname = "zerolith";
             version = "0.1.0";
             src = ./.;
             nativeBuildInputs = [ blood bloodCC ];
-            buildInputs = [ pgQuery pgPglz pkgs.llhttp pkgs.curl pkgs.openssl pkgs.libxml2 ];
+            buildInputs = [ pgQuery pgPglz pkgs.llhttp pkgs.curl pkgs.openssl ];
             BLOOD_CC = "${bloodCC}/bin/clang";
-            NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
+            BLOOD_OFFLINE = "1";
             buildPhase = ''
               export HOME=$TMPDIR
+              export BLOOD_PKG_CACHE="$TMPDIR/blood-pkgs"
+              cp -r "${bloodPkgCache}" "$BLOOD_PKG_CACHE"
+              chmod -R u+w "$BLOOD_PKG_CACHE"
               blood check
               blood build --release -o zerolith
               ./zerolith > visibility.tsv
@@ -136,15 +168,16 @@
             outputs = [ "out" ];
             cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DLLHTTP_BUILD_STATIC_LIBS=ON" "-DLLHTTP_BUILD_SHARED_LIBS=OFF" ];
           });
-          # Compiler and static C libraries for portable release binary builds
-          # linked against the host OS toolchain, libcurl, OpenSSL and libxml2.
+          # Compiler, offline Blood package cache and static C libraries for
+          # portable release binary builds linked against the host OS toolchain,
+          # libcurl and OpenSSL.
           releaseDeps = pkgs.symlinkJoin {
             name = "zerolith-release-deps";
-            paths = [ blood pgQuery pgPglz llhttpStatic ];
+            paths = [ blood bloodPkgShare pgQuery pgPglz llhttpStatic ];
           };
         in
         {
-          inherit ael blood bloodDev harness pgQuery pgPglz bloodCC zerolith releaseDeps;
+          inherit ael blood bloodDev bloodPkgCache harness pgQuery pgPglz bloodCC zerolith releaseDeps;
         };
 
       mkContainer = pkgs: zerolith:
@@ -236,10 +269,16 @@
                   (pkgs.callPackage ./nix/apalache.nix { })
                   (pkgs.callPackage ./nix/elle.nix { })
                   (pkgs.callPackage ./nix/sqlancer.nix { })
-                  git curl openssl libxml2 rclone cacert patchelf shellcheck actionlint
+                  git curl openssl rclone cacert patchelf shellcheck actionlint
                 ];
                 BLOOD_CC = "${common.bloodCC}/bin/clang";
-                NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
+                shellHook = ''
+                  _zdb_blood_cache="''${BLOOD_PKG_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}"
+                  mkdir -p "$_zdb_blood_cache"
+                  cp -rn "${common.bloodPkgCache}/." "$_zdb_blood_cache/" 2>/dev/null || true
+                  chmod -R u+w "$_zdb_blood_cache" 2>/dev/null || true
+                  unset _zdb_blood_cache
+                '';
                 ZDB_DJANGO_TESTS = "${pkgs.python3Packages.django.src}/tests";
                 ZDB_PSYCOPG_TESTS = "${pkgs.python3Packages.psycopg.src}";
                 ZDB_PG_TEST_BIN = "${pkgs.postgresql_18.dev}/lib/pgxs/src/test";
@@ -258,13 +297,17 @@
               rust-reference = pkgs.mkShell {
                 packages = with pkgs; [
                   rustup cargo-mutants cargo-fuzz jq git shellcheck cacert
-                  common.blood common.bloodCC common.pgQuery common.pgPglz llhttp curl openssl libxml2 postgresql_18
+                  common.blood common.bloodCC common.pgQuery common.pgPglz llhttp curl openssl postgresql_18
                   (python3.withPackages (p: [ common.harness p.psycopg ]))
                   (pkgs.callPackage ./verification/rust/verus.nix { })
                 ];
                 BLOOD_CC = "${common.bloodCC}/bin/clang";
-                NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
                 shellHook = ''
+                  _zdb_blood_cache="''${BLOOD_PKG_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}"
+                  mkdir -p "$_zdb_blood_cache"
+                  cp -rn "${common.bloodPkgCache}/." "$_zdb_blood_cache/" 2>/dev/null || true
+                  chmod -R u+w "$_zdb_blood_cache" 2>/dev/null || true
+                  unset _zdb_blood_cache
                   export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
                 '';
               };
@@ -273,11 +316,17 @@
             default = pkgs.mkShell {
               packages = with pkgs; [
                 common.ael common.bloodDev common.bloodCC postgresql_18
-                common.pgQuery common.pgPglz llhttp curl openssl libxml2 git jq
+                common.pgQuery common.pgPglz llhttp curl openssl git jq
                 (python3.withPackages (p: [ common.harness p.psycopg ]))
               ];
               BLOOD_CC = "${common.bloodCC}/bin/clang";
-              NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
+              shellHook = ''
+                _zdb_blood_cache="''${BLOOD_PKG_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}"
+                mkdir -p "$_zdb_blood_cache"
+                cp -rn "${common.bloodPkgCache}/." "$_zdb_blood_cache/" 2>/dev/null || true
+                chmod -R u+w "$_zdb_blood_cache" 2>/dev/null || true
+                unset _zdb_blood_cache
+              '';
               AEL_NO_DAEMON = "1";
             };
             review = reviewShell pkgs;
