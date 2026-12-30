@@ -11,7 +11,7 @@ ael.Requirement("self_host") {
 ael.Decision("blood_engine") {
     title = "Keep the current Phase 1 implementation runnable during redesign"
     statement = "Keep the Blood product in the root package with its existing default shell, builds, tests and release commands until the Rust successor passes cutover review. Isolate the Rust comparison fixtures from both engines."
-    rationale = "Retain a working baseline for behavior and cost comparisons. Independent PostgreSQL observations, models and regression inputs remain the acceptance evidence."
+    rationale = "Retain a working baseline for behavior and cost comparisons. Use independent PostgreSQL observations, models and regression inputs to check the product guarantees."
     governs = [
         ref.component("host"), ref.component("postgres"), ref.component("control"),
         ref.component("branches"), ref.component("transactions"), ref.component("commit"), ref.component("storage")
@@ -21,7 +21,8 @@ ael.Decision("blood_engine") {
 
 ael.Decision("next_engine") {
     title = "Redesign the engine before implementing it in Rust"
-    statement = "Use Rust for the next self-hosted engine. Define shared SQL semantics, bounded execution, versioned reads and ordered publication independently of libraries. Preserve PostgreSQL behavior, branch isolation and recovery across the transition."
+    statement = "Use Rust for the next self-hosted engine. Specify its acceptance from public interfaces, PostgreSQL behavior, branch and transaction semantics, authorization, durability, recovery and performance requirements. Design the internals independently."
+    description = "Keep the current acceptance graph and pins for Blood. When a clause mixes a guarantee with a mechanism, restate the guarantee and its distinguishing failure in the successor contract before implementation. Existing component boundaries, algorithms, formats and internal test steps have no automatic force in the successor."
     rationale = "Reuse mature systems components for general infrastructure and reserve engine work for visibility, planning, isolation and durability. Validate cost and compatibility on real entry points before switching the default product."
     rejected_alternatives = {
         mechanical_translation = "Reproduces separate planning paths and serial admission while paying for a full port."
@@ -31,7 +32,7 @@ ael.Decision("next_engine") {
         ref.component("host"), ref.component("postgres"), ref.component("control"),
         ref.component("branches"), ref.component("transactions"), ref.component("commit"), ref.component("storage")
     ]
-    motivated_by = [ref.requirement("self_host"), ref.requirement("pg_semantics"), ref.requirement("shared_storage"), ref.requirement("recover_committed_prefix")]
+    motivated_by = [ref.requirement("self_host"), ref.requirement("pg_semantics"), ref.requirement("fork_visibility"), ref.requirement("recover_committed_prefix")]
 }
 
 ael.Component("host") {

@@ -6,7 +6,20 @@ The current release, default build and Phase 1 acceptance runs still use Blood. 
 
 The first design question is whether ordinary PostgreSQL applications can run fast without giving up isolated branches. The [read experiment](read-scaling.md) found serialized admission and protocol work even with multiple execution threads. The [small-page investigation](design-assessment.md#repeat-investigation) found an access choice sensitive to where matches fall. Translating the packages line by line would carry both problems forward.
 
-## Execution and ownership
+## What carries over
+
+Start with a fresh Rust specification. Keep the public SQL, wire, CLI and management contracts, supported deployment profiles, observable guarantees and performance limits. The [Phase 1 graph](../.ael/phase1.k) and its pins continue to govern the Blood release. A single AEL entry can mix a guarantee with an implementation choice, even when labeled a requirement or interface.
+
+| Product acceptance | Open design choice |
+| --- | --- |
+| An ordinary [fork](../.ael/branches.k) captures one committed cut, isolates later writes and requires no inherited row copies, parent scan or forced parent flush at fixed metadata and lineage. | Sharing files and a WAL tail as described in [shared_storage](../.ael/storage.k), sharing tree roots or another representation. |
+| Acknowledged changes survive the configured failures in database order. A fork racing an update sees a complete before or after state. | How to establish that order, how many workers coordinate it and how durable state is encoded. |
+| A suspended portal preserves its view, checks authority on resume and meets both [first-page and drain bounds](../.ael/performance.k). | Planner structure, operator interfaces, cursor representation and task scheduling. |
+| An operator can identify and restore the advertised cut. An incompatible store is refused without mutation. | File headers, checkpoint layout, upload protocol and collection algorithm. No in-place format compatibility is promised. |
+
+The following architecture is a candidate for experiments. A different design can qualify by meeting the same obligations. There is no requirement to reproduce the Blood package graph, on-disk structures or internal call sequence.
+
+## Candidate execution and ownership
 
 Partition **connection handling by session**, **parallel work by bounded tasks** and **commit order by database**. A busy branch may use multiple workers. An idle branch costs metadata, with no dedicated thread, connection pool or private copy of the cache.
 
@@ -64,7 +77,7 @@ Cap plan search independently of execution. Start with exact point, range and bo
 - **Persist and publish.** Batch independent encoding and overlap preparation with sync. Keep log linkage and publication ordered. Local and single_s3 require local durable commit evidence. In ha_s3 also require a fenced majority, including current authority for fresh reads. Expose the new catalog, rows, indexes, accounting and successful management receipt atomically at the decision's version. Acknowledge only after durable publication. No speculative successor may leak to readers.
 - **Resolve failure.** Discard unsubmitted edits on abort. Fence uncertain submissions and dependent successors until recovery determines the authoritative prefix. Never treat a dropped reply as proof of rollback. After reauthorization, identical management retries recover the stored outcome for the original identity. A new SQL submission is distinct. Verify the [recovery boundary](recovery-order.md) and [leader handoff](quorum.md) independently.
 
-This preserves the [commit contract](../.ael/commit.k) while removing unrelated work from its ordered section. Independent shard commits would require a new cross-shard snapshot and recovery contract. Measure validation time, queue delay, group size and sync cost separately before changing that boundary.
+This candidate keeps unrelated work outside its ordered section. Compare a single sequencer with parallel validation and ordered publication. Reject either if it violates the [commit guarantees](../.ael/commit.k) or fails the agreed writer progress and latency limits. Measure validation time, queue delay, group size and sync cost separately.
 
 ### Storage and resource limits
 
@@ -103,14 +116,14 @@ The following are candidates for isolated experiments. None is a new dependency 
 
 Keep visibility, conflict decisions, commit order, archive publication, resource policy and PostgreSQL observations under product control. No crate choice changes the replication protocol. Keep the Rust product workspace separate from verification fixtures. Introduce build wiring with the first verified slice. Until then the [development commands](development.md) stay unchanged.
 
-## Evidence transfer
+## Acceptance by product guarantee
 
 Keep the Blood release runnable as the default while validating the Rust candidate separately. Keep [Rust comparison fixtures](../verification/rust/) independent of both products. A disagreement between engines is a lead. Resolve it against PostgreSQL 18.7, the relevant AEL contract or an independent model.
 
-1. **Inventory the obligations.** Before each implementation slice, run `tools/verify before` for its operation and invariants. Join the [operation schedules](../formal/vectors/operations.tsv) and [preflight cases](../formal/vectors/preflight.tsv) to the evaluated AEL graph. Track each original case, control and uncovered path against both engines. Reuse Lean laws and TLA+ schedules within their assumptions. Repeat their checks against the new representation or event mapping. [Readiness](../tools/readiness) records reference observations separately from product acceptance.
-2. **Separate inputs from adapters.** Replay [wire exchanges](../formal/extended_process.py) through each release server using fresh stores. Preserve expected frames, SQLSTATEs, transaction status and observer reads. Port internal Blood tests by the behavior and fault each distinguishes. The [SQL recovery probe](../formal/sql_process.py) knows the ZHD2 header and probe commands. For a different layout, implement an independent inspector and demonstrate rejection of a duplicated publication even when row contents agree. Keep the old test on its original format. Never substitute a Blood helper for a candidate storage operation.
+1. **Specify each obligation first.** Write the successor AEL requirement, permitted observations, work limits and a failing control before implementing a slice. Use `tools/verify before`, the [operation schedules](../formal/vectors/operations.tsv) and [preflight cases](../formal/vectors/preflight.tsv) to find overlooked outcomes and regressions. Keep public cases and their populations fixed. Leave checks specific to an obsolete mechanism with Blood. If a check also protects a product guarantee, require independent coverage of that guarantee in Rust. Reuse a model only where its assumptions hold.
+2. **Choose independent observations.** Replay [wire exchanges](../formal/extended_process.py) using fresh stores. Preserve expected frames, SQLSTATEs, transaction status and observer reads. The [SQL recovery probe](../formal/sql_process.py) reads a ZHD2 header. Leave that decoder in the Blood suite. For Rust, demonstrate that an independent check detects duplicate publication even when row contents agree. A new storage design needs its own internal fault tests.
 3. **Check the checks.** Exercise real candidate logic under a seeded clock, scheduler and faultable I/O following the [simulation contract](../.ael/simulation.k). Record the event trace, replay twice and reject unused events or unreached injections. Compare retained views with independent eager copies. After a valid run, deliberately resurrect a deleted key and require the first divergent read to fail. Repeat crash, restart and partition cases with real processes and files.
-4. **Gate the switch.** Require all applicable [acceptance workflows](../formal/phase1_acceptance.py) across local, single_s3 and ha_s3, clients and management paths. Record revision, toolchain, server and probe digests, commands, inputs and raw observations per candidate. Block on missing ports, skipped required cases, weakened floors or controls that no longer detect their fault. Revalidate [work bounds](../.ael/performance.k) with candidate counters. Keep unmeasured performance pending and preserve existing regression gates. Review AEL ownership, verifier bindings and pins with the matching build, CI and release changes before switching defaults.
+4. **Gate the switch.** Require evidence per product obligation across local, single_s3 and ha_s3, clients and management paths. Record revision, toolchain, server and probe digests, commands, inputs and raw observations per candidate. Block on uncovered guarantees, skipped public cases, weakened floors or controls that no longer detect their fault. Revalidate [work bounds](../.ael/performance.k) with candidate counters. Keep unmeasured performance pending and preserve existing regression gates. Review AEL ownership, verifier bindings and pins with the matching build, CI and release changes before switching defaults.
 
 ## First implementation slices
 
