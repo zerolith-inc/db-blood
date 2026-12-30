@@ -1,7 +1,9 @@
 """Compare scalar conversions and all UUID text/binary format combinations."""
+import socket
 import struct
 import sys
 
+from harness import wire
 from harness.probe import run
 from harness.sql import check, response
 
@@ -53,6 +55,23 @@ def exercise(conn):
             result = conn.pgconn.exec_params(sql, [raw_oid], [2205], [1], 0)
             check("regclass param", (b"SELECT 1", expected_name), (result.command_status, result.get_value(0, 0)))
             observed.append((sql.decode(), result.ftype(0), result.get_value(0, 0)))
+    conn.execute("PREPARE wire_exec(integer) AS SELECT k + $1 FROM wire_rel")
+    with socket.fromfd(conn.pgconn.socket, socket.AF_INET, socket.SOCK_STREAM) as raw, raw.makefile("rb") as reader:
+        raw.settimeout(4)
+        for output in (0, 1):
+            raw.sendall(
+                wire.parse("", "EXECUTE wire_exec(6)")
+                + wire.bind("", "", outputs=[output])
+                + wire.execute("")
+                + wire.message(b"S")
+            )
+            frames = []
+            while True:
+                tag, body = wire.receive(reader)
+                frames.append((tag, body))
+                if tag == b"Z":
+                    break
+            observed.append(("EXECUTE", output, frames))
     return observed
 
 
