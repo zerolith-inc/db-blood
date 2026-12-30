@@ -104,10 +104,7 @@ pub fn Engine.scan_bounded(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option
     if e.active[i].temp.selected {
         let _ = e.db.cut(e.active[i].reader)?
         if limit == 0 { return [] }
-        let rows = temporary_scan(e.active[i].temp, lower, upper)
-        if reverse { rows.reverse() }
-        if rows.len() > limit { rows.truncate(limit) }
-        return move rows
+        return temporary_bounded(e.active[i].temp, lower, upper, limit, reverse)
     }
     if e.active[i].level is .Serializable {
         serial_read(mut e, i, .{ lower: lower.clone(), upper: upper.clone() })?
@@ -117,7 +114,9 @@ pub fn Engine.scan_bounded(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option
         e.trace = .Some(move spans)
     }
     let tx = e.active[i]
-    let edits = edits_in_range(tx.edits, lower, upper, tx.visible_edits)
+    if limit == 0 { let _ = e.db.cut(tx.reader)?; return [] }
+    let edits = bounded_edits(tx.edits, tx.visible_edits, lower, upper, limit, reverse)
+    if reverse { edits.reverse() }
     e.db.scan_with_bounded(tx.reader, lower, upper, edits, limit, reverse)?
 }
 
@@ -137,4 +136,128 @@ pub fn Engine.read_history<T>(mut e: Engine, now: u64, access: branches.Access,
     e.check_history(access, now)?
     let .Some(reader) = access.reader() else { fail branches.Error.Invalid }
     read(e.db, reader)?
+}
+
+// std.BTreeMap only exposes ascending range walks. Probe a suffix of the
+// byte interval, bisecting at the first differing byte. The floor is an
+// actual key. If its immediate successor is the ceiling, only it remains.
+priv fn suffix_probe(floor: Vec<u8>, ceiling: Option<Vec<u8>>) -> Vec<u8> {
+    let i = 0u64
+    if ceiling is .Some(hi) {
+        while i < floor.len() && floor[i] == hi[i] { i += 1 }
+        if i == floor.len() {
+            if hi[i] == 0 && hi.len() == i + 1 { return floor.clone() }
+            let probe = floor.clone()
+            probe.push(hi[i] / 2)
+            return move probe
+        }
+        if hi[i] - floor[i] > 1 {
+            let probe = floor.slice(0, i)
+            probe.push(floor[i] + (hi[i] - floor[i]) / 2)
+            return move probe
+        }
+        i += 1
+    }
+    while i < floor.len() && floor[i] == 255 { i += 1 }
+    let probe = floor.slice(0, i)
+    probe.push(if i == floor.len() { 128 } else { floor[i] + (255 - floor[i]) / 2 + 1 })
+    move probe
+}
+
+@derive(Copy)
+priv enum WalkEnd { Full }
+priv enum PageEnd { Overflow(Vec<u8>) }
+
+// A failed probe retains at most one page of keys and never clones values.
+// An empty suffix tightens the ceiling without dropping the known floor.
+priv fn reverse_page<V>(tree: std.BTreeMap<Vec<u8>, V>, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    size: u64) -> Vec<Vec<u8>> {
+    let floor = lower.clone()
+    let ceiling = upper.clone()
+    let probe = lower.clone()
+    let keys: Vec<Vec<u8>> = []
+    loop {
+        keys.clear()
+        let hi: std.Bound<Vec<u8>> = if ceiling is .Some(end) { .Excluded(end.clone()) } else { .Unbounded }
+        try {
+            tree.for_each_range(.Included(probe.clone()), hi) { key, _ =>
+                if keys.len() == size { fail PageEnd.Overflow(key.clone()) }
+                keys.push(key.clone())
+            }
+            if !keys.is_empty() || probe == lower { return move keys }
+            ceiling = .Some(move probe)
+        } catch {
+            PageEnd.Overflow(key) => { floor = move key },
+        }
+        probe = suffix_probe(floor, ceiling)
+    }
+}
+
+priv fn visit_private<V>(tree: std.BTreeMap<Vec<u8>, V>, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool, visit: |Vec<u8>, V| -> bool) {
+    if tree.is_empty() { return }
+    if !reverse {
+        let hi: std.Bound<Vec<u8>> = if upper is .Some(end) { .Excluded(end.clone()) } else { .Unbounded }
+        try {
+            tree.for_each_range(.Included(lower.clone()), hi) { key, value =>
+                if visit(key, value) { fail WalkEnd.Full }
+            }
+        } catch { WalkEnd.Full => return }
+        return
+    }
+    let bound = upper.clone()
+    let size = if limit >= tree.len() { tree.len() } else { std.num.min(limit, 64u64) }
+    loop {
+        let keys = reverse_page(tree, lower, bound, size)
+        let i = keys.len()
+        if i == 0 { return }
+        while i > 0 {
+            i -= 1
+            if tree.get_view(keys[i]) is .Some(value) && visit(keys[i], value) { return }
+        }
+        if keys[0] == lower { return }
+        bound = .Some(keys[0].clone())
+    }
+}
+
+// The highest priority layer can stop after its kth live key. Keep every
+// intervening tombstone because each can suppress a lower-priority entry.
+priv fn bounded_edits(log: EditLog, before: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool) -> Vec<types.Change> {
+    let rows: Vec<types.Change> = []
+    if before == 0 { return rows }
+    let live = 0u64
+    visit_private(log.places, lower, upper, limit, reverse) { _, positions =>
+        if visible_position(positions, before) is .Some(pos) {
+            if log.entries[pos].value.is_some() { live += 1 }
+            rows.push(log.entries[pos].clone())
+        }
+        live == limit
+    }
+    move rows
+}
+
+priv fn temporary_bounded(view: PrivateView, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    limit: u64, reverse: bool) -> Vec<types.Change> {
+    let edits = bounded_edits(view.edits, view.visible, lower, upper, limit, reverse)
+    let rows: Vec<types.Change> = []
+    let i = 0u64
+    visit_private(view.base.rows, lower, upper, limit, reverse) { key, value =>
+        let shadowed = false
+        while i < edits.len() {
+            let order = std.bytes.cmp(edits[i].key, key)
+            if (!reverse && order == .Greater) || (reverse && order == .Less) { break }
+            if edits[i].value.is_some() { rows.push(edits[i].clone()) }
+            i += 1
+            if order == .Equal { shadowed = true; break }
+            if rows.len() == limit { break }
+        }
+        if !shadowed && rows.len() < limit { rows.push(.{ key: key.clone(), value: .Some(value.clone()) }) }
+        rows.len() == limit
+    }
+    while i < edits.len() && rows.len() < limit {
+        if edits[i].value.is_some() { rows.push(edits[i].clone()) }
+        i += 1
+    }
+    move rows
 }

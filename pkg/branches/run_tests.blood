@@ -196,6 +196,18 @@ test "cold point and range lookups fetch and verify single 32 KiB blocks on dema
 
         db.clear_block_cache()
         let reader = db.acquire(90000, .Branch { id: 0, at: .Head })?
+        for reverse in [false, true] {
+            let full = db.scan_with(reader, [], .None, [])?
+            for limit in [0u64, 1, 5, 64, std.u64.MAX] {
+                db.clear_block_cache()
+                assert db.scan_cold_bounded(reader, [], .None, limit, reverse)? ==
+                    bounded_expected(full.clone(), limit, reverse)
+                if limit == 0 { assert db.cached_blocks() == 0 }
+                else if limit <= 64 { assert db.cached_blocks() == 1 }
+                else { assert db.cached_blocks() > 2 }
+            }
+        }
+        db.clear_block_cache()
         assert db.get_cold(reader, [250, 1])?.is_none()
         assert db.cached_blocks() == 0
         assert db.get_cold(reader, k_tail)? == .Some(Vec.filled(64, 77u8))
@@ -208,6 +220,10 @@ test "cold point and range lookups fetch and verify single 32 KiB blocks on dema
         let damaged = run_bytes.clone()
         damaged[28 + dir_len + 16] ^= 0xff
         std.sys.Fs.write(run_path, damaged)?
+        assert db.scan_cold_bounded(reader, [], .None, 5, true)? ==
+            bounded_expected(db.scan(reader, [], .None)?, 5, true)
+        assert (try db.scan_cold_bounded(reader, [], .None, 1, false)) is .Err(Error.Corrupt)
+        assert db.cached_blocks() == 1
         assert db.get_cold(reader, k_tail)? == .Some(Vec.filled(64, 77u8))
         assert db.cached_blocks() == 1
         let k_head: Vec<u8> = [0, (10u64 * 2).to_u8()]
@@ -240,6 +256,10 @@ test "cold point and range lookups fetch and verify single 32 KiB blocks on dema
         let hi_tail: Vec<u8> = [(2204u64 / 128).to_u8(), ((2204u64 % 128) * 2).to_u8()]
         db.clear_block_cache()
         std.sys.Fs.write(run_path, foreign_run)?
+        for reverse in [false, true] {
+            assert (try db.scan_cold_bounded(reader, [], .None, 5, reverse)) is .Err(Error.Corrupt)
+            assert (try db.scan_cold_bounded(reader, [250], .None, 1, reverse)) is .Err(Error.Corrupt)
+        }
         assert (try db.get_cold(reader, k_tail)) is .Err(Error.Corrupt)
         assert (try db.get_cold(reader, k_foreign)) is .Err(Error.Corrupt)
         assert (try db.get_cold(reader, [250, 1])) is .Err(Error.Corrupt)
@@ -252,5 +272,87 @@ test "cold point and range lookups fetch and verify single 32 KiB blocks on dema
             db.scan(reader, k_tail, .Some(hi_tail))?
         assert db.cached_blocks() == 1
         db.finish(reader)?
+    }
+}
+
+priv fn bounded_expected(move rows: Vec<types.Change>, limit: u64, reverse: bool) -> Vec<types.Change> {
+    if reverse { rows.reverse() }
+    if rows.len() > limit { rows.truncate(limit) }
+    move rows
+}
+
+@tag("native")
+test "bounded scans match the full view through nested fork cuts, checkpoint and private edits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let initial_rows: Vec<types.Change> = [.{ key: [], value: .Some([]) }]
+        for i in 0..200u64 {
+            initial_rows.push(.{ key: [i.to_u8()], value: .Some([i.to_u8()]) })
+        }
+        let _ = db.apply(1, .Write { branch: 0, changes: move initial_rows })?
+        let old = db.acquire(1, .Branch { id: 0, at: .Head })?
+        let child = db.apply(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        let seed = 164u64
+        for round in 0..12u64 {
+            let changes: Vec<types.Change> = []
+            for _ in 0..28u64 {
+                seed = (seed * 48271) % 2147483647
+                changes.push(.{ key: [(seed % 220).to_u8()],
+                    value: if seed % 3 == 0 { .None } else { .Some([round.to_u8()]) } })
+            }
+            let _ = db.apply(3, .Write { branch: if round % 3 == 0 { 0 } else { child }, changes: move changes })?
+            // Exercise non-monotone slot insertions before the checkpoint
+            // converts the oldest layers to sorted runs.
+            let snap = db.acquire(3, .Branch { id: child, at: .Head })?
+            for reverse in [false, true] {
+                let lo: Vec<u8> = [(seed % 60).to_u8()]
+                let hi: Option<Vec<u8>> = .Some([(160 + seed % 60).to_u8()])
+                assert db.scan_bounded(snap, lo, hi, 64, reverse)? ==
+                    bounded_expected(db.scan_with(snap, lo, hi, [])?, 64, reverse)
+            }
+            db.finish(snap)?
+        }
+        let leaf = db.apply(4, .Fork { branch: child, at: .Head, name: [2] })?
+        let _ = db.apply(5, .Checkpoint)?
+        let _ = db.apply(6, .Write { branch: child, changes: [.{ key: [88], value: .Some([255]) }] })?
+        let deletes: Vec<types.Change> = [.{ key: [], value: .None }]
+        for i in 0..220u64 {
+            if i < 55 || i >= 160 { deletes.push(.{ key: [i.to_u8()], value: .None }) }
+        }
+        let _ = db.apply(7, .Write { branch: leaf, changes: move deletes })?
+        let pinned = db.acquire(7, .Branch { id: leaf, at: .Head })?
+        let _ = db.apply(8, .Write { branch: leaf, changes: [
+            .{ key: [3], value: .Some([]) }, .{ key: [80, 0], value: .Some(Vec.filled(512, 15u8)) },
+            .{ key: [100], value: .None }, .{ key: [254], value: .Some([1]) },
+        ] })?
+        let current = db.acquire(8, .Branch { id: leaf, at: .Head })?
+        let edits: Vec<types.Change> = [
+            .{ key: [80], value: .Some([1]) }, .{ key: [3], value: .None },
+            .{ key: [80], value: .None }, .{ key: [80, 0], value: .Some([]) },
+            .{ key: [210], value: .None }, .{ key: [210], value: .Some([4]) },
+        ]
+        let ranges: Vec<(Vec<u8>, Option<Vec<u8>>)> = [
+            ([], .None), ([80], .Some([155])), ([80], .Some([80, 0])), ([5], .Some([5])), ([9], .Some([2])),
+        ]
+        for reader in [old, pinned, current] {
+            for (lo, hi) in ranges {
+                let full = db.scan_with(reader, lo, hi, [])?
+                let private = db.scan_with(reader, lo, hi, edits)?
+                for reverse in [false, true] {
+                    for limit in [0u64, 1, 5, 64, std.u64.MAX] {
+                        let expected = bounded_expected(full.clone(), limit, reverse)
+                        assert db.scan_bounded(reader, lo, hi, limit, reverse)? == expected
+                        assert db.scan_cold_bounded(reader, lo, hi, limit, reverse)? == expected
+                        assert db.scan_with_bounded(reader, lo, hi, edits, limit, reverse)? ==
+                            bounded_expected(private.clone(), limit, reverse)
+                    }
+                }
+            }
+            db.finish(reader)?
+            assert (try db.scan_bounded(reader, [], .None, 0, false)) is .Err(Error.Invalid)
+            assert (try db.scan_cold_bounded(reader, [], .None, 0, true)) is .Err(Error.Invalid)
+        }
     }
 }

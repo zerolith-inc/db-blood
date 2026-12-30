@@ -147,3 +147,151 @@ priv fn diff(c: Catalog, left: u64, right: u64) -> Diff {
 priv fn bounded_diff(c: Catalog, base: u64, left: u64, right: u64, lower: Vec<u8>, upper: Option<Vec<u8>>) -> Diff {
     Diff { base, left, right, lhs: net(c, left, base, lower, upper), rhs: net(c, right, base, lower, upper) }
 }
+
+// Heads are row addresses in newest-to-oldest layer order. The private
+// slice uses the same one-past-the-catalog node number as merged().
+@derive(Copy)
+priv enum ScanSource {
+    Private,
+    Slots { branch: u64, cut: u64 },
+    Frozen { branch: u64, index: u64, node: u64 },
+}
+
+priv struct ScanLayer {
+    source: ScanSource,
+    head: Option<Revision> = .None,
+    slot: u64 = NO_SLOT,
+    remaining: u64 = 0,
+}
+
+priv fn row_layer(source: ScanSource, node: u64, lo: u64, hi: u64, reverse: bool) -> ScanLayer {
+    if hi <= lo { return .{ source } }
+    let row = if reverse { hi - 1 } else { lo }
+    .{ source, head: .Some(.{ node, row }), remaining: hi - lo }
+}
+
+priv fn seek_visible(mut layer: ScanLayer, c: Catalog, line: Timeline, at: u64,
+    lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) {
+    layer.head = .None
+    while layer.slot != NO_SLOT {
+        let slot = layer.slot
+        let history = line.histories[slot]
+        let first = history[0]
+        let key = c.nodes[first.node].changes[first.row].key
+        if reverse {
+            if std.bytes.cmp(key, lower) == .Less { return }
+            layer.slot = line.links[slot].prev
+        } else {
+            if upper is .Some(hi) && std.bytes.cmp(key, hi) != .Less { return }
+            layer.slot = line.links[slot].next
+        }
+        let end = revision_end(c, history, at)
+        if end != 0 {
+            layer.head = .Some(history[end - 1])
+            return
+        }
+    }
+}
+
+priv fn scan_layers(c: Catalog, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    edits: [types.Change], reverse: bool) -> Vec<ScanLayer> {
+    let layers: Vec<ScanLayer> = []
+    if !edits.is_empty() {
+        let lo = edits.partition_point { row => std.bytes.cmp(row.key, lower) == .Less }
+        let hi = if upper is .Some(end) {
+            edits.partition_point { row => std.bytes.cmp(row.key, end) == .Less }
+        } else { edits.len() }
+        layers.push(row_layer(.Private, c.nodes.len(), lo, hi, reverse))
+    }
+    let at = cut
+    while at != 0 {
+        let branch = c.nodes[node_index(c, at)].branch
+        let .Some(line) = c.index.branches.get_view(branch) else { break }
+        // New slots are allocated in publication order. A pinned ancestor
+        // can predate the entire WAL tail, even when that tail is large.
+        if !line.histories.is_empty() && c.nodes[line.histories[0][0].node].id <= at {
+            let slot = if !reverse { seek_slot(line, lower) }
+                else if upper is .Some(end) { previous_slot(line, seek_slot(line, end)) } else { line.tail }
+            let layer = ScanLayer { source: .Slots { branch, cut: at }, slot }
+            seek_visible(mut layer, c, line, at, lower, upper, reverse)
+            if layer.head.is_some() { layers.push(layer) }
+        }
+        let i = line.frozen.len()
+        while i > 0 {
+            i -= 1
+            let run = line.frozen[i]
+            let node = c.nodes[run.node]
+            if node.id > at { continue }
+            let lo = run.index.lower_bound(node.changes, lower)
+            let hi = if upper is .Some(end) { run.index.lower_bound(node.changes, end) } else { node.changes.len() }
+            // Even an empty interval must authenticate its run on a cold scan.
+            layers.push(row_layer(.Frozen { branch, index: i, node: run.node }, run.node, lo, hi, reverse))
+        }
+        at = parent_cut(c, branch)
+    }
+    move layers
+}
+
+priv fn scan_key(c: Catalog, edits: [types.Change], hit: Revision) -> [u8] from { c, edits } {
+    if hit.node == c.nodes.len() { return edits[hit.row].key.view_of() }
+    c.nodes[hit.node].changes[hit.row].key.view_of()
+}
+
+// Ties retain the first (newest) address. Advance every copy of the key
+// together, including when the winner is a tombstone.
+priv fn scan_winner(c: Catalog, edits: [types.Change], layers: [ScanLayer], reverse: bool)
+    -> Option<(u64, Revision)> {
+    let best: Option<(u64, Revision)> = .None
+    for i in 0..layers.len() {
+        let .Some(hit) = layers[i].head else { continue }
+        if best is .Some((_, prior)) {
+            let order = std.bytes.cmp(scan_key(c, edits, hit), scan_key(c, edits, prior))
+            if (reverse && order != .Greater) || (!reverse && order != .Less) { continue }
+        }
+        best = .Some((i, hit))
+    }
+    best
+}
+
+priv fn advance_layers(mut layers: Vec<ScanLayer>, c: Catalog, edits: [types.Change], hit: Revision,
+    lower: Vec<u8>, upper: Option<Vec<u8>>, reverse: bool) {
+    let key = scan_key(c, edits, hit)
+    for i in 0..layers.len() {
+        let .Some(head) = layers[i].head else { continue }
+        if !std.bytes.eq(scan_key(c, edits, head), key) { continue }
+        if layers[i].source is .Slots { branch, cut } {
+            let .Some(line) = c.index.branches.get_view(branch) else { continue }
+            seek_visible(mut layers[i], c, line, cut, lower, upper, reverse)
+        } else {
+            layers[i].remaining -= 1
+            if layers[i].remaining == 0 { layers[i].head = .None }
+            else {
+                let row = if reverse { head.row - 1 } else { head.row + 1 }
+                layers[i].head = .Some(.{ node: head.node, row })
+            }
+        }
+    }
+}
+
+priv fn merged_bounded(c: Catalog, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+    edits: [types.Change], limit: u64, reverse: bool) -> Vec<types.Change> {
+    // Public callers can supply a raw log. Transaction indexes already
+    // produce strictly increasing keys and need no normalization.
+    for i in 1..edits.len() {
+        if std.bytes.cmp(edits[i - 1].key, edits[i].key) != .Less {
+            return merged_bounded(c, cut, lower, upper, sorted(edits.to_vec()), limit, reverse)
+        }
+    }
+    let layers = scan_layers(c, cut, lower, upper, edits, reverse)
+    let rows: Vec<types.Change> = []
+    while scan_winner(c, edits, layers, reverse) is .Some((_, hit)) {
+        let value = if hit.node == c.nodes.len() { edits[hit.row].value.clone() }
+            else { row_value(c.nodes[hit.node], hit.row) }
+        if value.is_some() {
+            rows.push(.{ key: scan_key(c, edits, hit).to_vec(), value: move value })
+            if rows.len() == limit { break }
+        }
+        advance_layers(mut layers, c, edits, hit, lower, upper, reverse)
+    }
+    move rows
+}
