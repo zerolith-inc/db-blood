@@ -25,6 +25,9 @@ def reject_blood_rules():
 
         for src in ROOT.parent.glob("*.blood"):
             (tmp / src.name).write_bytes(src.read_bytes())
+        lock = ROOT.parent / "package.lock"
+        if lock.exists():
+            (tmp / lock.name).write_bytes(lock.read_bytes())
         shutil.copytree(ROOT.parent / "pkg", tmp / "pkg")
         # The full native population also replays the SQL fixtures.
         for pattern in ("postgres/*.jsonl", "vectors/logical_diff.tsv"):

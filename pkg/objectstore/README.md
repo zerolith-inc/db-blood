@@ -1,6 +1,6 @@
 # Object storage for Blood
 
-This package supplies the shareable `Objects` service. It depends on the Blood standard library, libcurl and libxml2. Run `blood test --engine native` in a standalone copy of this directory.
+This package supplies the shareable `Objects` service. It depends on the Blood standard library, `xml` and libcurl. Run `blood test --engine native pkg/objectstore` from the workspace root (or `blood pkg lock && blood test --engine native` in a standalone copy).
 
 - Provide `LocalObjects` with `std.sys.Fs` for filesystem paths. Serialize local publishers with a directory lock across the read, comparison and durable replacement. Range reads require a regular file with a single link. Directory enumeration belongs to the caller so it can check raw names and file types.
 - Provide `Curl` and `LoopbackS3(port, bucket, limit)` for anonymous path-style access to a trusted S3-compatible endpoint on 127.0.0.1. Bucket names and keys accept ASCII letters, numbers, hyphens and underscores. Keys may also contain slashes. The limit bounds object sizes in bytes. `list` returns one ordered page of up to 64 keys and an opaque continuation token. An empty token marks the end.
