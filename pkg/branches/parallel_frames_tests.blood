@@ -1,0 +1,153 @@
+namespace branches
+
+priv fn independent_writes() -> Vec<BatchWrite> {
+    let writes: Vec<BatchWrite> = []
+    for g in 0..8u64 {
+        let w = BatchWrite { branch: 0, changes: [] }
+        for j in 0..64u64 {
+            w.changes.push(.{ key: [g.to_u8(), (63-j).to_u8()], value: .Some([j.to_u8()]) })
+        }
+        // Last writer wins within each edit, even with reverse input.
+        w.changes.push(.{ key: [g.to_u8(), 0], value: .Some([255]) })
+        writes.push(move w)
+    }
+    move writes
+}
+
+@tag("native")
+test "local frame workers preserve serial bytes and every recovered cut" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let writes = independent_writes()
+        {
+            let db = Database.open("data", .Create, .{ bytes: [2; 16] })?
+            defer Database.close(move db)
+            let (_, reference) = serial_frames(db.catalog, writes, 0, 1)?
+            let (plan, log, frames) = db.prepare_local(1, writes)?
+            let same = frames == reference
+            let outcome: Option<Vec<types.Version>> = try log.append_batch(frames)
+            let versions = db.finish_local(move plan, move log, if outcome.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+            assert same && versions == [1,2,3,4,5,6,7,8]
+        }
+        std.sim.Disk.crash(23)
+        let db = Database.open("data", .Recover, .{ bytes: [2; 16] })?
+        defer Database.close(move db)
+        for cut in 1..9u64 {
+            let reader = db.acquire(2, .Branch { id: 0, at: .Version(cut) })?
+            let found = db.scan(reader, [], .None)?
+            db.finish(reader)?
+            assert found.len() == cut * 64
+            for i in 0..found.len() {
+                assert found[i].key == [(i/64).to_u8(), (i%64).to_u8()]
+                assert found[i].value == .Some([if i%64 == 0 { 255u8 } else { (63-i%64).to_u8() }])
+            }
+        }
+    }
+}
+
+@tag("native")
+test "a rejected frame discards the whole prepared group" {
+    provide { std.tasks.PoolTasks } {
+        let writes = independent_writes()
+        let c = initial()
+        for pos in [0u64, 3, 7] {
+            let held = std.mem.replace(mut writes[pos].changes, [])
+            assert (try local_frames(c, writes, 17, 9, LocalEncoder {})) is .Err(Error.Invalid)
+            writes[pos].changes = move held
+        }
+        let (_, reference) = serial_frames(c, writes, 17, 9)?
+        let (_, frames) = local_frames(c, writes, 17, 9, LocalEncoder {})?
+        assert frames == reference
+    }
+}
+
+@tag("native")
+test "parallel wide replacements reference the same published base through replay" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let writes = independent_writes()
+        let seed: Vec<types.Change> = []
+        for i in 0..writes.len() {
+            let key: Vec<u8> = [i.to_u8(), 0]
+            let old = Vec.filled(4096, 65u8)
+            seed.push(.{ key: key.clone(), value: .Some(old.clone()) })
+            old[128] = i.to_u8()
+            writes[i].changes.push(.{ key: move key, value: .Some(move old) })
+        }
+        {
+            let db = Database.open("data", .Create, .{ bytes: [2; 16] })?
+            defer Database.close(move db)
+            let _ = db.apply(1, .Write { branch: 0, changes: move seed })?
+            let (_, reference) = serial_frames(db.catalog, writes, 1, 2)?
+            for frame in reference { assert frame.len() < 4096 }
+            let (plan, log, frames) = db.prepare_local(2, writes)?
+            let same = frames == reference
+            let outcome: Option<Vec<types.Version>> = try log.append_batch(frames)
+            let versions = db.finish_local(move plan, move log, if outcome.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+            assert same && versions == [2,3,4,5,6,7,8,9]
+        }
+        std.sim.Disk.crash(32)
+        let db = Database.open("data", .Recover, .{ bytes: [2; 16] })?
+        defer Database.close(move db)
+        for i in 0..writes.len() {
+            let expected = Vec.filled(4096, 65u8)
+            expected[128] = i.to_u8()
+            assert db.latest(0, [i.to_u8(), 0])? == .Some(expected)
+        }
+    }
+}
+
+// Exercise parallel admission even on a single-CPU test runner. Parked
+// tasks lend their pool token while the other builder runs.
+priv layer TwoFrameLanes: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 2 }
+    ..
+}
+
+priv struct GatedEncoder {
+    entered: std.sync.Latch = std.sync.Latch.new(2),
+    second: std.sync.Latch = std.sync.Latch.new(1),
+    reject: bool = false,
+}
+
+impl FrameBuilder for GatedEncoder {
+    fn build(g: GatedEncoder, c: Catalog, w: BatchWrite, version: u64, now: u64) -> Result<(Edit, Vec<u8>), Error> {
+        if version <= 2 {
+            g.entered.count_down()
+            if !g.entered.wait_timeout(std.time.seconds(5)) { return .Err(.Invalid) }
+        }
+        if version == 1 && !g.second.wait_timeout(std.time.seconds(5)) { return .Err(.Invalid) }
+        let result = try build_frame(c, w, version, now)
+        if version == 2 { g.second.count_down() }
+        if version == 1 && g.reject { return .Err(.Invalid) }
+        move result
+    }
+}
+
+@tag("native")
+test "independent builders overlap and join in input order after a failed group" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = Database.open("data", .Create, .{ bytes: [2; 16] })?
+        defer Database.close(move db)
+        let writes = independent_writes()
+        let (_, reference) = serial_frames(db.catalog, writes, 0, 1)?
+        provide { TwoFrameLanes } {
+            let rejected = GatedEncoder { reject: true }
+            let failed = try {
+                let (plan, log, _) = prepare_local_with(mut db, 1, writes, rejected)?
+                let _ = try db.finish_local(move plan, move log, .Err(.Unknown))
+                false
+            } catch { Error.Invalid => true, _ => ? }
+            assert failed && rejected.entered.try_wait() && rejected.second.try_wait()
+            assert db.version()? == 0 && db.latest(0, [0,0])? == .None
+            let gate = GatedEncoder {}
+            let (plan, log, frames) = prepare_local_with(mut db, 1, writes, gate)?
+            let same = frames == reference
+            let synced: Option<Vec<types.Version>> = try log.append_batch(frames)
+            let versions = db.finish_local(move plan, move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
+            assert gate.entered.try_wait() && gate.second.try_wait()
+            assert same && versions == [1,2,3,4,5,6,7,8]
+        }
+    }
+}
