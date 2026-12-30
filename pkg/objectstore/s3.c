@@ -1,7 +1,5 @@
 #define _GNU_SOURCE
 #include <curl/curl.h>
-#include <curl/mprintf.h>
-#include <libxml/parser.h>
 #include <stdint.h>
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -223,99 +221,4 @@ int32_t objectstore_put(const char *url, const unsigned char *data, size_t size,
     curl_easy_reset(curl);
     curl_slist_free_all(headers);
     return ok ? code : 0;
-}
-
-// Accept a single scalar value. XML text cannot contain NUL, so a page
-// crosses the FFI as NUL-terminated keys followed by the opaque cursor.
-static int field(xmlNode *node, const char **out) {
-    xmlNode *text = node->children;
-    if (*out || !text || text->type != XML_TEXT_NODE || text->next) return 0;
-    *out = (const char *)text->content;
-    return *out && **out;
-}
-
-static int named(xmlNode *node, const char *name) {
-    return xmlStrEqual(node->name, BAD_CAST name);
-}
-
-static int page(xmlDoc *doc, const char *bucket, const char *prefix, const char *token,
-                uint64_t max_keys, char *out, uint64_t *size) {
-    xmlNode *root = xmlDocGetRootElement(doc);
-    if (!root || !named(root, "ListBucketResult") || doc->intSubset || doc->extSubset) return 0;
-    const char *name = NULL, *base = NULL, *limit = NULL, *count = NULL;
-    const char *more = NULL, *next = NULL, *echo = NULL, *last = NULL;
-    size_t n = 0, used = 0;
-    for (xmlNode *node = xmlFirstElementChild(root); node; node = xmlNextElementSibling(node)) {
-        if (named(node, "Contents")) {
-            const char *key = NULL;
-            for (xmlNode *item = xmlFirstElementChild(node); item; item = xmlNextElementSibling(item))
-                if (named(item, "Key") && !field(item, &key)) return 0;
-            if (!key || ++n > max_keys || strlen(key) > 1024 ||
-                strncmp(key, prefix, strlen(prefix)) || (last && strcmp(key, last) <= 0)) return 0;
-            last = key;
-            size_t len = strlen(key) + 1;
-            memcpy(out + used, key, len);
-            used += len;
-        } else if (named(node, "Name")) {
-            if (!field(node, &name)) return 0;
-        } else if (named(node, "Prefix")) {
-            if (!field(node, &base)) return 0;
-        } else if (named(node, "MaxKeys")) {
-            if (!field(node, &limit)) return 0;
-        } else if (named(node, "KeyCount")) {
-            if (!field(node, &count)) return 0;
-        } else if (named(node, "IsTruncated")) {
-            if (!field(node, &more)) return 0;
-        } else if (named(node, "NextContinuationToken")) {
-            if (!field(node, &next)) return 0;
-        } else if (named(node, "ContinuationToken")) {
-            if (!field(node, &echo)) return 0;
-        } else return 0; // No delimiter, common prefixes or encoded names requested.
-    }
-    char decimal[24];
-    snprintf(decimal, sizeof(decimal), "%zu", (size_t)max_keys);
-    if (!name || strcmp(name, bucket) || !base || strcmp(base, prefix) ||
-        !limit || strcmp(limit, decimal) || (echo && strcmp(echo, token))) return 0;
-    // rclone omits KeyCount for an empty prefix.
-    snprintf(decimal, sizeof(decimal), "%zu", n);
-    if ((count ? strcmp(count, decimal) : n != 0) || !more ||
-        strcmp(more, next ? "true" : "false")) return 0;
-    if (next) {
-        if (!n || !strcmp(next, token) || strlen(next) > 4096) return 0;
-        memcpy(out + used, next, strlen(next));
-        used += strlen(next);
-    }
-    *size = used;
-    return 1;
-}
-
-char *objectstore_list(const char *url, const char *bucket, const char *prefix,
-                  const char *token, uint64_t max_keys, uint64_t *size) {
-    if (!max_keys || max_keys > 64) return NULL;
-    char *escaped = curl_easy_escape(NULL, token, 0);
-    if (!escaped) return NULL;
-    char *request = curl_maprintf("%s%s%s", url, *token ? "&continuation-token=" : "", escaped);
-    curl_free(escaped);
-    if (!request) return NULL;
-    int32_t status;
-    uint64_t length, extent;
-    char *body = objectstore_get(request, 262144, 0, UINT64_MAX, &length, &extent, &status, NULL, 0, NULL);
-    curl_free(request);
-    if (!body) return NULL;
-    // Without NOENT or DTDLOAD no version loads external entities, and page()
-    // rejects any DTD. libxml2 2.13 can also refuse them outright.
-    int options = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
-#if LIBXML_VERSION >= 21300
-    options |= XML_PARSE_NO_XXE;
-#endif
-    xmlDoc *doc = xmlReadMemory(body, (int)length, NULL, "UTF-8", options);
-    free(body);
-    if (!doc) return NULL;
-    char *out = malloc(max_keys * 1025 + 4096);
-    if (out && !page(doc, bucket, prefix, token, max_keys, out, size)) {
-        free(out);
-        out = NULL;
-    }
-    xmlFreeDoc(doc);
-    return out;
 }
