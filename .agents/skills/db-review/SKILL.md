@@ -9,10 +9,10 @@ Follow [the review procedure](../../../docs/review.md) for trusted checkouts, fo
 
 ## Establish the evidence before editing
 
-1. Pin the PR number, reviewed base and head. Read the linked request and base AEL. Trace the changed path from a reachable SQL, wire, storage or management input. Check sibling paths with [db-design](../db-design/SKILL.md).
+1. Pin the PR number, reviewed base and head. Read the linked request and base AEL. Trace the changed path from a reachable SQL, wire, storage or management input. Check sibling paths. For Blood, use [db-design](../db-design/SKILL.md).
 2. Reduce the finding to a specific input, state, schedule, expected observation and actual consequence. Replay on the head and, where feasible, the base. Use pinned PostgreSQL 18 for ambiguous SQL behavior. Keep a control that distinguishes the suspected fault from setup errors.
 3. For cost claims, count work across the whole operation, including every fetch, retry and client. Vary the suspected scaling factor with other inputs fixed. Verify result equivalence. Confirm implicit copies with allocation counts or a profile.
-4. Record commands, revisions and observations. A generated review, unavailable dependency, timeout or empty run cannot establish a pass. Reproduce before editing. For confirmed defects follow [db-verification](../db-verification/SKILL.md), preserve the minimal regression and rerun the same case.
+4. Record commands, revisions and observations. A generated review, unavailable dependency, timeout or empty run cannot establish a pass. Reproduce before editing. For confirmed defects, preserve the minimal regression and rerun the same case. For Blood, follow [db-verification](../db-verification/SKILL.md).
 
 ## Decide, dispute and recheck
 

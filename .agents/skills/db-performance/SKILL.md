@@ -1,9 +1,9 @@
 ---
 name: db-performance
-description: Measure Zerolith DB latency, throughput, memory and syscall costs, reproduce SQL performance cliffs and preserve fixes with regression checks.
+description: Measure Blood engine latency, throughput, memory and syscall costs, reproduce SQL performance cliffs and preserve fixes with regression checks.
 ---
 
-# Zerolith DB performance
+# Blood engine performance
 
 Run from the repository root in `nix develop`. Read [db-design](../db-design/SKILL.md)
 for hot paths and [db-verification](../db-verification/SKILL.md) before changing behavior or evidence.

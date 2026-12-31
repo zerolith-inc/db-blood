@@ -2,6 +2,8 @@
 
 > Phase 1 is a development milestone. See the [README](../README.md) for working commands and current limitations.
 
+This guide and its acceptance results apply to Blood. See the [Rust engine requirements](next-engine.md) for what carries over.
+
 The goal is to let you use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history. The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
 The single Linux **Blood** binary supports [local storage](branch-kv.md), [transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer) and [SQL](verification-map.md#m5-branching-and-ddl). The source is available under the [Functional Source License (FSL-1.1-ALv2)](../LICENSE.md). Local administrators can create branches, edit data, compare results and issue scoped SQL credentials.
