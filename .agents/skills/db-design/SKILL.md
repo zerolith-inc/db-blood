@@ -1,6 +1,6 @@
 ---
 name: db-design
-description: Use before designing, implementing, optimizing or reviewing Zerolith DB engine code to bound cumulative complexity, avoid Blood hot-path copy traps and keep rule ownership single-sourced.
+description: Use before designing, implementing, optimizing or reviewing the Zerolith DB engine written in Blood to bound cumulative complexity, avoid Blood hot-path copy traps and keep rule ownership single-sourced.
 ---
 
 # Design for single ownership and bounded cost

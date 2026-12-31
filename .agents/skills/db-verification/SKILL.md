@@ -1,9 +1,9 @@
 ---
 name: db-verification
-description: Use before implementing or fixing Zerolith DB behavior, changing its AEL contracts or modifying the checks that establish those contracts.
+description: Use before implementing or fixing Blood product behavior, changing its AEL contracts or modifying the checks that establish those contracts.
 ---
 
-# Verify before changing the engine
+# Verify before changing the Blood engine
 
 Follow `before_implementation` in [.ael/phase1.k](../../../.ael/phase1.k). Run commands from the repository root.
 

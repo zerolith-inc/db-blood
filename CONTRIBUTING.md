@@ -2,6 +2,12 @@
 
 External contributions are welcome. Report security vulnerabilities privately using [SECURITY.md](SECURITY.md). For bug reports, include your revision, platform, a minimal reproduction and what you observed versus PostgreSQL 18.
 
+## Which engine does the change concern?
+
+The [Rust engine design](docs/next-engine.md) inherits only application compatibility with upstream PostgreSQL and the user needs behind Zerolith-specific features. Existing Zerolith interfaces, architecture, performance targets and acceptance checks stay with Blood. Repository contribution and review rules apply to both.
+
+The current build and CI support the Blood product and independent Rust comparison fixtures. The Rust product build is still open for design. The fixture workspace is for comparisons only.
+
 ## When to open an issue first vs. a direct pull request
 
 You can open a pull request directly for ordinary changes, while high-trust verification and infrastructure surfaces require prior agreement in an issue:
@@ -17,7 +23,7 @@ Fork pull requests that modify `accepted`-issue-required surfaces without refere
 
 ## Working with AI coding agents
 
-AI tools and coding agents are welcome. You do not need to disclose whether you used AI, and this repository ships agent skills out of the box so your tools follow the project's rules immediately after `git clone`:
+AI tools and coding agents are welcome. You do not need to disclose whether you used AI. The following skills cover the Blood product.
 
 - [`.agents/skills/blood/SKILL.md`](.agents/skills/blood/SKILL.md) — Official Blood `0.0.28` syntax, standard library signatures, ownership rules and common pitfalls.
 - [`.agents/skills/db-design/SKILL.md`](.agents/skills/db-design/SKILL.md) and [`docs/architecture.md`](docs/architecture.md) — Package ownership across `pkg/*`, sibling execution paths, cumulative complexity bounds and Blood hot-path borrow rules.
@@ -27,9 +33,11 @@ Three rules govern every submission regardless of tooling:
 
 1. **Human accountability**: Autonomous or unsupervised bot accounts may not open issues, open pull requests or post review replies. You must review, understand and take responsibility for every line, design choice and complexity claim you submit.
 2. **Never fabricate verification output**: Run the checks you can locally and report exact commands and observed results. If you cannot run a check on your machine (for example, Linux `/proc/self/fd` process probes from macOS), explicitly list it under unexecuted checks—never guess or invent test logs.
-3. **Focused, idiomatic changes**: Write documentation, comments, diagnostics, commit messages and pull requests in English while preserving multilingual test inputs. Keep Cargo dependencies confined to `verification/rust`. Submit each independently verifiable single concern (target `<= 1,500` changed lines and `<= 25` files) as its own small pull request targeting `main`; reserve multi-track integration branches strictly for tightly coupled changes that cannot build, pass verification or satisfy the specification alone. To minimize conflicts across parallel pull requests, place new regression tests in dedicated `*_tests.blood` files rather than appending to crowded shared test files, and update from `main` once before merging instead of rebasing repeatedly mid-review.
+3. **Focused, idiomatic changes**: Write documentation, comments, diagnostics, commit messages and pull requests in English while preserving multilingual test inputs. Submit each independently verifiable single concern (target `<= 1,500` changed lines and `<= 25` files) as its own small pull request targeting `main`; reserve multi-track integration branches strictly for tightly coupled changes that cannot build, pass verification or satisfy the specification alone. To minimize conflicts across parallel pull requests, place new Blood regression tests in dedicated `*_tests.blood` files rather than appending to crowded shared test files, and update from `main` once before merging instead of rebasing repeatedly mid-review.
 
-## Prepare and verify a change
+## Prepare and verify a Blood change
+
+Keep the Blood build and tests free of Rust dependencies. In the current build, Cargo dependencies belong to the comparison fixtures in `verification/rust`.
 
 Use the [development guide](docs/development.md) for Nix setup and targeted verification commands, and check the [architecture map](docs/architecture.md) to keep each rule in a single owning package.
 
